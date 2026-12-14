@@ -726,6 +726,296 @@ __global__ void k_xchg(const float * __restrict__ own, float * host_out, int64_t
 
 // ---------------------------------------------------------------- argmax
 
+#define PK_HEAD_TOPH 16
+
+static __device__ __forceinline__ uint32_t unpack_2b_s8x4(uint32_t u) {
+    u &= 0x03030303u;
+    const uint32_t m = (0x01010101u - ((u >> 1) & 0x01010101u)) * 0xFCu;
+    return m | ((u & 0x01010101u) << 1) | 0x01010101u;
+}
+
+// One-time GPU pack of Q8_0 head {qs, d} into WMMA-tiled 2-bit Lloyd-Max {w2, d2}.
+// w2: [rows/16][cols/32][32] uint32_t (128B per 16x32 block, one coalesced wave load).
+// d2: [rows/16][cols/128][16] _Float16 (0.5 * Lloyd-Max step, matching {-3,-1,+1,+3}).
+__global__ void k_pack_head2(const int8_t * __restrict__ qs, const _Float16 * __restrict__ d,
+                             uint32_t * __restrict__ w2, _Float16 * __restrict__ d2,
+                             int64_t rows, int cols) {
+    const int64_t r = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (r >= rows) return;
+    const int nb = cols / 32, ng = cols / 128;
+    const int64_t tile = r / 16;
+    const int lo = (int) (r % 16);
+    const int8_t *   qrow  = qs + r * cols;
+    const _Float16 * dtile = d + tile * (int64_t) nb * 16 + lo;
+    float wg[128];
+    uint8_t codes[128];
+    for (int g = 0; g < ng; g++) {
+        float sum_sq = 0.0f;
+        for (int sb = 0; sb < 4; sb++) {
+            const int blk = g * 4 + sb;
+            const float sc = (float) dtile[(int64_t) blk * 16];
+            for (int i = 0; i < 32; i++) {
+                const float w = (float) qrow[blk * 32 + i] * sc;
+                wg[sb * 32 + i] = w;
+                sum_sq += w * w;
+            }
+        }
+        float s = 0.9957f * sqrtf(sum_sq * (1.0f / 128.0f));
+        if (s > 1e-30f) {
+            for (int it = 0; it < 4; it++) {
+                float wl = 0.0f, ll = 0.0f;
+                const float inv = 1.0f / s;
+                for (int i = 0; i < 128; i++) {
+                    int c = (int) rintf(wg[i] * inv + 1.5f);
+                    c = c < 0 ? 0 : (c > 3 ? 3 : c);
+                    const float l = (float) c - 1.5f;
+                    wl += wg[i] * l;
+                    ll += l * l;
+                }
+                if (ll > 0.0f) s = wl / ll;
+            }
+        }
+        const _Float16 dh = (_Float16) (0.5f * s);
+        d2[(tile * (int64_t) ng + g) * 16 + lo] = dh;
+        const float sq = 2.0f * (float) dh;
+        const float inv = sq > 1e-30f ? 1.0f / sq : 0.0f;
+        for (int i = 0; i < 128; i++) {
+            int c = (int) rintf(wg[i] * inv + 1.5f);
+            codes[i] = (uint8_t) (c < 0 ? 0 : (c > 3 ? 3 : c));
+        }
+        for (int sb = 0; sb < 4; sb++) {
+            const int blk = g * 4 + sb, base = sb * 32;
+            for (int hi = 0; hi < 2; hi++) {
+                uint32_t w32 = 0;
+                for (int b = 0; b < 4; b++) {
+                    const uint32_t c0 = codes[base + hi * 8 + b];
+                    const uint32_t c1 = codes[base + hi * 8 + 4 + b];
+                    const uint32_t c2 = codes[base + 16 + hi * 8 + b];
+                    const uint32_t c3 = codes[base + 16 + hi * 8 + 4 + b];
+                    w32 |= (c0 | (c1 << 2) | (c2 << 4) | (c3 << 6)) << (b * 8);
+                }
+                w2[(tile * (int64_t) nb + blk) * 32 + hi * 16 + lo] = w32;
+            }
+        }
+    }
+}
+
+template <int NW>
+__global__ void k_head_screen_2bit(const uint32_t * __restrict__ w2, const _Float16 * __restrict__ d2,
+                                   const int8_t * __restrict__ xq, const float * __restrict__ xd,
+                                   int xs, int b_off, int cols, int N, int n_tiles,
+                                   float * __restrict__ tile_val, int32_t * __restrict__ tile_idx) {
+    const int64_t tile = blockIdx.x;
+    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int lo = lane & 15, hi = lane >> 4;
+    const int nb = cols / 32, ng = cols / 128;
+    const _Float16 * dt2 = d2 + tile * (int64_t) ng * 16 + hi * 8;
+    v8f acc = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int blk = wid; blk < nb; blk += NW) {
+        v8h dh;
+        memcpy(&dh, dt2 + (blk >> 2) * 16, 16);
+        const uint32_t w32 = w2[(tile * (int64_t) nb + blk) * 32 + lane];
+        const v2i a0 = {(int) unpack_2b_s8x4(w32),      (int) unpack_2b_s8x4(w32 >> 2)};
+        const v2i a1 = {(int) unpack_2b_s8x4(w32 >> 4), (int) unpack_2b_s8x4(w32 >> 6)};
+        const int64_t cell = (int64_t) blk * xs + b_off + lo;
+        const float dx = xd[cell];
+        v2i b0, b1;
+        memcpy(&b0, xq + cell * 32 + hi * 8, 8);
+        memcpy(&b1, xq + cell * 32 + 16 + hi * 8, 8);
+        v8i c = {0, 0, 0, 0, 0, 0, 0, 0};
+        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b0, c, false);
+        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b1, c, false);
+        for (int e = 0; e < 8; e++) acc[e] += (float) c[e] * (float) dh[e] * dx;
+    }
+    if (NW > 1) {
+        __shared__ float sum[NW][32][8];
+        for (int e = 0; e < 8; e++) sum[wid][lane][e] = acc[e];
+        __syncthreads();
+        if (wid > 0) return;
+        for (int w = 1; w < NW; w++)
+            for (int e = 0; e < 8; e++) acc[e] += sum[w][lane][e];
+    }
+    float best = -INFINITY;
+    int   bidx = 0x7fffffff;
+    for (int e = 0; e < 8; e++) {
+        const int r = (int) (tile * 16 + hi * 8 + e);
+        if (acc[e] > best || (acc[e] == best && r < bidx)) { best = acc[e]; bidx = r; }
+    }
+    const float hi_best = __shfl_down(best, 16, 32);
+    const int   hi_bidx = __shfl_down(bidx, 16, 32);
+    if (hi == 0 && lo < N) {
+        if (hi_best > best || (hi_best == best && hi_bidx < bidx)) { best = hi_best; bidx = hi_bidx; }
+        tile_val[(int64_t) lo * n_tiles + tile] = best;
+        if (tile_idx) tile_idx[(int64_t) lo * n_tiles + tile] = bidx;
+    }
+}
+
+__global__ void k_argmax_pairs(const float * __restrict__ vals, const int32_t * __restrict__ idxs,
+                               int n, int32_t * __restrict__ out) {
+    __shared__ float sv[8];
+    __shared__ int   si[8];
+    const int b = blockIdx.x, t = threadIdx.x;
+    const float *   rv = vals + (int64_t) b * n;
+    const int32_t * ri = idxs + (int64_t) b * n;
+    float best = -INFINITY;
+    int   idx  = 0x7fffffff;
+    for (int i = t; i < n; i += 256) {
+        const float v = rv[i];
+        const int   k = ri[i];
+        if (v > best || (v == best && k < idx)) { best = v; idx = k; }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down(best, off, 32);
+        const int   oi = __shfl_down(idx, off, 32);
+        if (ov > best || (ov == best && oi < idx)) { best = ov; idx = oi; }
+    }
+    if ((t & 31) == 0) { sv[t >> 5] = best; si[t >> 5] = idx; }
+    __syncthreads();
+    if (t < 8) { best = sv[t]; idx = si[t]; }
+    if (t < 32) {
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov = __shfl_down(best, off, 32);
+            const int   oi = __shfl_down(idx, off, 32);
+            if (ov > best || (ov == best && oi < idx)) { best = ov; idx = oi; }
+        }
+        if (t == 0) {
+            memcpy(&out[b * 2], &best, 4);
+            out[b * 2 + 1] = idx;
+        }
+    }
+}
+
+__global__ void k_head_pick_toph(const float * __restrict__ tile_val, int n_tiles,
+                                 int32_t * __restrict__ hot_tiles) {
+    __shared__ float sv[256];
+    __shared__ int   si[256];
+    const int b = blockIdx.x, t = threadIdx.x;
+    const float * src = tile_val + (int64_t) b * n_tiles;
+    float lv[64];
+    int   li[64];
+    int cnt = 0;
+    for (int tile = t; tile < n_tiles; tile += 256) {
+        lv[cnt] = src[tile];
+        li[cnt] = tile;
+        cnt++;
+    }
+    int32_t * dst = hot_tiles + (int64_t) b * PK_HEAD_TOPH;
+    for (int h = 0; h < PK_HEAD_TOPH; h++) {
+        float best = -INFINITY;
+        int   bidx = 0x7fffffff, bslot = -1;
+        for (int k = 0; k < cnt; k++) {
+            if (lv[k] > best || (lv[k] == best && li[k] < bidx)) {
+                best = lv[k]; bidx = li[k]; bslot = k;
+            }
+        }
+        sv[t] = best; si[t] = bidx;
+        __syncthreads();
+        if (t < 32) {
+            float wv = sv[t]; int wi = si[t];
+            for (int i = t + 32; i < 256; i += 32) {
+                if (sv[i] > wv || (sv[i] == wv && si[i] < wi)) { wv = sv[i]; wi = si[i]; }
+            }
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_down(wv, off, 32);
+                const int   oi = __shfl_down(wi, off, 32);
+                if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+            }
+            if (t == 0) { si[0] = wi; dst[h] = wi; }
+        }
+        __syncthreads();
+        if (bslot >= 0 && li[bslot] == si[0]) lv[bslot] = -INFINITY;
+        __syncthreads();
+    }
+}
+
+template <int NW>
+__global__ void k_head_verify_tiles(const int8_t * __restrict__ W, const _Float16 * __restrict__ Wd,
+                                    const int8_t * __restrict__ xq, const float * __restrict__ xd,
+                                    int xs, int b_off, int cols, const int32_t * __restrict__ hot_tiles,
+                                    float * __restrict__ cand_val, int32_t * __restrict__ cand_idx) {
+    const int h = blockIdx.x, b = blockIdx.y;
+    const int64_t tile = hot_tiles[(int64_t) b * PK_HEAD_TOPH + h];
+    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int lo = lane & 15, hi = lane >> 4;
+    const int nb = cols / 32;
+    const int8_t *   wrow = W + (tile * 16 + lo) * cols + hi * 8;
+    const _Float16 * dt   = Wd + tile * (int64_t) nb * 16 + hi * 8;
+    const int64_t xb = b_off + b;
+    v8f acc = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int blk = wid; blk < nb; blk += NW) {
+        v2i a0, a1, b0 = {0, 0}, b1 = {0, 0};
+        memcpy(&a0, wrow + blk * 32, 8);
+        memcpy(&a1, wrow + blk * 32 + 16, 8);
+        float dx = 0.0f;
+        if (lo == 0) {
+            const int64_t cell = (int64_t) blk * xs + xb;
+            dx = xd[cell];
+            memcpy(&b0, xq + cell * 32 + hi * 8, 8);
+            memcpy(&b1, xq + cell * 32 + 16 + hi * 8, 8);
+        }
+        v8i c = {0, 0, 0, 0, 0, 0, 0, 0};
+        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b0, c, false);
+        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b1, c, false);
+        if (lo == 0) {
+            v8h dh;
+            memcpy(&dh, dt + blk * 16, 16);
+            for (int e = 0; e < 8; e++) acc[e] += (float) c[e] * (float) dh[e] * dx;
+        }
+    }
+    __shared__ float sum[NW][2][8];
+    if (lo == 0) {
+        for (int e = 0; e < 8; e++) sum[wid][hi][e] = acc[e];
+    }
+    __syncthreads();
+    if (wid == 0) {
+        float best = -INFINITY;
+        int   idx  = 0x7fffffff;
+        if (lo == 0) {
+            for (int w = 1; w < NW; w++)
+                for (int e = 0; e < 8; e++) acc[e] += sum[w][hi][e];
+            for (int e = 0; e < 8; e++) {
+                const int r = (int) (tile * 16 + hi * 8 + e);
+                if (acc[e] > best || (acc[e] == best && r < idx)) { best = acc[e]; idx = r; }
+            }
+        }
+        const float ob = __shfl_down(best, 16, 32);
+        const int   oi = __shfl_down(idx, 16, 32);
+        if (lane == 0) {
+            if (ob > best || (ob == best && oi < idx)) { best = ob; idx = oi; }
+            cand_val[(int64_t) b * PK_HEAD_TOPH + h] = best;
+            cand_idx[(int64_t) b * PK_HEAD_TOPH + h] = idx;
+        }
+    }
+}
+
+__global__ void k_head_argmax_toph(const float * __restrict__ cand_val, const int32_t * __restrict__ cand_idx,
+                                   int32_t * __restrict__ out) {
+    const int b = blockIdx.x, t = threadIdx.x;
+    float best = -INFINITY;
+    int   idx  = 0x7fffffff;
+    for (int h = t; h < PK_HEAD_TOPH; h += 32) {
+        const float v = cand_val[(int64_t) b * PK_HEAD_TOPH + h];
+        const int   i = cand_idx[(int64_t) b * PK_HEAD_TOPH + h];
+        if (v > best || (v == best && i < idx)) { best = v; idx = i; }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down(best, off, 32);
+        const int   oi = __shfl_down(idx, off, 32);
+        if (ov > best || (ov == best && oi < idx)) { best = ov; idx = oi; }
+    }
+    if (t == 0) {
+        memcpy(&out[b * 2], &best, 4);
+        out[b * 2 + 1] = idx;
+    }
+}
+
+__global__ void k_quant_rows(const float * __restrict__ xf, int D, int8_t * __restrict__ xq,
+                             float * __restrict__ xd, int xs) {
+    const int b = blockIdx.x;
+    const float * r = xf + (int64_t) b * D;
+    for (int e = threadIdx.x; e < D; e += 256) quant_block(r[e], xq, xd, xs, b, e);
+}
+
 // grid (B), block 256. out[b] = {max logit bits, index} over n logits; lowest index wins ties.
 __global__ void k_argmax(const float * __restrict__ logits, int64_t n, int64_t stride, int32_t * __restrict__ out) {
     __shared__ float bv[256];
@@ -868,6 +1158,33 @@ void pk_pick(hipStream_t s, const int32_t * own, const int32_t * peer, int own_v
 
 void pk_argmax(hipStream_t s, const float * logits, int64_t n, int64_t stride, int B, int32_t * out) {
     hipLaunchKernelGGL(k_argmax, dim3(B), dim3(256), 0, s, logits, n, stride, out);
+}
+
+void pk_pack_head2(hipStream_t s, const int8_t * qs, const void * d, uint32_t * w2, uint16_t * d2, int64_t rows,
+                   int cols) {
+    hipLaunchKernelGGL(k_pack_head2, dim3((uint32_t) ((rows + 63) / 64)), dim3(64), 0, s, qs, (const _Float16 *) d, w2,
+                       (_Float16 *) d2, rows, cols);
+}
+
+void pk_head_screen(hipStream_t s, const uint32_t * w2, const void * d2, const int8_t * W, const void * Wd,
+                    const int8_t * xq, const float * xd, int xs, int b_off, int64_t rows, int cols, int N,
+                    int verify_exact, float * tile_val, int32_t * tile_idx, int32_t * hot_tiles, float * cand_val,
+                    int32_t * cand_idx, int32_t * out) {
+    const int n_tiles = (int) (rows / 16);
+    hipLaunchKernelGGL((k_head_screen_2bit<4>), dim3((uint32_t) n_tiles), dim3(128), 0, s, w2, (const _Float16 *) d2,
+                       xq, xd, xs, b_off, cols, N, n_tiles, tile_val, verify_exact ? nullptr : tile_idx);
+    if (!verify_exact) {
+        hipLaunchKernelGGL(k_argmax_pairs, dim3(N), dim3(256), 0, s, tile_val, tile_idx, n_tiles, out);
+        return;
+    }
+    hipLaunchKernelGGL(k_head_pick_toph, dim3(N), dim3(256), 0, s, tile_val, n_tiles, hot_tiles);
+    hipLaunchKernelGGL((k_head_verify_tiles<4>), dim3(PK_HEAD_TOPH, N), dim3(128), 0, s, W, (const _Float16 *) Wd, xq,
+                       xd, xs, b_off, cols, hot_tiles, cand_val, cand_idx);
+    hipLaunchKernelGGL(k_head_argmax_toph, dim3(N), dim3(32), 0, s, cand_val, cand_idx, out);
+}
+
+void pk_quant_rows(hipStream_t s, const float * xf, int D, int B, int8_t * xq, float * xd, int xs) {
+    hipLaunchKernelGGL(k_quant_rows, dim3(B), dim3(256), 0, s, xf, D, xq, xd, xs);
 }
 
 } // extern "C"
