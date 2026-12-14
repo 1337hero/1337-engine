@@ -199,12 +199,17 @@ pub struct LayerW {
     pub down: Mat,
 }
 
+/// 2-bit Lloyd-Max LM-head screen, WMMA-tiled for a single 128B wave load per 16x32 block.
+pub struct Head2 {
+    pub w2: DevBuf<u32>,
+    pub d2: DevBuf<u16>,
+}
+
 /// The GGUF's multi-token-prediction head: one extra attention block fed by
 /// `eh_proj([enorm(embed(token)) | hnorm(h_prev)])`, sharing the trunk's embedding and LM head.
 pub struct MtpW {
-    /// LM head rows for the first `draft_vocab` token ids only (this rank's share). Drafting
-    /// over a subset is free of risk: every draft is checked against the full head.
-    pub draft_head: Mat,
+    /// Pruned Q8_0 head fallback when `FCL_HEAD_SCREEN=0`; omitted when `head2` is active.
+    pub draft_head: Option<Mat>,
     pub draft_v0: usize,
     pub eh_proj: Mat,
     pub enorm: DevBuf<f32>,
@@ -216,6 +221,7 @@ pub struct MtpW {
 pub struct Weights {
     pub embd: Mat,
     pub head: Mat,
+    pub head2: Option<Head2>,
     pub out_norm: DevBuf<f32>,
     pub layers: Vec<LayerW>,
     pub mtp: Option<MtpW>,
@@ -449,6 +455,32 @@ impl<'a> Loader<'a> {
     ) -> Result<Weights, String> {
         let embd = self.mat(&[("token_embd.weight".into(), vec![(0, hp.vocab)])], &[])?;
         let head = self.mat(&[("output.weight".into(), vec![sh.split(hp.vocab)])], &[])?;
+        let want_screen = std::env::var("FCL_HEAD_SCREEN")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+        let head2 = if want_screen
+            && head.rows % 16 == 0
+            && head.cols % 128 == 0
+            && head.rows / 16 <= hip::HEAD_MAX_TILES
+        {
+            let w2 = DevBuf::new((head.rows / 16) * (head.cols / 32) * 32);
+            let d2 = DevBuf::new((head.rows / 16) * (head.cols / 128) * 16);
+            // SAFETY: head buffers are freshly populated on self.s; w2/d2 match the exact tile geometry.
+            unsafe {
+                hip::pk_pack_head2(
+                    self.s,
+                    head.qs.ptr(),
+                    head.d.ptr(),
+                    w2.ptr(),
+                    d2.ptr(),
+                    head.rows as i64,
+                    head.cols as i32,
+                );
+            }
+            Some(Head2 { w2, d2 })
+        } else {
+            None
+        };
         let out_norm = self.vec("output_norm.weight")?;
         let mut layers = Vec::with_capacity(hp.n_layer);
         for l in 0..hp.n_layer {
@@ -460,9 +492,13 @@ impl<'a> Loader<'a> {
             let n = |s: &str| format!("blk.{l}.nextn.{s}.weight");
             let per_rank = draft_vocab.min(hp.vocab) / sh.n / 16 * 16;
             let draft_v0 = sh.rank * per_rank;
+            let draft_head = if head2.is_none() {
+                Some(self.mat(&[("output.weight".into(), vec![(draft_v0, per_rank)])], &[])?)
+            } else {
+                None
+            };
             Some(MtpW {
-                draft_head: self
-                    .mat(&[("output.weight".into(), vec![(draft_v0, per_rank)])], &[])?,
+                draft_head,
                 draft_v0,
                 eh_proj: self.mat(&[(n("eh_proj"), vec![(0, hp.d)])], &[])?,
                 enorm: self.vec(&n("enorm"))?,
@@ -476,6 +512,7 @@ impl<'a> Loader<'a> {
         Ok(Weights {
             embd,
             head,
+            head2,
             out_norm,
             layers,
             mtp,
