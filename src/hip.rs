@@ -16,6 +16,8 @@ const DEVICE_TO_DEVICE: c_int = 3;
 
 pub const MAX_GROUPS: usize = 4;
 pub const BMAX: usize = 16;
+pub const HEAD_TOPH: usize = 16;
+pub const HEAD_MAX_TILES: usize = 256 * 64;
 /// Decode attention segment length in cache slots, and floats per segment partial (see kernels.cpp).
 pub const ATTN_SEG_SLOTS: usize = 16 * 16;
 pub const ATTN_PART: usize = 16 * 256 + 32 * 4;
@@ -251,6 +253,45 @@ unsafe extern "C" {
         b: i32,
     );
     pub fn pk_argmax(s: Stream, logits: *const f32, n: i64, stride: i64, b: i32, out: *mut i32);
+    pub fn pk_pack_head2(
+        s: Stream,
+        qs: *const i8,
+        d: *const u16,
+        w2: *mut u32,
+        d2: *mut u16,
+        rows: i64,
+        cols: i32,
+    );
+    pub fn pk_head_screen(
+        s: Stream,
+        w2: *const u32,
+        d2: *const u16,
+        w: *const i8,
+        wd: *const u16,
+        xq: *const i8,
+        xd: *const f32,
+        xs: i32,
+        b_off: i32,
+        rows: i64,
+        cols: i32,
+        n: i32,
+        verify_exact: i32,
+        tile_val: *mut f32,
+        tile_idx: *mut i32,
+        hot_tiles: *mut i32,
+        cand_val: *mut f32,
+        cand_idx: *mut i32,
+        out: *mut i32,
+    );
+    pub fn pk_quant_rows(
+        s: Stream,
+        xf: *const f32,
+        d: i32,
+        b: i32,
+        xq: *mut i8,
+        xd: *mut f32,
+        xs: i32,
+    );
 }
 
 #[track_caller]

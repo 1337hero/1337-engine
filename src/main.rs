@@ -485,10 +485,13 @@ fn generate(g: &Gguf, args: &[String]) -> ExitCode {
     let n_draft = num("--draft", 0).min(hip::BMAX - 1);
     let mut out_ids = vec![next];
     let (mut steps, mut drafted, mut accepted) = (0usize, 0usize, 0usize);
+    let mut timing = sched::StepTiming::default();
     while out_ids.len() < n_gen {
         steps += 1;
         if n_draft == 0 {
+            let tv = Instant::now();
             let out = eng.step(&[(0, &[next], false)]);
+            timing.add(1, 0.0, tv.elapsed().as_secs_f64());
             eng.accept(0, 1);
             next = out[0].token;
             out_ids.push(next);
@@ -496,10 +499,14 @@ fn generate(g: &Gguf, args: &[String]) -> ExitCode {
         }
         // Self-speculative step: draft with the MTP head, verify all rows in one trunk pass,
         // keep the longest prefix the trunk agrees with. Output is the trunk's own greedy choice.
+        let td = Instant::now();
         let drafts = eng.draft(&[(0, next)], n_draft).remove(0);
+        let draft_s = td.elapsed().as_secs_f64();
         let mut rows = vec![next];
         rows.extend(&drafts);
+        let tv = Instant::now();
         let out = eng.step(&[(0, &rows, false)]);
+        timing.add(rows.len(), draft_s, tv.elapsed().as_secs_f64());
         let mut a = 1;
         while a <= drafts.len() && out[a - 1].token == drafts[a - 1] {
             a += 1;
@@ -523,6 +530,9 @@ fn generate(g: &Gguf, args: &[String]) -> ExitCode {
         p.borrow().report();
     }
     let dt = t2.elapsed().as_secs_f64();
+    if std::env::var_os("FCL_STEP_STATS").is_some() {
+        timing.report(drafted, accepted, out_ids.len() - 1, dt);
+    }
     eprintln!(
         "decode {} tokens in {:.3}s = {:.2} tok/s",
         out_ids.len() - 1,
