@@ -3,6 +3,8 @@
 mod api;
 mod chat;
 mod engine;
+#[allow(dead_code)]
+mod fitq;
 mod gguf;
 mod hip;
 mod model;
