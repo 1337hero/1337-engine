@@ -58,6 +58,10 @@ fn main() -> ExitCode {
     let cmd = args[1].as_str();
     let path = &args[2];
 
+    if let Some(dir) = qwen4_model_dir(std::path::Path::new(path)) {
+        return fitq_dispatch(cmd, &dir, &args[3..]);
+    }
+
     let gguf = match Gguf::open(path) {
         Ok(g) => g,
         Err(e) => {
@@ -91,6 +95,84 @@ fn main() -> ExitCode {
             None => usage(),
         },
         _ => usage(),
+    }
+}
+
+fn qwen4_model_dir(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    if path.is_dir() && path.join("model.fitq").exists() {
+        return Some(path.to_path_buf());
+    }
+    if path.extension().and_then(|s| s.to_str()) == Some("fitq") {
+        return path.parent().map(std::path::Path::to_path_buf);
+    }
+    None
+}
+
+fn fitq_dispatch(cmd: &str, dir: &std::path::Path, args: &[String]) -> ExitCode {
+    match cmd {
+        "encode" => {
+            let tok = match tokenizer::Tokenizer::from_qwen4_dir(dir) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("tokenizer: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let text = match args.first().map(String::as_str) {
+                Some("-") => std::io::read_to_string(std::io::stdin()).unwrap_or_default(),
+                other => other.unwrap_or("").to_string(),
+            };
+            let ids = tok.encode_segment(&text, false);
+            println!(
+                "{}",
+                ids.iter()
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            println!(
+                "# vocab {} decoded {:?}",
+                tok.vocab_size(),
+                tok.decode(&ids)
+            );
+            ExitCode::SUCCESS
+        }
+        "render" => {
+            let Some(text) = args.first() else {
+                return usage();
+            };
+            let tok = match tokenizer::Tokenizer::from_qwen4_dir(dir) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("tokenizer: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let tmpl = chat::ChatTemplate::qwen4();
+            let msgs = serde_json::json!([{"role": "user", "content": text}]);
+            let kw = think_kwargs(args);
+            match (tmpl.render(&msgs, None, &kw), tmpl.encode(&tok, &msgs, None, &kw)) {
+                (Ok(p), Ok(ids)) => {
+                    println!("{p}");
+                    println!(
+                        "ids {}",
+                        ids.iter()
+                            .map(|i| i.to_string())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    );
+                    ExitCode::SUCCESS
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        _ => {
+            eprintln!("FITQ command {cmd:?} not wired yet");
+            ExitCode::FAILURE
+        }
     }
 }
 
