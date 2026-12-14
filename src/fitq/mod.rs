@@ -630,4 +630,355 @@ mod tests {
             assert_eq!(fq.tensors.len(), 117);
         }
     }
+
+    #[test]
+    fn gpu_fitq_kernels_match_cpu_reference_and_bench() {
+        use crate::hip::{self, DevBuf};
+        use std::time::Instant;
+
+        let trunk = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
+        if !trunk.exists() {
+            return;
+        }
+        let n_dev = hip::init();
+        if n_dev == 0 {
+            return;
+        }
+        let dev = if n_dev > 1 { 1 } else { 0 };
+        hip::set_device(dev);
+        let stream = hip::stream_create();
+        let fq = Fitq::open(trunk).expect("open trunk");
+
+        let check_case = |tname: &str| {
+            let rec = fq.get(tname).unwrap().clone();
+            let (rows, cols) = (rec.shape[0], rec.shape[1]);
+            let (_, w_orig) = fq.decode_f32(tname).unwrap();
+            let b = 8usize;
+            let mut x_host = vec![0.0f32; b * cols];
+            for (i, v) in x_host.iter_mut().enumerate() {
+                *v = ((i as f32 * 0.137).sin()) * 0.8 + ((i as f32 * 0.031).cos()) * 0.2;
+            }
+            let mut y_ref = vec![0.0f32; b * rows];
+            for bi in 0..b {
+                let xr = &x_host[bi * cols..(bi + 1) * cols];
+                for r in 0..rows {
+                    let wr = &w_orig[r * cols..(r + 1) * cols];
+                    let mut acc = 0.0f64;
+                    for c in 0..cols {
+                        acc += (wr[c] as f64) * (xr[c] as f64);
+                    }
+                    y_ref[bi * rows + r] = acc as f32;
+                }
+            }
+
+            let d_x = DevBuf::<f32>::new(b * cols);
+            let d_xq = DevBuf::<i8>::new(16 * cols);
+            let d_xd = DevBuf::<f32>::new(16 * (cols / 32));
+            let d_xtot = DevBuf::<f32>::new(16);
+            let d_y = DevBuf::<f32>::new(b * rows);
+            unsafe {
+                hip::upload_raw(
+                    d_x.ptr() as *mut u8,
+                    x_host.as_ptr() as *const u8,
+                    x_host.len() * 4,
+                    stream,
+                );
+            }
+
+            match &rec.kind {
+                RecordKind::Plain8 {
+                    rot_in,
+                    rot_out,
+                    sign_in,
+                    s_row,
+                    u8_part,
+                    out_signs,
+                } => {
+                    let sb = fq.get(sign_in.as_deref().unwrap()).unwrap();
+                    let sbytes = match &sb.kind {
+                        RecordKind::Signs { bits, .. } => fq.read_span(*bits).unwrap(),
+                        _ => unreachable!(),
+                    };
+                    let d_sin = DevBuf::<u32>::new(sbytes.len() / 4);
+                    let sr_b = fq.read_span(*s_row).unwrap();
+                    let d_sr = DevBuf::<u16>::new(sr_b.len() / 2);
+                    let w_b = fq.read_span(*u8_part).unwrap();
+                    let d_w = DevBuf::<u8>::new(w_b.len());
+                    let os_b = fq.read_span(out_signs.unwrap()).unwrap();
+                    let d_os = DevBuf::<u32>::new(os_b.len() / 4);
+                    unsafe {
+                        hip::upload_raw(d_sin.ptr() as *mut u8, sbytes.as_ptr(), sbytes.len(), stream);
+                        hip::upload_raw(d_sr.ptr() as *mut u8, sr_b.as_ptr(), sr_b.len(), stream);
+                        hip::upload_raw(d_w.ptr(), w_b.as_ptr(), w_b.len(), stream);
+                        hip::upload_raw(d_os.ptr() as *mut u8, os_b.as_ptr(), os_b.len(), stream);
+                        hip::fk_had_quant(
+                            stream,
+                            d_x.ptr(),
+                            d_sin.ptr(),
+                            cols as i32,
+                            *rot_in as i32,
+                            b as i32,
+                            d_xq.ptr(),
+                            d_xd.ptr(),
+                            d_xtot.ptr(),
+                            16,
+                        );
+                        hip::fk_plain8(
+                            stream,
+                            d_w.ptr(),
+                            d_sr.ptr(),
+                            d_xq.ptr(),
+                            d_xd.ptr(),
+                            16,
+                            0,
+                            d_y.ptr(),
+                            rows as i64,
+                            cols as i32,
+                            b as i32,
+                            rows as i32,
+                        );
+                        assert_eq!(*rot_out, 128);
+                        hip::fk_had_out128(stream, d_y.ptr(), d_os.ptr(), rows as i32, b as i32, rows as i32);
+                    }
+                    let mut y_gpu = vec![0.0f32; b * rows];
+                    unsafe {
+                        hip::download_raw(
+                            y_gpu.as_mut_ptr() as *mut u8,
+                            d_y.ptr() as *const u8,
+                            y_gpu.len() * 4,
+                            stream,
+                        );
+                    }
+                    hip::sync(stream);
+                    let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+                    for (&a, &r) in y_gpu.iter().zip(&y_ref) {
+                        dot += (a as f64) * (r as f64);
+                        na += (a as f64) * (a as f64);
+                        nb += (r as f64) * (r as f64);
+                    }
+                    let cos = dot / (na.sqrt() * nb.sqrt());
+                    let iters = 200;
+                    let t0 = Instant::now();
+                    for _ in 0..iters {
+                        unsafe {
+                            hip::fk_plain8(
+                                stream,
+                                d_w.ptr(),
+                                d_sr.ptr(),
+                                d_xq.ptr(),
+                                d_xd.ptr(),
+                                16,
+                                0,
+                                d_y.ptr(),
+                                rows as i64,
+                                cols as i32,
+                                b as i32,
+                                rows as i32,
+                            );
+                        }
+                    }
+                    hip::sync(stream);
+                    let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                    let bytes = (w_b.len() + sr_b.len()) as f64;
+                    eprintln!(
+                        "[fitq-gpu] {tname} plain8 [{rows}x{cols}] B={b}: cos={cos:.7} | {us:.1} us ({:.0} GB/s)",
+                        bytes / (us * 1e3)
+                    );
+                    assert!(cos > 0.9999, "{tname} cosine {cos} < 0.9999");
+                    return;
+                }
+                RecordKind::Packed {
+                    code,
+                    unit,
+                    rot_in,
+                    rot_out,
+                    sign_in,
+                    s_row,
+                    streams,
+                    out_signs,
+                } => {
+                    let sb = fq.get(sign_in.as_deref().unwrap()).unwrap();
+                    let sbytes = match &sb.kind {
+                        RecordKind::Signs { bits, .. } => fq.read_span(*bits).unwrap(),
+                        _ => unreachable!(),
+                    };
+                    let d_sin = DevBuf::<u32>::new(sbytes.len() / 4);
+                    let sr_b = fq.read_span(*s_row).unwrap();
+                    let d_sr = DevBuf::<u16>::new(sr_b.len() / 2);
+                    let st_b = fq.read_span(*streams).unwrap();
+                    let d_st = DevBuf::<u32>::new(st_b.len() / 4);
+                    let os_b = fq.read_span(out_signs.unwrap()).unwrap();
+                    let d_os = DevBuf::<u32>::new(os_b.len() / 4);
+                    let is_t6 = i32::from(code.name == codec::CodeName::T6);
+                    unsafe {
+                        hip::upload_raw(d_sin.ptr() as *mut u8, sbytes.as_ptr(), sbytes.len(), stream);
+                        hip::upload_raw(d_sr.ptr() as *mut u8, sr_b.as_ptr(), sr_b.len(), stream);
+                        hip::upload_raw(d_st.ptr() as *mut u8, st_b.as_ptr(), st_b.len(), stream);
+                        hip::upload_raw(d_os.ptr() as *mut u8, os_b.as_ptr(), os_b.len(), stream);
+                        hip::fk_had_quant(
+                            stream,
+                            d_x.ptr(),
+                            d_sin.ptr(),
+                            cols as i32,
+                            *rot_in as i32,
+                            b as i32,
+                            d_xq.ptr(),
+                            d_xd.ptr(),
+                            d_xtot.ptr(),
+                            16,
+                        );
+                        hip::fk_packed(
+                            stream,
+                            is_t6,
+                            d_st.ptr(),
+                            d_sr.ptr(),
+                            *unit,
+                            d_xq.ptr(),
+                            d_xd.ptr(),
+                            d_xtot.ptr(),
+                            16,
+                            0,
+                            d_y.ptr(),
+                            rows as i64,
+                            cols as i32,
+                            b as i32,
+                            rows as i32,
+                        );
+                        assert_eq!(*rot_out, 128);
+                        hip::fk_had_out128(stream, d_y.ptr(), d_os.ptr(), rows as i32, b as i32, rows as i32);
+                    }
+                }
+                _ => unreachable!(),
+            }
+
+            let mut y_gpu = vec![0.0f32; b * rows];
+            unsafe {
+                hip::download_raw(
+                    y_gpu.as_mut_ptr() as *mut u8,
+                    d_y.ptr() as *const u8,
+                    y_gpu.len() * 4,
+                    stream,
+                );
+            }
+            hip::sync(stream);
+            let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+            for (&a, &r) in y_gpu.iter().zip(&y_ref) {
+                dot += (a as f64) * (r as f64);
+                na += (a as f64) * (a as f64);
+                nb += (r as f64) * (r as f64);
+            }
+            let cos = dot / (na.sqrt() * nb.sqrt());
+            eprintln!("[fitq-gpu] {tname}: cosine={cos:.7}");
+            assert!(cos > 0.9999, "{tname} cosine {cos} < 0.9999");
+        };
+
+        check_case("model.language_model.layers.0.linear_attn.in_proj_qkv.weight");
+        check_case("model.language_model.layers.1.mlp.experts.0.gate_up");
+        check_case("model.language_model.layers.0.mlp.experts.0.down");
+
+        // Grouped MoE top-8-of-256 benchmark on all 256 mixed t4/t6 experts of layer 1 gate_up ([1024, 2048]).
+        let (rows, cols) = (1024usize, 2048usize);
+        let mut all_st = Vec::<u8>::new();
+        let mut word_offs = vec![0i64; 256];
+        let mut is_t6_vec = vec![0u8; 256];
+        let mut exp_bytes = vec![0usize; 256];
+        let mut all_sr = vec![0u8; 256 * rows * 2];
+        let mut units = vec![0.0f32; 256];
+        for e in 0..256 {
+            let nm = format!("model.language_model.layers.1.mlp.experts.{e}.gate_up");
+            let rec = fq.get(&nm).unwrap();
+            if let RecordKind::Packed { code, unit, s_row, streams, .. } = &rec.kind {
+                word_offs[e] = (all_st.len() / 4) as i64;
+                is_t6_vec[e] = u8::from(code.name == codec::CodeName::T6);
+                exp_bytes[e] = streams.len + s_row.len;
+                units[e] = *unit;
+                let prev = all_st.len();
+                all_st.resize(prev + streams.len, 0);
+                fq.read_span_into(*streams, &mut all_st[prev..]).unwrap();
+                fq.read_span_into(*s_row, &mut all_sr[e * rows * 2..(e + 1) * rows * 2])
+                    .unwrap();
+            }
+        }
+        let d_st = DevBuf::<u32>::new(all_st.len() / 4);
+        let d_wo = DevBuf::<i64>::new(256);
+        let d_t6 = DevBuf::<u8>::new(256);
+        let d_sr = DevBuf::<u16>::new(all_sr.len() / 2);
+        let d_u = DevBuf::<f32>::new(256);
+        let d_xq = DevBuf::<i8>::zeroed(16 * cols, stream);
+        let d_xd = DevBuf::<f32>::zeroed(16 * (cols / 32), stream);
+        let d_xtot = DevBuf::<f32>::zeroed(16, stream);
+        let n_pairs = 64usize; // B=8 * top-8
+        let tok_idx: Vec<i32> = (0..n_pairs).map(|p| (p / 8) as i32).collect();
+        let exp_ids: Vec<i32> = (0..n_pairs).map(|p| ((p * 37) % 256) as i32).collect();
+        let uniq_ids = {
+            let mut s = exp_ids.clone();
+            s.sort();
+            s.dedup();
+            s
+        };
+        let d_ti = DevBuf::<i32>::new(n_pairs);
+        let d_ei = DevBuf::<i32>::new(n_pairs);
+        let d_y = DevBuf::<f32>::new(n_pairs * rows);
+        unsafe {
+            hip::upload_raw(d_st.ptr() as *mut u8, all_st.as_ptr(), all_st.len(), stream);
+            hip::upload_raw(d_wo.ptr() as *mut u8, word_offs.as_ptr() as *const u8, 256 * 8, stream);
+            hip::upload_raw(d_t6.ptr(), is_t6_vec.as_ptr(), 256, stream);
+            hip::upload_raw(d_sr.ptr() as *mut u8, all_sr.as_ptr(), all_sr.len(), stream);
+            hip::upload_raw(d_u.ptr() as *mut u8, units.as_ptr() as *const u8, 256 * 4, stream);
+            hip::upload_raw(d_ti.ptr() as *mut u8, tok_idx.as_ptr() as *const u8, n_pairs * 4, stream);
+            hip::upload_raw(d_ei.ptr() as *mut u8, exp_ids.as_ptr() as *const u8, n_pairs * 4, stream);
+            hip::fk_moe_pairs(
+                stream,
+                d_st.ptr(),
+                d_wo.ptr(),
+                d_t6.ptr(),
+                d_sr.ptr(),
+                d_u.ptr(),
+                rows as i32,
+                cols as i32,
+                n_pairs as i32,
+                d_ti.ptr(),
+                d_ei.ptr(),
+                d_xq.ptr(),
+                d_xd.ptr(),
+                d_xtot.ptr(),
+                16,
+                d_y.ptr(),
+            );
+        }
+        hip::sync(stream);
+        let iters = 200;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            unsafe {
+                hip::fk_moe_pairs(
+                    stream,
+                    d_st.ptr(),
+                    d_wo.ptr(),
+                    d_t6.ptr(),
+                    d_sr.ptr(),
+                    d_u.ptr(),
+                    rows as i32,
+                    cols as i32,
+                    n_pairs as i32,
+                    d_ti.ptr(),
+                    d_ei.ptr(),
+                    d_xq.ptr(),
+                    d_xd.ptr(),
+                    d_xtot.ptr(),
+                    16,
+                    d_y.ptr(),
+                );
+            }
+        }
+        hip::sync(stream);
+        let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        let uniq_bytes: usize = uniq_ids.iter().map(|&e| exp_bytes[e as usize]).sum();
+        eprintln!(
+            "[fitq-gpu] MoE mixed t4/t6 [1024x2048] B=8x8 ({} unique experts, {:.2} MB): {us:.1} us ({:.0} GB/s effective)",
+            uniq_ids.len(),
+            uniq_bytes as f64 / 1e6,
+            uniq_bytes as f64 / (us * 1e3)
+        );
+    }
 }

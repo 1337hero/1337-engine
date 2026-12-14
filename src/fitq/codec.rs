@@ -35,18 +35,35 @@ pub struct CodeType {
 impl CodeType {
     pub fn from_str(s: &str) -> Option<Self> {
         Some(match s {
-            "t2" => Self::new(CodeName::T2, 32, 8, 16, 32347, 0, 0, false, 0, 0),
-            "t2p5" => Self::new(CodeName::T2p5, 32, 10, 20, 32347, 0, 0, false, 0, 0),
-            "t3" => Self::new(CodeName::T3, 32, 12, 24, 32347, 0, 0, false, 0, 0),
-            "t3p5" => Self::new(CodeName::T3p5, 24, 14, 28, 5376, 6, 2, true, 1, 4),
-            "t4" => Self::new(CodeName::T4, 32, 16, 32, 7296, 8, 2, false, 1, 4),
-            "t5" => Self::new(CodeName::T5, 32, 20, 40, 29312, 8, 3, false, 4, 7),
-            "t6" => Self::new(CodeName::T6, 32, 24, 48, 28800, 8, 4, false, 4, 3),
+            "t2" => Self::sya(CodeName::T2, 8, 16),
+            "t2p5" => Self::sya(CodeName::T2p5, 10, 20),
+            "t3" => Self::sya(CodeName::T3, 12, 24),
+            "t3p5" => Self::split(CodeName::T3p5, 24, 14, 28, 5376, 6, 2, true, 1, 4),
+            "t4" => Self::split(CodeName::T4, 32, 16, 32, 7296, 8, 2, false, 1, 4),
+            "t5" => Self::split(CodeName::T5, 32, 20, 40, 29312, 8, 3, false, 4, 7),
+            "t6" => Self::split(CodeName::T6, 32, 24, 48, 28800, 8, 4, false, 4, 3),
             _ => return None,
         })
     }
 
-    const fn new(
+    const fn sya(name: CodeName, ks: usize, w: usize) -> Self {
+        Self {
+            name,
+            v: 4,
+            l: 32,
+            ks,
+            w,
+            c256: 32347,
+            ks_c: 0,
+            f_bits: 0,
+            is_q2: false,
+            sc: 0,
+            delta: 0,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    const fn split(
         name: CodeName,
         l: usize,
         ks: usize,

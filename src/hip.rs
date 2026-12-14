@@ -292,6 +292,80 @@ unsafe extern "C" {
         xd: *mut f32,
         xs: i32,
     );
+    #[allow(dead_code)]
+    pub fn fk_had_quant(
+        s: Stream,
+        x: *const f32,
+        sign_bits: *const u32,
+        k: i32,
+        rot_in: i32,
+        b: i32,
+        xq: *mut i8,
+        xd: *mut f32,
+        xtot: *mut f32,
+        xs: i32,
+    );
+    #[allow(dead_code)]
+    pub fn fk_had_out128(
+        s: Stream,
+        y: *mut f32,
+        out_signs: *const u32,
+        rows: i32,
+        b: i32,
+        y_stride: i32,
+    );
+    #[allow(dead_code)]
+    pub fn fk_plain8(
+        s: Stream,
+        u8_w: *const u8,
+        s_row: *const u16,
+        xq: *const i8,
+        xd: *const f32,
+        xs: i32,
+        b_off: i32,
+        y: *mut f32,
+        rows: i64,
+        cols: i32,
+        n: i32,
+        y_stride: i32,
+    );
+    #[allow(dead_code)]
+    pub fn fk_packed(
+        s: Stream,
+        is_t6: i32,
+        streams: *const u32,
+        s_row: *const u16,
+        unit: f32,
+        xq: *const i8,
+        xd: *const f32,
+        xtot: *const f32,
+        xs: i32,
+        b_off: i32,
+        y: *mut f32,
+        rows: i64,
+        cols: i32,
+        n: i32,
+        y_stride: i32,
+    );
+    #[allow(dead_code)]
+    pub fn fk_moe_pairs(
+        s: Stream,
+        all_streams: *const u32,
+        exp_word_off: *const i64,
+        exp_is_t6: *const u8,
+        all_srow: *const u16,
+        exp_units: *const f32,
+        rows: i32,
+        cols: i32,
+        n_pairs: i32,
+        tok_idx: *const i32,
+        exp_ids: *const i32,
+        xq: *const i8,
+        xd: *const f32,
+        xtot: *const f32,
+        xs: i32,
+        y: *mut f32,
+    );
 }
 
 #[track_caller]
