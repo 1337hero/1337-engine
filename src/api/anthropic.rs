@@ -21,7 +21,7 @@ use super::toolcall::{ToolCall, ToolCallParser, tool_calls_to_anthropic};
 pub fn parse_request(
     req: &Value,
     template: &ChatTemplate,
-    _tok: &Tokenizer,
+    tok: &Tokenizer,
     default_kwargs: &Map<String, Value>,
     defaults: &SampleParams,
 ) -> Result<GenRequest, String> {
@@ -40,14 +40,13 @@ pub fn parse_request(
     // The Messages API thinks only when asked: {"type": "enabled", ...} turns it on, and a
     // request without a `thinking` field gets none, whatever the server's own default is.
     let mut kwargs = default_kwargs.clone();
+    kwargs.remove("reasoning_effort");
     let wants_thinking = req.pointer("/thinking/type").and_then(Value::as_str) == Some("enabled");
     kwargs.insert("enable_thinking".into(), Value::Bool(wants_thinking));
 
     let prompt_text = template.render(&messages, tools.as_ref(), &kwargs)?;
-    let thinking_enabled = kwargs
-        .get("enable_thinking")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let prompt_ids = Some(template.encode(tok, &messages, tools.as_ref(), &kwargs)?);
+    let thinking_enabled = template.thinking_enabled(&kwargs);
 
     // Extract sampling params (Anthropic names)
     let f = |k: &str| req.get(k).and_then(Value::as_f64);
@@ -76,7 +75,7 @@ pub fn parse_request(
 
     Ok(GenRequest {
         prompt_text,
-        prompt_ids: None,
+        prompt_ids,
         max_tokens,
         sampling,
         stop,
@@ -679,11 +678,11 @@ pub fn count_tokens(
     if let Some(thinking) = req.get("thinking")
         && let Some(enabled) = thinking.get("enabled").and_then(Value::as_bool)
     {
+        kwargs.remove("reasoning_effort");
         kwargs.insert("enable_thinking".into(), Value::Bool(enabled));
     }
 
-    let prompt_text = template.render(&messages, tools.as_ref(), &kwargs)?;
-    let tokens = tok.encode(&prompt_text, true);
+    let tokens = template.encode(tok, &messages, tools.as_ref(), &kwargs)?;
 
     Ok(json!({
         "input_tokens": tokens.len()
