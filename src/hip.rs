@@ -383,6 +383,69 @@ unsafe extern "C" {
         pos0: i32,
         b: i32,
     );
+    pub fn fk_qsa_idx_qk(
+        s: Stream,
+        qk_in: *const f32,
+        q_nw: *const u16,
+        q_out: *mut f32,
+        k_out: *mut f32,
+        pos0: i32,
+        b: i32,
+    );
+    pub fn fk_qsa_idx_finalize(
+        s: Stream,
+        k_raw: *const f32,
+        k_nw: *const u16,
+        tail: *mut f32,
+        tail_steps: *mut f32,
+        kc_out: *mut u16,
+        pos0: i32,
+        b: i32,
+        commit: i32,
+    );
+    pub fn fk_qsa_idx_score(
+        s: Stream,
+        idx_q: *const f32,
+        kc: *const u16,
+        scores: *mut f32,
+        pos0: i32,
+        b: i32,
+        stride: i32,
+    );
+    pub fn fk_qsa_idx_topk(
+        s: Stream,
+        scores: *const f32,
+        sel: *mut i32,
+        sel_n: *mut i32,
+        pos0: i32,
+        b: i32,
+        stride: i32,
+    );
+    pub fn fk_qsa_attn_sparse(
+        s: Stream,
+        q_in: *const f32,
+        sel: *const i32,
+        sel_n: *const i32,
+        kc: *const u16,
+        vc: *const u16,
+        pm: *mut f32,
+        pl: *mut f32,
+        pacc: *mut f32,
+        hq: i32,
+        hkv: i32,
+        pos0: i32,
+        b: i32,
+    );
+    pub fn fk_qsa_attn_merge(
+        s: Stream,
+        pm: *const f32,
+        pl: *const f32,
+        pacc: *const f32,
+        qg_in: *const f32,
+        out: *mut f32,
+        hq: i32,
+        b: i32,
+    );
     pub fn fk_moe_route(
         s: Stream,
         logits: *const f32,
