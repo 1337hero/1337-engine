@@ -4,7 +4,33 @@
 //! basis; this module provides container-level validation, exact/table decoding, and CPU
 //! reference decoding verified against the official `fitq-golden/1` conformance vectors.
 
-use crate::gguf::dequant::{bf16_bits_to_f32, f16_bits_to_f32};
+pub(crate) fn bf16_bits_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+pub(crate) fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = ((bits & 0x8000) as u32) << 16;
+    let exp = ((bits >> 10) & 0x1f) as u32;
+    let frac = (bits & 0x03ff) as u32;
+    let f_bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut m = frac;
+            let mut e = 127 - 14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (e << 23) | ((m & 0x03ff) << 13)
+        }
+    } else if exp == 0x1f {
+        sign | 0x7f80_0000 | (frac << 13)
+    } else {
+        sign | ((exp + (127 - 15)) << 23) | (frac << 13)
+    };
+    f32::from_bits(f_bits)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodeName {
@@ -118,7 +144,11 @@ fn extract_bits(words: &[u32], pos: usize, len: usize) -> u32 {
     let hi = words[j] as u64;
     let lo = words.get(j + 1).copied().unwrap_or(0) as u64;
     let comb = (hi << 32) | lo;
-    let mask = if len == 32 { u64::MAX >> 32 } else { (1u64 << len) - 1 };
+    let mask = if len == 32 {
+        u64::MAX >> 32
+    } else {
+        (1u64 << len) - 1
+    };
     ((comb >> (64 - off - len)) & mask) as u32
 }
 
@@ -370,7 +400,11 @@ pub fn unrotate_matrix(
             }
             fwht_in_place_f64(&mut col_buf, b_out);
             for r in 0..rows {
-                x[r * cols + c] = if signs[r] != 0 { -col_buf[r] } else { col_buf[r] };
+                x[r * cols + c] = if signs[r] != 0 {
+                    -col_buf[r]
+                } else {
+                    col_buf[r]
+                };
             }
         }
     }

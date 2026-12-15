@@ -91,7 +91,9 @@ impl Fitq {
             let mut fitqs: Vec<PathBuf> = fs::read_dir(p)
                 .map_err(|e| format!("read_dir {}: {e}", p.display()))?
                 .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|ep| ep.is_file() && ep.extension().and_then(|s| s.to_str()) == Some("fitq"))
+                .filter(|ep| {
+                    ep.is_file() && ep.extension().and_then(|s| s.to_str()) == Some("fitq")
+                })
                 .collect();
             fitqs.sort();
             match fitqs.len() {
@@ -107,13 +109,17 @@ impl Fitq {
             (folder, p.to_path_buf())
         };
 
-        let file = File::open(&file_path).map_err(|e| format!("open {}: {e}", file_path.display()))?;
+        let file =
+            File::open(&file_path).map_err(|e| format!("open {}: {e}", file_path.display()))?;
         let file_len = file
             .metadata()
             .map_err(|e| format!("stat {}: {e}", file_path.display()))?
             .len();
         if file_len < 64 {
-            return Err(format!("{}: file shorter than 64 bytes", file_path.display()));
+            return Err(format!(
+                "{}: file shorter than 64 bytes",
+                file_path.display()
+            ));
         }
         let mut pre = [0u8; 16];
         file.read_exact_at(&mut pre, 0)
@@ -225,7 +231,8 @@ impl Fitq {
             }
             RecordKind::Int8Row { scale, u8_part } => {
                 let (rows, cols) = (rec.shape[0], rec.shape[1]);
-                let sc = codec::f16_slice_to_f32(&self.read_span(*scale).map_err(|e| e.to_string())?);
+                let sc =
+                    codec::f16_slice_to_f32(&self.read_span(*scale).map_err(|e| e.to_string())?);
                 let q = self.read_span(*u8_part).map_err(|e| e.to_string())?;
                 let mut v = vec![0.0f32; rows * cols];
                 for r in 0..rows {
@@ -243,7 +250,8 @@ impl Fitq {
                 streams,
             } => {
                 let (rows, cols) = (rec.shape[0], rec.shape[1]);
-                let sc = codec::f16_slice_to_f32(&self.read_span(*scale).map_err(|e| e.to_string())?);
+                let sc =
+                    codec::f16_slice_to_f32(&self.read_span(*scale).map_err(|e| e.to_string())?);
                 let raw = self.read_span(*streams).map_err(|e| e.to_string())?;
                 let q = codec::decode_packed_rows_q(&raw, rows, cols, *code);
                 let centre = code.centre();
@@ -265,7 +273,8 @@ impl Fitq {
                 out_signs,
             } => {
                 let (rows, cols) = (rec.shape[0], rec.shape[1]);
-                let sr = codec::f16_slice_to_f32(&self.read_span(*s_row).map_err(|e| e.to_string())?);
+                let sr =
+                    codec::f16_slice_to_f32(&self.read_span(*s_row).map_err(|e| e.to_string())?);
                 let q = self.read_span(*u8_part).map_err(|e| e.to_string())?;
                 let mut rot = vec![0.0f32; rows * cols];
                 for r in 0..rows {
@@ -307,7 +316,8 @@ impl Fitq {
                 out_signs,
             } => {
                 let (rows, cols) = (rec.shape[0], rec.shape[1]);
-                let sr = codec::f16_slice_to_f32(&self.read_span(*s_row).map_err(|e| e.to_string())?);
+                let sr =
+                    codec::f16_slice_to_f32(&self.read_span(*s_row).map_err(|e| e.to_string())?);
                 let raw = self.read_span(*streams).map_err(|e| e.to_string())?;
                 let q = codec::decode_packed_matrix_q(&raw, rows, cols, *code);
                 let centre = code.centre();
@@ -344,7 +354,11 @@ impl Fitq {
     }
 }
 
-fn parse_span(parts: &serde_json::Map<String, Value>, key: &str, payload_len: u64) -> Result<Span, String> {
+fn parse_span(
+    parts: &serde_json::Map<String, Value>,
+    key: &str,
+    payload_len: u64,
+) -> Result<Span, String> {
     let arr = parts
         .get(key)
         .and_then(Value::as_array)
@@ -352,10 +366,16 @@ fn parse_span(parts: &serde_json::Map<String, Value>, key: &str, payload_len: u6
     if arr.len() != 2 {
         return Err(format!("part {key:?} must be [offset, nbytes]"));
     }
-    let offset = arr[0].as_u64().ok_or_else(|| format!("bad offset in {key:?}"))?;
-    let len_u64 = arr[1].as_u64().ok_or_else(|| format!("bad len in {key:?}"))?;
+    let offset = arr[0]
+        .as_u64()
+        .ok_or_else(|| format!("bad offset in {key:?}"))?;
+    let len_u64 = arr[1]
+        .as_u64()
+        .ok_or_else(|| format!("bad len in {key:?}"))?;
     if offset % 64 != 0 || offset.checked_add(len_u64).is_none_or(|e| e > payload_len) {
-        return Err(format!("part {key:?} span [{offset}, {len_u64}] out of bounds"));
+        return Err(format!(
+            "part {key:?} span [{offset}, {len_u64}] out of bounds"
+        ));
     }
     Ok(Span {
         offset,
@@ -404,7 +424,8 @@ fn parse_record(name: &str, v: &Value, payload_len: u64) -> Result<TensorRec, St
             let unit = o
                 .get("unit")
                 .and_then(Value::as_f64)
-                .ok_or_else(|| format!("tensor {name:?}: missing unit"))? as f32;
+                .ok_or_else(|| format!("tensor {name:?}: missing unit"))?
+                as f32;
             let rot_in = o.get("rot_in").and_then(Value::as_u64).unwrap_or(1) as usize;
             let rot_out = o.get("rot_out").and_then(Value::as_u64).unwrap_or(1) as usize;
             let sign_in = o.get("sign_in").and_then(Value::as_str).map(String::from);
@@ -456,7 +477,8 @@ fn parse_record(name: &str, v: &Value, payload_len: u64) -> Result<TensorRec, St
             let unit = o
                 .get("unit")
                 .and_then(Value::as_f64)
-                .ok_or_else(|| format!("tensor {name:?}: missing unit"))? as f32;
+                .ok_or_else(|| format!("tensor {name:?}: missing unit"))?
+                as f32;
             RecordKind::PackedRow {
                 code,
                 unit,
@@ -565,7 +587,8 @@ mod tests {
         let files = exp["files"].as_object().unwrap();
         let mut checked = 0usize;
         for (fname, fval) in files {
-            let fq = Fitq::open(vec_dir.join(fname)).unwrap_or_else(|e| panic!("open {fname}: {e}"));
+            let fq =
+                Fitq::open(vec_dir.join(fname)).unwrap_or_else(|e| panic!("open {fname}: {e}"));
             assert_eq!(fq.file_len, fval["bytes"].as_u64().unwrap());
             for (tname, texp) in fval["tensors"].as_object().unwrap() {
                 let rec = fq.get(tname).unwrap();
@@ -707,7 +730,12 @@ mod tests {
                     let os_b = fq.read_span(out_signs.unwrap()).unwrap();
                     let d_os = DevBuf::<u32>::new(os_b.len() / 4);
                     unsafe {
-                        hip::upload_raw(d_sin.ptr() as *mut u8, sbytes.as_ptr(), sbytes.len(), stream);
+                        hip::upload_raw(
+                            d_sin.ptr() as *mut u8,
+                            sbytes.as_ptr(),
+                            sbytes.len(),
+                            stream,
+                        );
                         hip::upload_raw(d_sr.ptr() as *mut u8, sr_b.as_ptr(), sr_b.len(), stream);
                         hip::upload_raw(d_w.ptr(), w_b.as_ptr(), w_b.len(), stream);
                         hip::upload_raw(d_os.ptr() as *mut u8, os_b.as_ptr(), os_b.len(), stream);
@@ -738,7 +766,14 @@ mod tests {
                             rows as i32,
                         );
                         assert_eq!(*rot_out, 128);
-                        hip::fk_had_out128(stream, d_y.ptr(), d_os.ptr(), rows as i32, b as i32, rows as i32);
+                        hip::fk_had_out128(
+                            stream,
+                            d_y.ptr(),
+                            d_os.ptr(),
+                            rows as i32,
+                            b as i32,
+                            rows as i32,
+                        );
                     }
                     let mut y_gpu = vec![0.0f32; b * rows];
                     unsafe {
@@ -811,7 +846,12 @@ mod tests {
                     let d_os = DevBuf::<u32>::new(os_b.len() / 4);
                     let is_t6 = i32::from(code.name == codec::CodeName::T6);
                     unsafe {
-                        hip::upload_raw(d_sin.ptr() as *mut u8, sbytes.as_ptr(), sbytes.len(), stream);
+                        hip::upload_raw(
+                            d_sin.ptr() as *mut u8,
+                            sbytes.as_ptr(),
+                            sbytes.len(),
+                            stream,
+                        );
                         hip::upload_raw(d_sr.ptr() as *mut u8, sr_b.as_ptr(), sr_b.len(), stream);
                         hip::upload_raw(d_st.ptr() as *mut u8, st_b.as_ptr(), st_b.len(), stream);
                         hip::upload_raw(d_os.ptr() as *mut u8, os_b.as_ptr(), os_b.len(), stream);
@@ -845,7 +885,14 @@ mod tests {
                             rows as i32,
                         );
                         assert_eq!(*rot_out, 128);
-                        hip::fk_had_out128(stream, d_y.ptr(), d_os.ptr(), rows as i32, b as i32, rows as i32);
+                        hip::fk_had_out128(
+                            stream,
+                            d_y.ptr(),
+                            d_os.ptr(),
+                            rows as i32,
+                            b as i32,
+                            rows as i32,
+                        );
                     }
                 }
                 _ => unreachable!(),
@@ -887,7 +934,14 @@ mod tests {
         for e in 0..256 {
             let nm = format!("model.language_model.layers.1.mlp.experts.{e}.gate_up");
             let rec = fq.get(&nm).unwrap();
-            if let RecordKind::Packed { code, unit, s_row, streams, .. } = &rec.kind {
+            if let RecordKind::Packed {
+                code,
+                unit,
+                s_row,
+                streams,
+                ..
+            } = &rec.kind
+            {
                 word_offs[e] = (all_st.len() / 4) as i64;
                 is_t6_vec[e] = u8::from(code.name == codec::CodeName::T6);
                 exp_bytes[e] = streams.len + s_row.len;
@@ -921,12 +975,32 @@ mod tests {
         let d_y = DevBuf::<f32>::new(n_pairs * rows);
         unsafe {
             hip::upload_raw(d_st.ptr() as *mut u8, all_st.as_ptr(), all_st.len(), stream);
-            hip::upload_raw(d_wo.ptr() as *mut u8, word_offs.as_ptr() as *const u8, 256 * 8, stream);
+            hip::upload_raw(
+                d_wo.ptr() as *mut u8,
+                word_offs.as_ptr() as *const u8,
+                256 * 8,
+                stream,
+            );
             hip::upload_raw(d_t6.ptr(), is_t6_vec.as_ptr(), 256, stream);
             hip::upload_raw(d_sr.ptr() as *mut u8, all_sr.as_ptr(), all_sr.len(), stream);
-            hip::upload_raw(d_u.ptr() as *mut u8, units.as_ptr() as *const u8, 256 * 4, stream);
-            hip::upload_raw(d_ti.ptr() as *mut u8, tok_idx.as_ptr() as *const u8, n_pairs * 4, stream);
-            hip::upload_raw(d_ei.ptr() as *mut u8, exp_ids.as_ptr() as *const u8, n_pairs * 4, stream);
+            hip::upload_raw(
+                d_u.ptr() as *mut u8,
+                units.as_ptr() as *const u8,
+                256 * 4,
+                stream,
+            );
+            hip::upload_raw(
+                d_ti.ptr() as *mut u8,
+                tok_idx.as_ptr() as *const u8,
+                n_pairs * 4,
+                stream,
+            );
+            hip::upload_raw(
+                d_ei.ptr() as *mut u8,
+                exp_ids.as_ptr() as *const u8,
+                n_pairs * 4,
+                stream,
+            );
             hip::fk_moe_pairs(
                 stream,
                 d_st.ptr(),

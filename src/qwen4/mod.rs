@@ -52,7 +52,12 @@ pub struct PleHasher {
 }
 
 impl PleHasher {
-    pub fn new(mult: [i64; 3], sizes: [i64; PLE_HEADS], offs: [i64; PLE_HEADS], eos_id: i64) -> Self {
+    pub fn new(
+        mult: [i64; 3],
+        sizes: [i64; PLE_HEADS],
+        offs: [i64; PLE_HEADS],
+        eos_id: i64,
+    ) -> Self {
         Self {
             mult,
             sizes,

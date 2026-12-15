@@ -60,22 +60,22 @@ pub struct DFlash2Drafter {
     vr: Vec<DevBuf<u16>>,
     ctx_pos: usize,
     // Scratch buffers (all on GPU 0)
-    cat5: DevBuf<f32>,   // [MAX_CTX_STORE, 10240]
-    ax: DevBuf<f32>,     // [MAX_CTX_STORE, 2048]
-    axn: DevBuf<f32>,    // [MAX_CTX_STORE, 2048]
-    ck: DevBuf<f32>,     // [MAX_CTX_STORE, 256]
-    cv: DevBuf<f32>,     // [MAX_CTX_STORE, 256]
-    h: DevBuf<f32>,      // [8, 2048]
-    n_buf: DevBuf<f32>,  // [8, 2048]
-    cf: DevBuf<f32>,     // [8, 512]
-    a_buf: DevBuf<f32>,  // [8, 2048]
-    q_buf: DevBuf<f32>,  // [8, 2048]
-    bk_buf: DevBuf<f32>, // [8, 256]
-    bv_buf: DevBuf<f32>, // [8, 256]
-    ao_buf: DevBuf<f32>, // [8, 2048]
-    mg_buf: DevBuf<f32>, // [8, 6144]
-    mu_buf: DevBuf<f32>, // [8, 6144]
-    ma_buf: DevBuf<f32>, // [8, 6144]
+    cat5: DevBuf<f32>,        // [MAX_CTX_STORE, 10240]
+    ax: DevBuf<f32>,          // [MAX_CTX_STORE, 2048]
+    axn: DevBuf<f32>,         // [MAX_CTX_STORE, 2048]
+    ck: DevBuf<f32>,          // [MAX_CTX_STORE, 256]
+    cv: DevBuf<f32>,          // [MAX_CTX_STORE, 256]
+    h: DevBuf<f32>,           // [8, 2048]
+    n_buf: DevBuf<f32>,       // [8, 2048]
+    cf: DevBuf<f32>,          // [8, 512]
+    a_buf: DevBuf<f32>,       // [8, 2048]
+    q_buf: DevBuf<f32>,       // [8, 2048]
+    bk_buf: DevBuf<f32>,      // [8, 256]
+    bv_buf: DevBuf<f32>,      // [8, 256]
+    ao_buf: DevBuf<f32>,      // [8, 2048]
+    mg_buf: DevBuf<f32>,      // [8, 6144]
+    mu_buf: DevBuf<f32>,      // [8, 6144]
+    ma_buf: DevBuf<f32>,      // [8, 6144]
     pub h_draft: DevBuf<f32>, // [7, 2048]
     sel_h: DevBuf<f32>,       // [7, 256]
     sel_cand: DevBuf<i32>,    // [7 * 16]
@@ -142,7 +142,9 @@ fn load_packed(fq: &Fitq, name: &str, s: Stream) -> Result<PackedDev, String> {
     };
     let st_raw = fq.read_span(*streams).map_err(|e| format!("{name}: {e}"))?;
     let sr_raw = fq.read_span(*s_row).map_err(|e| format!("{name}: {e}"))?;
-    let sin_raw = fq.read_span(*bits).map_err(|e| format!("{sin_name}: {e}"))?;
+    let sin_raw = fq
+        .read_span(*bits)
+        .map_err(|e| format!("{sin_name}: {e}"))?;
     Ok(PackedDev {
         is_t6,
         streams: DevBuf::from_slice(&bytes_to_u32(&st_raw), s),
@@ -193,11 +195,7 @@ impl DFlash2Drafter {
                     s,
                 )?,
                 attn_conv_base: load_bf16(&fq, &format!("{p}attention_conv.base_kernel"), s)?,
-                mlp_conv_kp: load_bf16(
-                    &fq,
-                    &format!("{p}mlp_conv.kernel_projection.weight"),
-                    s,
-                )?,
+                mlp_conv_kp: load_bf16(&fq, &format!("{p}mlp_conv.kernel_projection.weight"), s)?,
                 mlp_conv_base: load_bf16(&fq, &format!("{p}mlp_conv.base_kernel"), s)?,
             });
             kr.push(DevBuf::zeroed(DF2_WINDOW * 256, s));
@@ -309,7 +307,13 @@ impl DFlash2Drafter {
         hip::set_device(self.dev);
         let pos0 = self.ctx_pos;
         unsafe {
-            hip::fk_df2_cat5(self.s, taps, tap_stride_rows as i32, self.cat5.ptr(), m as i32);
+            hip::fk_df2_cat5(
+                self.s,
+                taps,
+                tap_stride_rows as i32,
+                self.cat5.ptr(),
+                m as i32,
+            );
         }
         self.run_packed(&self.fc, self.cat5.ptr(), self.ax.ptr(), m);
         unsafe {
@@ -338,8 +342,20 @@ impl DFlash2Drafter {
                     pos0 as i32,
                     EPS,
                 );
-                hip::fk_df2_ring_write(self.s, self.ck.ptr(), self.kr[i].ptr(), m as i32, pos0 as i32);
-                hip::fk_df2_ring_write(self.s, self.cv.ptr(), self.vr[i].ptr(), m as i32, pos0 as i32);
+                hip::fk_df2_ring_write(
+                    self.s,
+                    self.ck.ptr(),
+                    self.kr[i].ptr(),
+                    m as i32,
+                    pos0 as i32,
+                );
+                hip::fk_df2_ring_write(
+                    self.s,
+                    self.cv.ptr(),
+                    self.vr[i].ptr(),
+                    m as i32,
+                    pos0 as i32,
+                );
             }
         }
         self.ctx_pos += m;
@@ -369,16 +385,59 @@ impl DFlash2Drafter {
             let l = &self.layers[i];
             unsafe {
                 // Attention block
-                hip::fk_df2_rms(self.s, self.h.ptr(), l.input_ln.ptr(), self.n_buf.ptr(), HIDDEN as i32, DF2_BLOCK as i32, EPS);
-                hip::fk_bf16_gemm(self.s, l.attn_conv_kp.ptr(), self.n_buf.ptr(), self.cf.ptr(), 512, HIDDEN as i32, DF2_BLOCK as i32, 512);
-                hip::fk_df2_conv(self.s, self.n_buf.ptr(), self.cf.ptr(), l.attn_conv_base.ptr(), 0, self.a_buf.ptr(), 0);
+                hip::fk_df2_rms(
+                    self.s,
+                    self.h.ptr(),
+                    l.input_ln.ptr(),
+                    self.n_buf.ptr(),
+                    HIDDEN as i32,
+                    DF2_BLOCK as i32,
+                    EPS,
+                );
+                hip::fk_bf16_gemm(
+                    self.s,
+                    l.attn_conv_kp.ptr(),
+                    self.n_buf.ptr(),
+                    self.cf.ptr(),
+                    512,
+                    HIDDEN as i32,
+                    DF2_BLOCK as i32,
+                    512,
+                );
+                hip::fk_df2_conv(
+                    self.s,
+                    self.n_buf.ptr(),
+                    self.cf.ptr(),
+                    l.attn_conv_base.ptr(),
+                    0,
+                    self.a_buf.ptr(),
+                    0,
+                );
             }
             self.run_packed(&l.q_proj, self.a_buf.ptr(), self.q_buf.ptr(), DF2_BLOCK);
             self.run_packed(&l.k_proj, self.a_buf.ptr(), self.bk_buf.ptr(), DF2_BLOCK);
             self.run_packed(&l.v_proj, self.a_buf.ptr(), self.bv_buf.ptr(), DF2_BLOCK);
             unsafe {
-                hip::fk_df2_hnr(self.s, self.q_buf.ptr(), 2048, l.q_norm.ptr(), DF2_BLOCK as i32, 16, pos0 as i32, EPS);
-                hip::fk_df2_hnr(self.s, self.bk_buf.ptr(), 256, l.k_norm.ptr(), DF2_BLOCK as i32, 2, pos0 as i32, EPS);
+                hip::fk_df2_hnr(
+                    self.s,
+                    self.q_buf.ptr(),
+                    2048,
+                    l.q_norm.ptr(),
+                    DF2_BLOCK as i32,
+                    16,
+                    pos0 as i32,
+                    EPS,
+                );
+                hip::fk_df2_hnr(
+                    self.s,
+                    self.bk_buf.ptr(),
+                    256,
+                    l.k_norm.ptr(),
+                    DF2_BLOCK as i32,
+                    2,
+                    pos0 as i32,
+                    EPS,
+                );
                 hip::fk_df2_attn(
                     self.s,
                     self.q_buf.ptr(),
@@ -392,12 +451,45 @@ impl DFlash2Drafter {
             }
             self.run_packed(&l.o_proj, self.ao_buf.ptr(), self.a_buf.ptr(), DF2_BLOCK);
             unsafe {
-                hip::fk_df2_conv(self.s, self.a_buf.ptr(), self.cf.ptr(), l.attn_conv_base.ptr(), 1, self.h.ptr(), 1);
+                hip::fk_df2_conv(
+                    self.s,
+                    self.a_buf.ptr(),
+                    self.cf.ptr(),
+                    l.attn_conv_base.ptr(),
+                    1,
+                    self.h.ptr(),
+                    1,
+                );
 
                 // MLP block
-                hip::fk_df2_rms(self.s, self.h.ptr(), l.post_ln.ptr(), self.n_buf.ptr(), HIDDEN as i32, DF2_BLOCK as i32, EPS);
-                hip::fk_bf16_gemm(self.s, l.mlp_conv_kp.ptr(), self.n_buf.ptr(), self.cf.ptr(), 512, HIDDEN as i32, DF2_BLOCK as i32, 512);
-                hip::fk_df2_conv(self.s, self.n_buf.ptr(), self.cf.ptr(), l.mlp_conv_base.ptr(), 0, self.a_buf.ptr(), 0);
+                hip::fk_df2_rms(
+                    self.s,
+                    self.h.ptr(),
+                    l.post_ln.ptr(),
+                    self.n_buf.ptr(),
+                    HIDDEN as i32,
+                    DF2_BLOCK as i32,
+                    EPS,
+                );
+                hip::fk_bf16_gemm(
+                    self.s,
+                    l.mlp_conv_kp.ptr(),
+                    self.n_buf.ptr(),
+                    self.cf.ptr(),
+                    512,
+                    HIDDEN as i32,
+                    DF2_BLOCK as i32,
+                    512,
+                );
+                hip::fk_df2_conv(
+                    self.s,
+                    self.n_buf.ptr(),
+                    self.cf.ptr(),
+                    l.mlp_conv_base.ptr(),
+                    0,
+                    self.a_buf.ptr(),
+                    0,
+                );
             }
             self.run_packed(&l.gate_proj, self.a_buf.ptr(), self.mg_buf.ptr(), DF2_BLOCK);
             self.run_packed(&l.up_proj, self.a_buf.ptr(), self.mu_buf.ptr(), DF2_BLOCK);
@@ -412,7 +504,15 @@ impl DFlash2Drafter {
             }
             self.run_packed(&l.down_proj, self.ma_buf.ptr(), self.a_buf.ptr(), DF2_BLOCK);
             unsafe {
-                hip::fk_df2_conv(self.s, self.a_buf.ptr(), self.cf.ptr(), l.mlp_conv_base.ptr(), 1, self.h.ptr(), 1);
+                hip::fk_df2_conv(
+                    self.s,
+                    self.a_buf.ptr(),
+                    self.cf.ptr(),
+                    l.mlp_conv_base.ptr(),
+                    1,
+                    self.h.ptr(),
+                    1,
+                );
             }
         }
         // Final plain RMSNorm on draft rows 1..8 -> h_draft [7, 2048]

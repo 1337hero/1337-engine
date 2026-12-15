@@ -21,16 +21,16 @@ pub struct Plain8Dev {
 }
 
 pub struct HcWeights {
-    pub hc_norm: DevBuf<u16>,      // [8192] BF16
-    pub w_down: Plain8Dev,         // [256, 8192] rot=(8192, 128)
-    pub w_up: Plain8Dev,           // [8192, 256] rot=(256, 128)
-    pub w_inject: DevBuf<u16>,     // [4, 8192] BF16
+    pub hc_norm: DevBuf<u16>,  // [8192] BF16
+    pub w_down: Plain8Dev,     // [256, 8192] rot=(8192, 128)
+    pub w_up: Plain8Dev,       // [8192, 256] rot=(256, 128)
+    pub w_inject: DevBuf<u16>, // [4, 8192] BF16
 }
 
 pub struct FinalHcWeights {
-    pub hc_norm: DevBuf<u16>,  // [8192] BF16
-    pub w_down: DevBuf<u16>,   // [256, 8192] BF16
-    pub w_up: DevBuf<u16>,     // [8192, 256] BF16
+    pub hc_norm: DevBuf<u16>, // [8192] BF16
+    pub w_down: DevBuf<u16>,  // [256, 8192] BF16
+    pub w_up: DevBuf<u16>,    // [8192, 256] BF16
 }
 
 pub struct PleWeights {
@@ -64,11 +64,11 @@ pub struct GdnWeights {
 pub struct QsaWeights {
     pub hq_local: usize,
     pub hkv_local: usize,
-    pub q_proj: Plain8Dev,     // [4096, 2048] local (8 Q heads * 512)
-    pub kv_proj: DevBuf<u16>,  // [512, 2048] fused BF16 (256 k + 256 v)
-    pub q_norm: DevBuf<u16>,   // [256] BF16
-    pub k_norm: DevBuf<u16>,   // [256] BF16
-    pub o_proj: Plain8Dev,     // [2048, 2048] local col-shard
+    pub q_proj: Plain8Dev,    // [4096, 2048] local (8 Q heads * 512)
+    pub kv_proj: DevBuf<u16>, // [512, 2048] fused BF16 (256 k + 256 v)
+    pub q_norm: DevBuf<u16>,  // [256] BF16
+    pub k_norm: DevBuf<u16>,  // [256] BF16
+    pub o_proj: Plain8Dev,    // [2048, 2048] local col-shard
 }
 
 pub enum AttnWeights {
@@ -79,19 +79,19 @@ pub enum AttnWeights {
 pub struct MoeWeights {
     pub router: DevBuf<u16>, // [256, 2048] BF16
     // Routed experts (TP-sharded: gate_up [512, 2048], down [2048, 256] per rank)
-    pub gu_sign_in: DevBuf<u32>,     // [64] u32 (shared 2048-bit input sign)
-    pub gu_streams: DevBuf<u32>,     // packed streams for all 256 experts concatenated
-    pub gu_word_off: DevBuf<i64>,    // [256]
-    pub gu_is_t6: DevBuf<u8>,        // [256]
-    pub gu_srow: DevBuf<u16>,        // [256 * 512] fp16
-    pub gu_units: DevBuf<f32>,       // [256]
-    pub gu_out_signs: DevBuf<u32>,   // [256 * 16] u32 (512 bits per expert)
-    pub down_in_signs: DevBuf<u32>,  // [256 * 8] u32 (256 bits per expert)
-    pub down_streams: DevBuf<u32>,   // packed streams for all 256 experts concatenated
-    pub down_word_off: DevBuf<i64>,  // [256]
-    pub down_is_t6: DevBuf<u8>,      // [256]
-    pub down_srow: DevBuf<u16>,      // [256 * 2048] fp16
-    pub down_units: DevBuf<f32>,     // [256]
+    pub gu_sign_in: DevBuf<u32>,  // [64] u32 (shared 2048-bit input sign)
+    pub gu_streams: DevBuf<u32>,  // packed streams for all 256 experts concatenated
+    pub gu_word_off: DevBuf<i64>, // [256]
+    pub gu_is_t6: DevBuf<u8>,     // [256]
+    pub gu_srow: DevBuf<u16>,     // [256 * 512] fp16
+    pub gu_units: DevBuf<f32>,    // [256]
+    pub gu_out_signs: DevBuf<u32>, // [256 * 16] u32 (512 bits per expert)
+    pub down_in_signs: DevBuf<u32>, // [256 * 8] u32 (256 bits per expert)
+    pub down_streams: DevBuf<u32>, // packed streams for all 256 experts concatenated
+    pub down_word_off: DevBuf<i64>, // [256]
+    pub down_is_t6: DevBuf<u8>,   // [256]
+    pub down_srow: DevBuf<u16>,   // [256 * 2048] fp16
+    pub down_units: DevBuf<f32>,  // [256]
     pub down_out_signs: DevBuf<u32>, // [256 * 64] u32 (2048 bits per expert)
     // Shared expert (replicated BF16; only added on rank 0 before allreduce, or post-allreduce)
     pub shared_gate: DevBuf<u16>,      // [512, 2048]
@@ -130,7 +130,9 @@ pub fn load_ple_hash_meta(fq: &Fitq) -> Result<PleHashMeta, String> {
     let sizes_v = read_exact_i64(fq, &format!("{base}ngram_heads_vocab_sizes"))?;
     let offs_v = read_exact_i64(fq, &format!("{base}ngram_heads_offsets"))?;
     Ok(PleHashMeta {
-        mult: mult_v.try_into().map_err(|_| "layer_multipliers len != 3")?,
+        mult: mult_v
+            .try_into()
+            .map_err(|_| "layer_multipliers len != 3")?,
         sizes: sizes_v
             .try_into()
             .map_err(|_| "ngram_heads_vocab_sizes len != 16")?,
@@ -149,9 +151,15 @@ fn read_exact_i64(fq: &Fitq, name: &str) -> Result<Vec<i64>, String> {
         return Err(format!("{name}: expected I64, got {dtype}"));
     }
     let raw = fq.read_span(*data).map_err(|e| format!("{name}: {e}"))?;
+    if !raw.len().is_multiple_of(8) {
+        return Err(format!(
+            "{name}: byte length {} not a multiple of 8",
+            raw.len()
+        ));
+    }
     Ok(raw
         .chunks_exact(8)
-        .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
+        .map(|b| i64::from_le_bytes(b.try_into().expect("8-byte chunk")))
         .collect())
 }
 
@@ -409,8 +417,20 @@ fn load_plain8_cols(
 fn load_hc(fq: &Fitq, prefix: &str, s: Stream) -> Result<HcWeights, String> {
     Ok(HcWeights {
         hc_norm: upload_bf16(fq, &format!("{prefix}hc_norm.weight"), s)?,
-        w_down: load_plain8_full(fq, &format!("{prefix}input_mix_weight_down.weight"), true, false, s)?,
-        w_up: load_plain8_full(fq, &format!("{prefix}input_mix_weight_up.weight"), true, false, s)?,
+        w_down: load_plain8_full(
+            fq,
+            &format!("{prefix}input_mix_weight_down.weight"),
+            true,
+            false,
+            s,
+        )?,
+        w_up: load_plain8_full(
+            fq,
+            &format!("{prefix}input_mix_weight_up.weight"),
+            true,
+            false,
+            s,
+        )?,
         w_inject: upload_bf16(fq, &format!("{prefix}block_inject_weight.weight"), s)?,
     })
 }
@@ -550,7 +570,13 @@ fn upload_bf16_concat_rows(
     Ok(DevBuf::from_slice(&out, s))
 }
 
-fn load_gdn(fq: &Fitq, l: usize, rank: usize, n_ranks: usize, s: Stream) -> Result<GdnWeights, String> {
+fn load_gdn(
+    fq: &Fitq,
+    l: usize,
+    rank: usize,
+    n_ranks: usize,
+    s: Stream,
+) -> Result<GdnWeights, String> {
     let p = format!("model.language_model.layers.{l}.linear_attn.");
     let hk_local = GDN_HK / n_ranks;
     let hv_local = GDN_HV / n_ranks;
@@ -597,7 +623,13 @@ fn load_gdn(fq: &Fitq, l: usize, rank: usize, n_ranks: usize, s: Stream) -> Resu
     })
 }
 
-fn load_qsa(fq: &Fitq, l: usize, rank: usize, n_ranks: usize, s: Stream) -> Result<QsaWeights, String> {
+fn load_qsa(
+    fq: &Fitq,
+    l: usize,
+    rank: usize,
+    n_ranks: usize,
+    s: Stream,
+) -> Result<QsaWeights, String> {
     let p = format!("model.language_model.layers.{l}.self_attn.");
     let hq_local = QSA_HQ / n_ranks;
     let hkv_local = QSA_HKV / n_ranks;
@@ -635,7 +667,13 @@ fn load_qsa(fq: &Fitq, l: usize, rank: usize, n_ranks: usize, s: Stream) -> Resu
     })
 }
 
-fn load_moe(fq: &Fitq, l: usize, rank: usize, n_ranks: usize, s: Stream) -> Result<MoeWeights, String> {
+fn load_moe(
+    fq: &Fitq,
+    l: usize,
+    rank: usize,
+    n_ranks: usize,
+    s: Stream,
+) -> Result<MoeWeights, String> {
     let p = format!("model.language_model.layers.{l}.mlp.");
     let inter_local = MOE_INTER / n_ranks; // 256 at TP=2
     let i0 = rank * inter_local;
@@ -778,9 +816,29 @@ fn load_moe(fq: &Fitq, l: usize, rank: usize, n_ranks: usize, s: Stream) -> Resu
         down_srow: DevBuf::from_slice(&down_srow, s),
         down_units: DevBuf::from_slice(&down_units, s),
         down_out_signs: DevBuf::from_slice(&down_out_signs, s),
-        shared_gate: upload_bf16_rows(fq, &format!("{p}shared_expert.gate_proj.weight"), &[(sh0, sh1)], HIDDEN, s)?,
-        shared_up: upload_bf16_rows(fq, &format!("{p}shared_expert.up_proj.weight"), &[(sh0, sh1)], HIDDEN, s)?,
-        shared_down: upload_bf16_cols(fq, &format!("{p}shared_expert.down_proj.weight"), HIDDEN, SHARED_INTER, sh0, sh1, s)?,
+        shared_gate: upload_bf16_rows(
+            fq,
+            &format!("{p}shared_expert.gate_proj.weight"),
+            &[(sh0, sh1)],
+            HIDDEN,
+            s,
+        )?,
+        shared_up: upload_bf16_rows(
+            fq,
+            &format!("{p}shared_expert.up_proj.weight"),
+            &[(sh0, sh1)],
+            HIDDEN,
+            s,
+        )?,
+        shared_down: upload_bf16_cols(
+            fq,
+            &format!("{p}shared_expert.down_proj.weight"),
+            HIDDEN,
+            SHARED_INTER,
+            sh0,
+            sh1,
+            s,
+        )?,
         shared_gate_proj: upload_bf16(fq, &format!("{p}shared_expert_gate.weight"), s)?,
     })
 }
@@ -792,7 +850,9 @@ pub fn load_all_ranks(
 ) -> Result<Vec<(usize, Stream, Qwen4RankWeights)>, String> {
     let n_ranks = devs.len();
     if n_ranks != 2 {
-        return Err(format!("Qwen4 FITQ currently requires TP=2 (2 GPUs), got {n_ranks}"));
+        return Err(format!(
+            "Qwen4 FITQ currently requires TP=2 (2 GPUs), got {n_ranks}"
+        ));
     }
 
     let mut out = Vec::with_capacity(n_ranks);
@@ -818,7 +878,8 @@ fn load_one_rank(
         return Err("embed_tokens: expected int8row".into());
     };
     let embed_u8 = DevBuf::from_slice(
-        &fq.read_span(*u8_part).map_err(|e| format!("embed u8: {e}"))?,
+        &fq.read_span(*u8_part)
+            .map_err(|e| format!("embed u8: {e}"))?,
         s,
     );
     let embed_scale = DevBuf::from_slice(&read_span_u16(fq, *scale, "embed scale")?, s);
