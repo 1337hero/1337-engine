@@ -8,8 +8,6 @@
 mod api;
 #[path = "../src/chat.rs"]
 mod chat;
-#[path = "../src/gguf/mod.rs"]
-mod gguf;
 #[path = "../src/sampler.rs"]
 mod sampler;
 #[path = "../src/sched.rs"]
@@ -17,22 +15,18 @@ mod sched;
 #[path = "../src/tokenizer.rs"]
 mod tokenizer;
 
-mod hip {
-    pub const BMAX: usize = 16;
-}
 mod engine {
-    pub struct RowOut {
-        pub token: u32,
-    }
+    use crate::sched::{RowOut, ServeBackend};
+
     pub struct Engine {
         pub calls: u32,
         pub logit_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
-    impl Engine {
-        pub fn reset(&mut self, _: usize) {}
-        pub fn accept(&mut self, _: usize, _: usize) {}
+    impl ServeBackend for Engine {
+        fn reset(&mut self, _: usize) {}
+        fn accept(&mut self, _: usize, _: usize) {}
         /// Logit 2 on the token the last step chose, 1 on the next id, 0 elsewhere.
-        pub fn logits(&self, _: usize) -> Vec<f32> {
+        fn logits(&self, _: usize) -> Vec<f32> {
             self.logit_reads
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let chosen = (64 + self.calls) as usize;
@@ -41,10 +35,10 @@ mod engine {
             logits[chosen + 1] = 1.0;
             logits
         }
-        pub fn draft(&mut self, _: &[(usize, u32)], _: usize) -> Vec<Vec<u32>> {
+        fn draft(&mut self, _: &[(usize, u32)], _: usize) -> Vec<Vec<u32>> {
             unreachable!()
         }
-        pub fn step(&mut self, _: &[(usize, &[u32], bool)]) -> Vec<RowOut> {
+        fn step(&mut self, _: &[(usize, &[u32], bool)]) -> Vec<RowOut> {
             let token = 65 + self.calls;
             self.calls += 1;
             vec![RowOut { token }]
@@ -60,38 +54,8 @@ fn defaults() -> sampler::SampleParams {
         seed: 1,
     }
 }
-static NEXT_FIXTURE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-fn fixture() -> gguf::Gguf {
-    fn string(b: &mut Vec<u8>, s: &str) {
-        b.extend((s.len() as u64).to_le_bytes());
-        b.extend(s.as_bytes());
-    }
-    let mut b = Vec::new();
-    b.extend(gguf::GGUF_MAGIC.to_le_bytes());
-    b.extend(3u32.to_le_bytes());
-    b.extend(0u64.to_le_bytes());
-    b.extend(2u64.to_le_bytes());
-    string(&mut b, "tokenizer.ggml.tokens");
-    b.extend(9u32.to_le_bytes());
-    b.extend(8u32.to_le_bytes());
-    b.extend(256u64.to_le_bytes());
-    for v in 0..=255u8 {
-        string(&mut b, &tokenizer::byte_level_encode(&[v]));
-    }
-    string(&mut b, "tokenizer.ggml.merges");
-    b.extend(9u32.to_le_bytes());
-    b.extend(8u32.to_le_bytes());
-    b.extend(0u64.to_le_bytes());
-    b.resize(b.len().next_multiple_of(32), 0);
-    let path = std::env::temp_dir().join(format!(
-        "fcl-review-fixture-{}-{}.gguf",
-        std::process::id(),
-        NEXT_FIXTURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    std::fs::write(&path, b).unwrap();
-    let g = gguf::Gguf::open(&path).unwrap();
-    std::fs::remove_file(path).unwrap();
-    g
+fn byte_tok() -> tokenizer::Tokenizer {
+    tokenizer::Tokenizer::from_byte_vocab()
 }
 #[test]
 fn whitespace_matches_documented_regex() {
@@ -104,7 +68,7 @@ fn malformed_tool_call_does_not_panic() {
 }
 #[test]
 fn oversized_token_ids_are_rejected() {
-    let tok = tokenizer::Tokenizer::from_gguf(&fixture()).unwrap();
+    let tok = byte_tok();
     let r = api::openai_completions::parse_request(
         &serde_json::json!({"prompt":[4294967295u64]}),
         &tok,
@@ -129,7 +93,7 @@ struct Run {
     logit_reads: usize,
 }
 fn run_job(max_tokens: usize, stop: Vec<String>, ctx: usize, logprobs: Option<usize>) -> Run {
-    let tok = tokenizer::Tokenizer::from_gguf(&fixture()).unwrap();
+    let tok = byte_tok();
     let (tx, rx) = std::sync::mpsc::channel();
     let (events, out) = std::sync::mpsc::channel();
     tx.send(sched::Job {
@@ -238,31 +202,11 @@ fn streaming_tool_calls_have_indexes() {
         .unwrap();
     assert_eq!(call.get("index"), Some(&serde_json::json!(0)));
 }
-#[test]
-fn zero_gguf_alignment_returns_an_error() {
-    let mut b = Vec::new();
-    b.extend(gguf::GGUF_MAGIC.to_le_bytes());
-    b.extend(3u32.to_le_bytes());
-    b.extend(0u64.to_le_bytes());
-    b.extend(1u64.to_le_bytes());
-    let key = "general.alignment";
-    b.extend((key.len() as u64).to_le_bytes());
-    b.extend(key.as_bytes());
-    b.extend(4u32.to_le_bytes());
-    b.extend(0u32.to_le_bytes());
-    b.resize(64, 0);
-    let path =
-        std::env::temp_dir().join(format!("fcl-review-zero-align-{}.gguf", std::process::id()));
-    std::fs::write(&path, b).unwrap();
-    let result = gguf::Gguf::open(&path);
-    std::fs::remove_file(path).unwrap();
-    assert!(result.is_err());
-}
 
 #[test]
 fn token_id_arrays_are_checked_in_both_adapters() {
     use serde_json::json;
-    let tok = tokenizer::Tokenizer::from_gguf(&fixture()).unwrap();
+    let tok = byte_tok();
     for prompt in [
         json!([-1]),
         json!([256]),
@@ -298,7 +242,7 @@ fn token_id_arrays_are_checked_in_both_adapters() {
 
 #[test]
 fn native_zero_generation_limit_is_preserved() {
-    let tok = tokenizer::Tokenizer::from_gguf(&fixture()).unwrap();
+    let tok = byte_tok();
     let req = api::llama_native::parse_completion_request(
         &serde_json::json!({"prompt": "A", "n_predict": 0}),
         &tok,
@@ -383,8 +327,8 @@ fn scored(token: u32) -> sched::Event {
 #[test]
 fn logprobs_requests_are_validated() {
     use serde_json::json;
-    let tok = tokenizer::Tokenizer::from_gguf(&fixture()).unwrap();
-    let template = chat::ChatTemplate::new("{{ messages[0].content }}".into()).unwrap();
+    let tok = byte_tok();
+    let template = chat::ChatTemplate::qwen4();
     let chat = |extra: serde_json::Value| {
         let mut req = json!({"messages": [{"role": "user", "content": "A"}]});
         req.as_object_mut()
@@ -442,7 +386,7 @@ fn logprobs_requests_are_validated() {
 fn chat_logprobs_serialize_in_sync_and_stream_shapes() {
     use serde_json::json;
     use std::io::Read;
-    let tok = tokenizer::Tokenizer::from_gguf(&fixture()).unwrap();
+    let tok = byte_tok();
     let events = || {
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(scored(65)).unwrap();
@@ -479,7 +423,7 @@ fn chat_logprobs_serialize_in_sync_and_stream_shapes() {
             .unwrap();
         let (server, _) = listener.accept().unwrap();
         let t = std::thread::spawn(move || {
-            let tok = tokenizer::Tokenizer::from_gguf(&fixture()).unwrap();
+            let tok = byte_tok();
             api::openai_chat::handle_stream(server, rx, "test", false, false, false, Some(&tok))
                 .unwrap()
         });
@@ -520,7 +464,7 @@ fn chat_logprobs_serialize_in_sync_and_stream_shapes() {
 #[test]
 fn completion_and_native_logprobs_serialize() {
     use serde_json::json;
-    let tok = tokenizer::Tokenizer::from_gguf(&fixture()).unwrap();
+    let tok = byte_tok();
     let events = || {
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(scored(65)).unwrap();

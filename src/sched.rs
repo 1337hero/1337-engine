@@ -4,7 +4,16 @@
 use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::Instant;
 
-use crate::engine::{Engine, RowOut};
+use crate::sampler::{Rng, SampleParams, TokenLogprob, sample, token_logprob};
+use crate::tokenizer::Tokenizer;
+
+const BMAX: usize = 64;
+
+/// Argmax token produced for one forward row.
+#[derive(Clone, Copy, Debug)]
+pub struct RowOut {
+    pub token: u32,
+}
 
 /// Inference engine interface consumed by [`Driver`].
 pub trait ServeBackend {
@@ -13,24 +22,6 @@ pub trait ServeBackend {
     fn draft(&mut self, lasts: &[(usize, u32)], n: usize) -> Vec<Vec<u32>>;
     fn accept(&mut self, slot: usize, n: usize);
     fn logits(&self, row: usize) -> Vec<f32>;
-}
-
-impl ServeBackend for Engine {
-    fn reset(&mut self, slot: usize) {
-        Engine::reset(self, slot)
-    }
-    fn step(&mut self, groups: &[(usize, &[u32], bool)]) -> Vec<RowOut> {
-        Engine::step(self, groups)
-    }
-    fn draft(&mut self, lasts: &[(usize, u32)], n: usize) -> Vec<Vec<u32>> {
-        Engine::draft(self, lasts, n)
-    }
-    fn accept(&mut self, slot: usize, n: usize) {
-        Engine::accept(self, slot, n)
-    }
-    fn logits(&self, row: usize) -> Vec<f32> {
-        Engine::logits(self, row)
-    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -68,9 +59,6 @@ impl StepTiming {
         );
     }
 }
-use crate::hip::BMAX;
-use crate::sampler::{Rng, SampleParams, TokenLogprob, sample, token_logprob};
-use crate::tokenizer::Tokenizer;
 
 pub struct Job {
     pub prompt: Vec<u32>,
@@ -141,7 +129,7 @@ pub struct Config {
     pub chunk: usize,
 }
 
-pub struct Driver<E: ServeBackend = Engine> {
+pub struct Driver<E: ServeBackend> {
     eng: E,
     tok: Tokenizer,
     slots: Vec<Slot>,
