@@ -777,6 +777,12 @@ mod tests {
         assert_eq!(tok.vocab_size(), 248_320);
         assert_eq!(tok.eos, 248_046);
         assert_eq!(tok.bos, 248_044);
+        assert_eq!(tok.token_types[248_044], 3, "<|endoftext|> must be control");
+        assert_eq!(tok.token_types[248_046], 3, "<|im_end|> must be control");
+        assert_eq!(tok.token_types[248_064], 4, "<tool_call> must pass through to parser");
+        assert_eq!(tok.token_types[248_065], 4, "</tool_call> must pass through to parser");
+        assert_eq!(tok.token_types[248_068], 4, "<think> must pass through to parser");
+        assert_eq!(tok.token_types[248_069], 4, "</think> must pass through to parser");
 
         let tmpl = ChatTemplate::qwen4();
 

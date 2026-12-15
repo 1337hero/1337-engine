@@ -391,8 +391,9 @@ impl Tokenizer {
             let (content, is_special) = added
                 .remove(&id)
                 .unwrap_or_else(|| (format!("<|reserved_token_{id}|>"), true));
+            let is_control = is_special && content.starts_with("<|") && content.ends_with("|>");
             id_to_bytes[id] = content.as_bytes().to_vec();
-            token_types[id] = if is_special { 3 } else { 4 };
+            token_types[id] = if is_control { 3 } else { 4 };
             special_name_to_id.insert(content.clone(), id as u32);
             specials.push((id as u32, content));
         }

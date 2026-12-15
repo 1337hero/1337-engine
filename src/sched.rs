@@ -6,6 +6,33 @@ use std::time::Instant;
 
 use crate::engine::{Engine, RowOut};
 
+/// Inference engine interface consumed by [`Driver`].
+pub trait ServeBackend {
+    fn reset(&mut self, slot: usize);
+    fn step(&mut self, groups: &[(usize, &[u32], bool)]) -> Vec<RowOut>;
+    fn draft(&mut self, lasts: &[(usize, u32)], n: usize) -> Vec<Vec<u32>>;
+    fn accept(&mut self, slot: usize, n: usize);
+    fn logits(&self, row: usize) -> Vec<f32>;
+}
+
+impl ServeBackend for Engine {
+    fn reset(&mut self, slot: usize) {
+        Engine::reset(self, slot)
+    }
+    fn step(&mut self, groups: &[(usize, &[u32], bool)]) -> Vec<RowOut> {
+        Engine::step(self, groups)
+    }
+    fn draft(&mut self, lasts: &[(usize, u32)], n: usize) -> Vec<Vec<u32>> {
+        Engine::draft(self, lasts, n)
+    }
+    fn accept(&mut self, slot: usize, n: usize) {
+        Engine::accept(self, slot, n)
+    }
+    fn logits(&self, row: usize) -> Vec<f32> {
+        Engine::logits(self, row)
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 pub struct StepTiming {
     pub steps: u64,
@@ -114,8 +141,8 @@ pub struct Config {
     pub chunk: usize,
 }
 
-pub struct Driver {
-    eng: Engine,
+pub struct Driver<E: ServeBackend = Engine> {
+    eng: E,
     tok: Tokenizer,
     slots: Vec<Slot>,
     cfg: Config,
@@ -123,8 +150,8 @@ pub struct Driver {
     prefill_turn: bool,
 }
 
-impl Driver {
-    pub fn new(eng: Engine, tok: Tokenizer, n_slots: usize, cfg: Config) -> Self {
+impl<E: ServeBackend> Driver<E> {
+    pub fn new(eng: E, tok: Tokenizer, n_slots: usize, cfg: Config) -> Self {
         let stop_ids = vec![tok.eos, tok.bos];
         Self {
             eng,
@@ -507,8 +534,8 @@ impl Driver {
 
 /// The token for one scored row: the card's argmax under greedy sampling, a host draw otherwise.
 /// The row's logits come to the host only when sampling or log-probabilities need them.
-fn choose(
-    eng: &Engine,
+fn choose<E: ServeBackend>(
+    eng: &E,
     out: &RowOut,
     row: usize,
     job: &Job,
