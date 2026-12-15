@@ -2704,7 +2704,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires 2x ROCm GPUs, Qwen4-35B-A3B-FITQ checkpoint, and /tmp/qsa_oracle dumps from /tmp/qwen4_qsa_oracle.py full 6000"]
+    #[ignore = "requires 2x ROCm GPUs, Qwen4-35B-A3B-FITQ checkpoint, and /tmp/qsa_oracle dumps from tools/qwen4_qsa_oracle.py full 6000"]
     fn qwen4_qsa_indexer_oracle_match() {
         let dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
         let meta: serde_json::Value =
