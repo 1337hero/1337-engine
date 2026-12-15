@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 
 use crate::fitq::Fitq;
 use crate::qwen::PLE_HEADS;
-use crate::qwen::geom::{AttnKind, FfnKind, GdnGateAct, PleConfig, QwenGeom, ResidualKind};
+use crate::qwen::geom::{
+    AttnKind, FfnKind, GdnGateAct, PleConfig, QwenGeom, ResidualKind, idx_budget_groups,
+};
 use crate::qwen::weights::load_ple_hash_meta_at;
 
 use super::math::{
@@ -10,7 +12,6 @@ use super::math::{
     rms_norm_eps, sigmoid, sign_zero_preserving, silu, softmax_in_place, softplus,
 };
 
-const HC_STREAMS: usize = 4;
 const PLE_CONV_DILATION: usize = 3;
 const PLE_CONV_TAPS: usize = 4;
 const PERTURB_AFTER_LAYER: usize = 3;
@@ -20,7 +21,7 @@ pub enum Tap<'a> {
     Embed { hidden: &'a Mat },
     AfterPle { layer: usize, hidden: &'a Mat },
     Indexer { layer: usize, sel: &'a Selection },
-    QsaAttnOut { layer: usize, out: &'a Mat },
+    AttnOut { layer: usize, out: &'a Mat },
     AfterAttn { layer: usize, hidden: &'a Mat },
     LayerDone { layer: usize, hidden: &'a Mat },
 }
@@ -38,8 +39,14 @@ pub struct Selection {
 }
 
 impl Selection {
+    pub fn token_row_into(&self, t: usize, row: &mut Vec<i32>) {
+        topk_token_row_into(row, &self.groups[t], t, self.group, self.budget);
+    }
+
     pub fn token_row(&self, t: usize) -> Vec<i32> {
-        topk_token_row(&self.groups[t], t, self.group, self.budget)
+        let mut row = Vec::with_capacity(self.budget + self.group - 1);
+        self.token_row_into(t, &mut row);
+        row
     }
 }
 
@@ -47,8 +54,14 @@ fn to_token_i32(idx: usize) -> i32 {
     i32::try_from(idx).expect("token index exceeds i32::MAX")
 }
 
-pub fn topk_token_row(groups: &[u32], t: usize, group: usize, budget: usize) -> Vec<i32> {
-    let mut row = Vec::with_capacity(budget + group - 1);
+pub fn topk_token_row_into(
+    row: &mut Vec<i32>,
+    groups: &[u32],
+    t: usize,
+    group: usize,
+    budget: usize,
+) {
+    row.clear();
     for &g in groups {
         let base = (g as usize)
             .checked_mul(group)
@@ -60,7 +73,6 @@ pub fn topk_token_row(groups: &[u32], t: usize, group: usize, budget: usize) -> 
     row.extend(
         (tail_start..tail_start + group - 1).map(|i| if i <= t { to_token_i32(i) } else { -1 }),
     );
-    row
 }
 
 pub fn select_groups(scores: &[f32], budget_groups: usize) -> Vec<u32> {
@@ -161,6 +173,10 @@ struct Rope {
 
 impl Rope {
     fn new(len: usize, dim: usize, theta: f32) -> Self {
+        assert!(
+            dim.is_multiple_of(2),
+            "rotary_dim {dim} must be even: RoPE pairs the two halves"
+        );
         let half = dim / 2;
         let inv_freq: Vec<f32> = (0..half)
             .map(|i| 1.0 / theta.powf((2 * i) as f32 / dim as f32))
@@ -197,7 +213,8 @@ fn hc_mix(
     hidden: &Mat,
 ) -> Result<(Mat, Mat), String> {
     let h = geom.hidden;
-    let hc_dim = HC_STREAMS * h;
+    let streams = geom.hc_streams();
+    let hc_dim = geom.hc_dim();
     let norm_w = vector(fq, &format!("{prefix}hc_norm.weight"), hc_dim)?;
     let w_down = load(
         fq,
@@ -221,7 +238,7 @@ fn hc_mix(
         geom.rms_norm_eps,
     );
 
-    let inv_streams = 1.0 / HC_STREAMS as f32;
+    let inv_streams = 1.0 / streams as f32;
     let mut lora = linear(&normed, &w_down);
     lora.data
         .iter_mut()
@@ -233,7 +250,7 @@ fn hc_mix(
     for t in 0..hidden.rows {
         let (w, n) = (mix_w.row(t), normed.row(t));
         for (d, out) in mixed.row_mut(t).iter_mut().enumerate() {
-            let sum: f32 = (0..HC_STREAMS).map(|s| w[s * h + d] * n[s * h + d]).sum();
+            let sum: f32 = (0..streams).map(|s| w[s * h + d] * n[s * h + d]).sum();
             *out = sum * inv_streams;
         }
     }
@@ -241,14 +258,15 @@ fn hc_mix(
 }
 
 fn hc_gains(fq: &Fitq, geom: &QwenGeom, prefix: &str, normed: &Mat) -> Result<Mat, String> {
-    let hc_dim = HC_STREAMS * geom.hidden;
+    let streams = geom.hc_streams();
+    let hc_dim = geom.hc_dim();
     let w_inj = load(
         fq,
         &format!("{prefix}block_inject_weight.weight"),
-        HC_STREAMS,
+        streams,
         hc_dim,
     )?;
-    let inv_streams = 1.0 / HC_STREAMS as f32;
+    let inv_streams = 1.0 / streams as f32;
     let mut gains = linear(normed, &w_inj);
     gains
         .data
@@ -615,7 +633,7 @@ fn indexer(
     }
 
     let inv_sqrt = 1.0 / (idx_dim as f32).sqrt();
-    let budget_groups = idx_budget / idx_group;
+    let budget_groups = idx_budget_groups(idx_budget, idx_group);
     let groups = par_map(t_len, |t| {
         let complete = (t + 1) / idx_group;
         let scores: Vec<f32> = (0..complete)
@@ -711,16 +729,14 @@ fn full_attn(
         |chunk_idx, chunk| {
             let mut kv = Vec::<usize>::new();
             let mut probs = Vec::<f32>::new();
+            let mut sel_row = Vec::<i32>::new();
             let t0 = chunk_idx * rows_per_chunk;
             for (off, out) in chunk.chunks_exact_mut(q_dim).enumerate() {
                 let t = t0 + off;
                 kv.clear();
                 if let Some(ref s) = sel {
-                    kv.extend(
-                        s.token_row(t)
-                            .into_iter()
-                            .filter_map(|i| usize::try_from(i).ok()),
-                    );
+                    s.token_row_into(t, &mut sel_row);
+                    kv.extend(sel_row.iter().filter_map(|&i| usize::try_from(i).ok()));
                 } else {
                     kv.extend(0..=t);
                 }
@@ -748,7 +764,7 @@ fn full_attn(
         },
     );
     let out = linear(&attn, &w_o);
-    tap(Tap::QsaAttnOut { layer, out: &out });
+    tap(Tap::AttnOut { layer, out: &out });
     Ok(out)
 }
 
@@ -897,6 +913,59 @@ fn perturb(hidden: &mut Mat, p: Perturb) {
     }
 }
 
+/// Runs one sublayer over `hidden` and folds the result back in. Only the
+/// normalization and residual wiring depend on `ResidualKind`; the body does not.
+fn sublayer(
+    fq: &Fitq,
+    geom: &QwenGeom,
+    layer: usize,
+    hidden: &mut Mat,
+    hyper: &str,
+    norm: &str,
+    body: impl FnOnce(&Mat) -> Result<Mat, String>,
+) -> Result<(), String> {
+    let lp = format!("{}layers.{layer}.", geom.tensor_prefix);
+    match geom.residual {
+        ResidualKind::HyperConn4 { rank } => {
+            let p = format!("{lp}{hyper}");
+            let (mixed, normed) = hc_mix(fq, geom, rank, &p, hidden)?;
+            let gains = hc_gains(fq, geom, &p, &normed)?;
+            drop(normed);
+            let out = body(&mixed)?;
+            hc_inject(hidden, &out, &gains, geom.hidden);
+        }
+        ResidualKind::RmsNorm => {
+            let mixed = rms_norm_sublayer(fq, geom, &format!("{lp}{norm}"), hidden)?;
+            let out = body(&mixed)?;
+            add_residual(hidden, &out);
+        }
+    }
+    Ok(())
+}
+
+fn ffn(fq: &Fitq, geom: &QwenGeom, layer: usize, x: &Mat) -> Result<Mat, String> {
+    match geom.ffn {
+        FfnKind::Moe {
+            n_experts,
+            top_k,
+            moe_inter,
+            shared_inter,
+        } => moe(
+            fq,
+            geom,
+            layer,
+            x,
+            MoeCfg {
+                n_experts,
+                top_k,
+                moe_inter,
+                shared_inter,
+            },
+        ),
+        FfnKind::DenseSwiGlu { inter } => dense_swiglu(fq, geom, layer, x, inter),
+    }
+}
+
 pub fn forward(
     fq: &Fitq,
     geom: &QwenGeom,
@@ -923,7 +992,6 @@ pub fn forward(
     }
 
     for layer in 0..geom.n_layers {
-        let lp = format!("{}layers.{layer}.", geom.tensor_prefix);
         if let Some(ple_cfg) = geom.ple.filter(|p| p.layer == layer) {
             let ple_out = ple(fq, geom, ple_cfg, &hidden, ids)?;
             add_residual(&mut hidden, &ple_out);
@@ -933,30 +1001,21 @@ pub fn forward(
             });
         }
 
-        match geom.residual {
-            ResidualKind::HyperConn4 { rank } => {
-                let ahc = format!("{lp}attn_hyper_connection.");
-                let (mixed, normed) = hc_mix(fq, geom, rank, &ahc, &hidden)?;
-                let gains = hc_gains(fq, geom, &ahc, &normed)?;
-                drop(normed);
-                let attn_out = if geom.is_full_attn(layer) {
-                    full_attn(fq, geom, layer, &mixed, &rope, tap)?
+        sublayer(
+            fq,
+            geom,
+            layer,
+            &mut hidden,
+            "attn_hyper_connection.",
+            "input_layernorm.weight",
+            |mixed| {
+                if geom.is_full_attn(layer) {
+                    full_attn(fq, geom, layer, mixed, &rope, tap)
                 } else {
-                    gdn(fq, geom, layer, &mixed)?
-                };
-                hc_inject(&mut hidden, &attn_out, &gains, h);
-            }
-            ResidualKind::RmsNorm => {
-                let mixed =
-                    rms_norm_sublayer(fq, geom, &format!("{lp}input_layernorm.weight"), &hidden)?;
-                let attn_out = if geom.is_full_attn(layer) {
-                    full_attn(fq, geom, layer, &mixed, &rope, tap)?
-                } else {
-                    gdn(fq, geom, layer, &mixed)?
-                };
-                add_residual(&mut hidden, &attn_out);
-            }
-        }
+                    gdn(fq, geom, layer, mixed)
+                }
+            },
+        )?;
         if let Some(p) = perturbation.filter(|_| layer == PERTURB_AFTER_LAYER) {
             perturb(&mut hidden, p);
         }
@@ -964,65 +1023,15 @@ pub fn forward(
             layer,
             hidden: &hidden,
         });
-
-        match geom.residual {
-            ResidualKind::HyperConn4 { rank } => {
-                let mhc = format!("{lp}mlp_hyper_connection.");
-                let (mixed, normed) = hc_mix(fq, geom, rank, &mhc, &hidden)?;
-                let gains = hc_gains(fq, geom, &mhc, &normed)?;
-                drop(normed);
-                let mlp_out = match geom.ffn {
-                    FfnKind::Moe {
-                        n_experts,
-                        top_k,
-                        moe_inter,
-                        shared_inter,
-                    } => moe(
-                        fq,
-                        geom,
-                        layer,
-                        &mixed,
-                        MoeCfg {
-                            n_experts,
-                            top_k,
-                            moe_inter,
-                            shared_inter,
-                        },
-                    )?,
-                    FfnKind::DenseSwiGlu { inter } => dense_swiglu(fq, geom, layer, &mixed, inter)?,
-                };
-                hc_inject(&mut hidden, &mlp_out, &gains, h);
-            }
-            ResidualKind::RmsNorm => {
-                let mixed = rms_norm_sublayer(
-                    fq,
-                    geom,
-                    &format!("{lp}post_attention_layernorm.weight"),
-                    &hidden,
-                )?;
-                let mlp_out = match geom.ffn {
-                    FfnKind::Moe {
-                        n_experts,
-                        top_k,
-                        moe_inter,
-                        shared_inter,
-                    } => moe(
-                        fq,
-                        geom,
-                        layer,
-                        &mixed,
-                        MoeCfg {
-                            n_experts,
-                            top_k,
-                            moe_inter,
-                            shared_inter,
-                        },
-                    )?,
-                    FfnKind::DenseSwiGlu { inter } => dense_swiglu(fq, geom, layer, &mixed, inter)?,
-                };
-                add_residual(&mut hidden, &mlp_out);
-            }
-        }
+        sublayer(
+            fq,
+            geom,
+            layer,
+            &mut hidden,
+            "mlp_hyper_connection.",
+            "post_attention_layernorm.weight",
+            |mixed| ffn(fq, geom, layer, mixed),
+        )?;
         tap(Tap::LayerDone {
             layer,
             hidden: &hidden,
@@ -1055,6 +1064,12 @@ mod tests {
     use super::*;
     use crate::qwen::geom::PlePlacement;
     use crate::qwen::{PLE_LAYER, PleHasher};
+
+    fn topk_token_row(groups: &[u32], t: usize, group: usize, budget: usize) -> Vec<i32> {
+        let mut row = Vec::new();
+        topk_token_row_into(&mut row, groups, t, group, budget);
+        row
+    }
 
     #[test]
     fn ngram_rows_match_engine_hasher_across_eos_resets() {

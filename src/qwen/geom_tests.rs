@@ -3,6 +3,15 @@
 use crate::qwen::geom::*;
 use serde_json::Value;
 
+#[test]
+fn indexer_budget_groups_round_up_like_the_kernels() {
+    // The oracle used floor division while the kernels size each selection row to
+    // div_ceil, so a budget that is not a multiple of the group size dropped a group.
+    assert_eq!(idx_budget_groups(2048, 4), 512);
+    assert_eq!(idx_budget_groups(2050, 4), 513);
+    assert_eq!(idx_budget_groups(0, 4), 0);
+}
+
 fn qwen4_cfg() -> Value {
     serde_json::json!({
         "model_type": "qwen4_moe",
