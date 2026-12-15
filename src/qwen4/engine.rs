@@ -1,0 +1,1045 @@
+//! Qwen4-35B-A3B FITQ TP=2 GPU inference engine (prefill + decode + score + debug dumps).
+
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Instant;
+
+use crate::fitq::Fitq;
+use crate::hip::{self, DevBuf, Pinned, Stream};
+use crate::qwen4::weights::{
+    AttnWeights, HcWeights, Plain8Dev, Qwen4RankWeights, load_all_ranks, load_ple_hash_meta,
+};
+use crate::qwen4::{
+    EOS_ID, EPS, GDN_D, GDN_HK, GDN_HV, HC_DIM, HC_RANK, HIDDEN, MOE_INTER, N_EXPERTS, N_LAYERS,
+    PLE_HEADS, PLE_SHARD_ROWS, PleHasher, QSA_D, QSA_HKV, SHARED_INTER, TOP_K, VOCAB, is_qsa_layer,
+};
+
+const MAX_BATCH: usize = 64;
+const XCHG_ROWS: usize = 64;
+const XCHG_FLAGS: usize = 20;
+
+struct Xchg {
+    mem: Pinned,
+    seq: Cell<i64>,
+}
+
+struct RankState {
+    dev: usize,
+    s: Stream,
+    w: Qwen4RankWeights,
+    // Recurrent + KV states (single sequence for Stage 2; slot-indexed in Stage 3)
+    ple_conv_state: DevBuf<f32>,      // [9 * 8192]
+    gdn_conv_states: Vec<DevBuf<f32>>, // per GDN layer: [3 * 4096]
+    gdn_states: Vec<DevBuf<f32>>,      // per GDN layer: [16 * 128 * 128]
+    qsa_kc: Vec<DevBuf<u16>>,          // per QSA layer: [max_ctx * 1 * 256] fp16
+    qsa_vc: Vec<DevBuf<u16>>,          // per QSA layer: [max_ctx * 1 * 256] fp16
+    // Scratch buffers (sized for MAX_BATCH)
+    tok_buf: DevBuf<i32>,
+    ple_row_ids: DevBuf<i64>,
+    h4: DevBuf<f32>,          // [B, 8192]
+    hc_normed: DevBuf<f32>,   // [B, 8192]
+    hc_scaled: DevBuf<f32>,   // [B, 8192]
+    hc_lora: DevBuf<f32>,     // [B, 256]
+    hc_mix_w: DevBuf<f32>,    // [B, 8192]
+    hc_inj: DevBuf<f32>,      // [B, 4]
+    mixed: DevBuf<f32>,       // [B, 2048]
+    ple_emb: DevBuf<f32>,     // [B, 2048]
+    ple_peer: DevBuf<f32>,    // [B, 2048]
+    ple_key: DevBuf<f32>,     // [B, 8192]
+    ple_val: DevBuf<f32>,     // [B, 2048]
+    ple_gv: DevBuf<f32>,      // [B, 8192]
+    ple_gvn: DevBuf<f32>,     // [B, 8192]
+    // Attention scratch
+    qkv_in: DevBuf<f32>,      // [B, 4096] (GDN qkv or QSA qg)
+    qkv_out: DevBuf<f32>,     // [B, 4096] (GDN conv out)
+    z_or_q: DevBuf<f32>,      // [B, 2048] (GDN z or QSA q_rot)
+    a_buf: DevBuf<f32>,       // [B, 16]
+    b_buf: DevBuf<f32>,       // [B, 16]
+    k_buf: DevBuf<f32>,       // [B, 256]
+    v_buf: DevBuf<f32>,       // [B, 256]
+    attn_core: DevBuf<f32>,   // [B, 2048]
+    own_out: DevBuf<f32>,     // [B, 2048]
+    peer_out: DevBuf<f32>,    // [B, 2048]
+    // Quantization scratch (for K up to 8192 -> 256 blocks, xs = MAX_BATCH * TOP_K = 512)
+    xq: DevBuf<i8>,
+    xd: DevBuf<f32>,
+    xtot: DevBuf<f32>,
+    // MoE scratch
+    router_logits: DevBuf<f32>, // [B, 256]
+    moe_tok_idx: DevBuf<i32>,   // [B * 8]
+    moe_pair_idx: DevBuf<i32>,  // [0, 1, ..., B*8-1] constant
+    moe_exp_ids: DevBuf<i32>,   // [B * 8]
+    moe_weights: DevBuf<f32>,   // [B * 8]
+    moe_gu_y: DevBuf<f32>,      // [B * 8, 512]
+    moe_dn_y: DevBuf<f32>,      // [B * 8, 2048]
+    sh_gate: DevBuf<f32>,       // [B, 512]
+    sh_up: DevBuf<f32>,         // [B, 512]
+    sh_act: DevBuf<f32>,        // [B, 512]
+    sh_out: DevBuf<f32>,        // [B, 2048]
+    sh_gsc: DevBuf<f32>,        // [B, 1]
+    // Logits scratch: [MAX_BATCH, vocab_n] -> allocate for 1 token or small chunks
+    logits: DevBuf<f32>,        // [MAX_BATCH, 124160] = 31.8 MB
+    best: DevBuf<i32>,          // [MAX_BATCH * 2]
+    err: DevBuf<i32>,
+}
+
+pub struct Qwen4Engine {
+    ranks: Vec<RankState>,
+    xchg: Xchg,
+    ple_hasher: PleHasher,
+    pos: usize,
+    max_ctx: usize,
+}
+
+impl Qwen4Engine {
+    pub fn load(model_dir: &Path, max_ctx: usize) -> Result<Self, String> {
+        let t0 = Instant::now();
+        let n_dev = hip::init();
+        if n_dev < 2 {
+            return Err(format!("Qwen4 FITQ requires 2 GPUs, found {n_dev}"));
+        }
+        let devs = [0usize, 1usize];
+
+        let fq = Fitq::open(model_dir)?;
+        let ple_meta = load_ple_hash_meta(&fq)?;
+        let loaded = load_all_ranks(&fq, &devs)?;
+
+        let xs = MAX_BATCH * TOP_K;
+        let pair_iota: Vec<i32> = (0..xs as i32).collect();
+
+        let mut ranks = Vec::with_capacity(2);
+        for (dev, s, w) in loaded {
+            hip::set_device(dev);
+            let mut gdn_conv_states = Vec::new();
+            let mut gdn_states = Vec::new();
+            let mut qsa_kc = Vec::new();
+            let mut qsa_vc = Vec::new();
+            for l in 0..N_LAYERS {
+                if is_qsa_layer(l) {
+                    let hkv = QSA_HKV / 2;
+                    qsa_kc.push(DevBuf::zeroed(max_ctx * hkv * QSA_D, s));
+                    qsa_vc.push(DevBuf::zeroed(max_ctx * hkv * QSA_D, s));
+                } else {
+                    let conv_dim = (2 * (GDN_HK / 2) + (GDN_HV / 2)) * GDN_D;
+                    gdn_conv_states.push(DevBuf::zeroed(3 * conv_dim, s));
+                    gdn_states.push(DevBuf::zeroed((GDN_HV / 2) * GDN_D * GDN_D, s));
+                }
+            }
+            let vocab_n = w.vocab_n;
+            let rs = RankState {
+                dev,
+                s,
+                w,
+                ple_conv_state: DevBuf::zeroed(9 * HC_DIM, s),
+                gdn_conv_states,
+                gdn_states,
+                qsa_kc,
+                qsa_vc,
+                tok_buf: DevBuf::new(MAX_BATCH),
+                ple_row_ids: DevBuf::new(MAX_BATCH * PLE_HEADS),
+                h4: DevBuf::new(MAX_BATCH * HC_DIM),
+                hc_normed: DevBuf::new(MAX_BATCH * HC_DIM),
+                hc_scaled: DevBuf::new(MAX_BATCH * HC_DIM),
+                hc_lora: DevBuf::new(MAX_BATCH * HC_RANK),
+                hc_mix_w: DevBuf::new(MAX_BATCH * HC_DIM),
+                hc_inj: DevBuf::new(MAX_BATCH * 4),
+                mixed: DevBuf::new(MAX_BATCH * HIDDEN),
+                ple_emb: DevBuf::new(MAX_BATCH * HIDDEN),
+                ple_peer: DevBuf::new(MAX_BATCH * HIDDEN),
+                ple_key: DevBuf::new(MAX_BATCH * HC_DIM),
+                ple_val: DevBuf::new(MAX_BATCH * HIDDEN),
+                ple_gv: DevBuf::new(MAX_BATCH * HC_DIM),
+                ple_gvn: DevBuf::new(MAX_BATCH * HC_DIM),
+                qkv_in: DevBuf::new(MAX_BATCH * 4096),
+                qkv_out: DevBuf::new(MAX_BATCH * 4096),
+                z_or_q: DevBuf::new(MAX_BATCH * 2048),
+                a_buf: DevBuf::new(MAX_BATCH * 16),
+                b_buf: DevBuf::new(MAX_BATCH * 16),
+                k_buf: DevBuf::new(MAX_BATCH * 256),
+                v_buf: DevBuf::new(MAX_BATCH * 256),
+                attn_core: DevBuf::new(MAX_BATCH * 2048),
+                own_out: DevBuf::new(MAX_BATCH * HIDDEN),
+                peer_out: DevBuf::new(MAX_BATCH * HIDDEN),
+                xq: DevBuf::new(256 * xs * 32),
+                xd: DevBuf::new(256 * xs),
+                xtot: DevBuf::new(xs),
+                router_logits: DevBuf::new(MAX_BATCH * N_EXPERTS),
+                moe_tok_idx: DevBuf::new(xs),
+                moe_pair_idx: DevBuf::from_slice(&pair_iota, s),
+                moe_exp_ids: DevBuf::new(xs),
+                moe_weights: DevBuf::new(xs),
+                moe_gu_y: DevBuf::new(xs * MOE_INTER),
+                moe_dn_y: DevBuf::new(xs * HIDDEN),
+                sh_gate: DevBuf::new(MAX_BATCH * SHARED_INTER),
+                sh_up: DevBuf::new(MAX_BATCH * SHARED_INTER),
+                sh_act: DevBuf::new(MAX_BATCH * SHARED_INTER),
+                sh_out: DevBuf::new(MAX_BATCH * HIDDEN),
+                sh_gsc: DevBuf::new(MAX_BATCH),
+                logits: DevBuf::new(MAX_BATCH * vocab_n),
+                best: DevBuf::new(MAX_BATCH * 2),
+                err: DevBuf::zeroed(1, s),
+            };
+            hip::sync(s);
+            ranks.push(rs);
+        }
+
+        // Coherent pinned host exchange buffer for pk_xchg (4 * area floats + 2 * XCHG_FLAGS i64s)
+        let area = XCHG_ROWS * HIDDEN;
+        let xchg_mem = Pinned::shared(4 * area * 4 + 2 * XCHG_FLAGS * 8);
+
+        hip::set_device(0);
+        let (free0, tot0) = hip::mem_info();
+        hip::set_device(1);
+        let (free1, tot1) = hip::mem_info();
+        eprintln!(
+            "qwen4: loaded in {:.2}s (GPU0 {:.2}/{:.2} GiB free, GPU1 {:.2}/{:.2} GiB free)",
+            t0.elapsed().as_secs_f64(),
+            free0 as f64 / (1u64 << 30) as f64,
+            tot0 as f64 / (1u64 << 30) as f64,
+            free1 as f64 / (1u64 << 30) as f64,
+            tot1 as f64 / (1u64 << 30) as f64,
+        );
+
+        Ok(Self {
+            ranks,
+            xchg: Xchg {
+                mem: xchg_mem,
+                seq: Cell::new(0),
+            },
+            ple_hasher: PleHasher::new(ple_meta.mult, ple_meta.sizes, ple_meta.offs, EOS_ID),
+            pos: 0,
+            max_ctx,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        for r in &self.ranks {
+            hip::set_device(r.dev);
+            r.ple_conv_state.zero(r.s);
+            for b in &r.gdn_conv_states {
+                b.zero(r.s);
+            }
+            for b in &r.gdn_states {
+                b.zero(r.s);
+            }
+        }
+        self.sync_all();
+        self.ple_hasher.reset();
+        self.pos = 0;
+    }
+
+    fn sync_all(&self) {
+        for r in &self.ranks {
+            hip::set_device(r.dev);
+            hip::sync(r.s);
+        }
+    }
+
+    fn exchange(&self, b: usize, use_ple: bool) {
+        assert!(b <= XCHG_ROWS);
+        let seq = self.xchg.seq.get() + 1;
+        self.xchg.seq.set(seq);
+        let n = (b * HIDDEN) as i32;
+        let area = XCHG_ROWS * HIDDEN;
+        let data = self.xchg.mem.as_ptr() as *mut f32;
+        let flags = unsafe { data.add(4 * area) } as *mut i64;
+        let half = (seq & 1) as usize;
+        for (i, r) in self.ranks.iter().enumerate() {
+            hip::set_device(r.dev);
+            let (own, peer) = if use_ple {
+                (&r.ple_emb, &r.ple_peer)
+            } else {
+                (&r.own_out, &r.peer_out)
+            };
+            unsafe {
+                hip::pk_xchg(
+                    r.s,
+                    own.ptr(),
+                    data.add((i * 2 + half) * area),
+                    flags.add(i * XCHG_FLAGS),
+                    data.add(((1 - i) * 2 + half) * area),
+                    flags.add((1 - i) * XCHG_FLAGS),
+                    peer.ptr(),
+                    n,
+                    seq,
+                    r.err.ptr(),
+                );
+            }
+        }
+    }
+
+    fn run_plain8(r: &RankState, w: &Plain8Dev, x: *const f32, y: *mut f32, b: usize, quantize: bool) {
+        let xs = (MAX_BATCH * TOP_K) as i32;
+        unsafe {
+            if quantize {
+                let sptr = w
+                    .sign_in
+                    .as_ref()
+                    .map_or(std::ptr::null(), |b| b.ptr());
+                hip::fk_had_quant(
+                    r.s,
+                    x,
+                    sptr,
+                    w.cols as i32,
+                    w.rot_in as i32,
+                    b as i32,
+                    r.xq.ptr(),
+                    r.xd.ptr(),
+                    r.xtot.ptr(),
+                    xs,
+                );
+            }
+            let mut b_off = 0usize;
+            while b_off < b {
+                let n = (b - b_off).min(16);
+                hip::fk_plain8(
+                    r.s,
+                    w.u8_w.ptr(),
+                    w.s_row.ptr(),
+                    r.xq.ptr(),
+                    r.xd.ptr(),
+                    xs,
+                    b_off as i32,
+                    y.add(b_off * w.rows),
+                    w.rows as i64,
+                    w.cols as i32,
+                    n as i32,
+                    w.rows as i32,
+                );
+                b_off += n;
+            }
+            if w.rot_out == 128 {
+                let optr = w
+                    .out_signs
+                    .as_ref()
+                    .map_or(std::ptr::null(), |b| b.ptr());
+                hip::fk_had_out128(r.s, y, optr, w.rows as i32, b as i32, w.rows as i32);
+            }
+        }
+    }
+
+    fn run_hc_mix(r: &RankState, hc: &HcWeights, b: usize) {
+        unsafe {
+            hip::fk_hc_norm(
+                r.s,
+                r.h4.ptr(),
+                hc.hc_norm.ptr(),
+                r.hc_normed.ptr(),
+                r.hc_scaled.ptr(),
+                b as i32,
+                EPS,
+            );
+            Self::run_plain8(r, &hc.w_down, r.hc_scaled.ptr(), r.hc_lora.ptr(), b, true);
+            hip::fk_silu_inplace(r.s, r.hc_lora.ptr(), (b * HC_RANK) as i32);
+            Self::run_plain8(r, &hc.w_up, r.hc_lora.ptr(), r.hc_mix_w.ptr(), b, true);
+            hip::fk_hc_mix_combine(
+                r.s,
+                r.hc_mix_w.ptr(),
+                r.hc_normed.ptr(),
+                r.mixed.ptr(),
+                b as i32,
+            );
+            hip::fk_bf16_gemm(
+                r.s,
+                hc.w_inject.ptr(),
+                r.hc_scaled.ptr(),
+                r.hc_inj.ptr(),
+                4,
+                HC_DIM as i32,
+                b as i32,
+                4,
+            );
+        }
+    }
+
+    fn dump_buf(r: &RankState, buf: &DevBuf<f32>, len: usize) -> Vec<f32> {
+        hip::set_device(r.dev);
+        let mut v = vec![0.0f32; len];
+        unsafe { buf.download(&mut v, r.s) };
+        hip::sync(r.s);
+        v
+    }
+
+    /// Run one chunk (`1 <= tokens.len() <= MAX_BATCH`) through all 40 layers + final mixer +
+    /// lm_head. Returns full `[B, VOCAB]` logits when `want_logits` is true, or empty Vec when
+    /// only greedy argmax is needed.
+    pub fn forward_chunk(
+        &mut self,
+        tokens: &[u32],
+        want_logits: bool,
+        mut dumps: Option<&mut BTreeMap<String, Vec<f32>>>,
+    ) -> Result<(Vec<u32>, Vec<f32>), String> {
+        let b = tokens.len();
+        if b == 0 || b > MAX_BATCH {
+            return Err(format!("chunk size {b} out of range 1..={MAX_BATCH}"));
+        }
+        if self.pos + b > self.max_ctx {
+            return Err(format!("context {} exceeds max_ctx {}", self.pos + b, self.max_ctx));
+        }
+
+        let pos0 = self.pos;
+        let tok_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
+        let ple_ids = self.ple_hasher.hash_tokens(tokens, true);
+
+        for r in &self.ranks {
+            hip::set_device(r.dev);
+            unsafe {
+                r.tok_buf.upload(&tok_i32, r.s);
+                r.ple_row_ids.upload(&ple_ids, r.s);
+                hip::fk_embed_int8row(
+                    r.s,
+                    r.w.embed_u8.ptr(),
+                    r.w.embed_scale.ptr(),
+                    r.tok_buf.ptr(),
+                    r.h4.ptr(),
+                    HIDDEN as i32,
+                    b as i32,
+                );
+            }
+        }
+        if let Some(d) = dumps.as_deref_mut() {
+            let h4 = Self::dump_buf(&self.ranks[0], &self.ranks[0].h4, b * HC_DIM);
+            let mut emb = Vec::with_capacity(b * HIDDEN);
+            for t in 0..b {
+                emb.extend_from_slice(&h4[t * HC_DIM..t * HC_DIM + HIDDEN]);
+            }
+            d.insert("embed".into(), emb);
+        }
+
+        let mut gdn_idx = 0usize;
+        let mut qsa_idx = 0usize;
+        let xs = (MAX_BATCH * TOP_K) as i32;
+
+        for l in 0..N_LAYERS {
+            // Layer 1 PLE (before attn HC)
+            if self.ranks[0].w.layers[l].ple.is_some() {
+                for r in &self.ranks {
+                    hip::set_device(r.dev);
+                    let ple = r.w.layers[l].ple.as_ref().unwrap();
+                    unsafe {
+                        hip::fk_ple_gather_t4(
+                            r.s,
+                            ple.shard_streams_ptrs.ptr() as *const *const u32,
+                            ple.shard_scales_ptrs.ptr() as *const *const u16,
+                            r.ple_row_ids.ptr(),
+                            r.ple_emb.ptr(),
+                            ple.shard_base as i32,
+                            ple.n_local_shards as i32,
+                            PLE_SHARD_ROWS as i32,
+                            ple.unit,
+                            b as i32,
+                        );
+                    }
+                }
+                self.exchange(b, true);
+                for r in &self.ranks {
+                    hip::set_device(r.dev);
+                    let ple = r.w.layers[l].ple.as_ref().unwrap();
+                    unsafe {
+                        hip::fk_add_inplace(r.s, r.ple_emb.ptr(), r.ple_peer.ptr(), (b * HIDDEN) as i32);
+                        Self::run_plain8(r, &ple.key_proj, r.ple_emb.ptr(), r.ple_key.ptr(), b, true);
+                        Self::run_plain8(r, &ple.value_proj, r.ple_emb.ptr(), r.ple_val.ptr(), b, false);
+                        hip::fk_ple_gate(
+                            r.s,
+                            r.ple_key.ptr(),
+                            r.ple_val.ptr(),
+                            r.h4.ptr(),
+                            ple.norm_key.ptr(),
+                            ple.norm_query.ptr(),
+                            ple.norm_conv.ptr(),
+                            r.ple_gv.ptr(),
+                            r.ple_gvn.ptr(),
+                            b as i32,
+                            EPS,
+                        );
+                        hip::fk_ple_conv_add(
+                            r.s,
+                            r.ple_gv.ptr(),
+                            r.ple_gvn.ptr(),
+                            ple.conv1d.ptr(),
+                            r.ple_conv_state.ptr(),
+                            r.h4.ptr(),
+                            b as i32,
+                            pos0 as i32,
+                            1,
+                        );
+                    }
+                }
+                if let Some(d) = dumps.as_deref_mut() {
+                    d.insert(
+                        "layer_1_after_ple".into(),
+                        Self::dump_buf(&self.ranks[0], &self.ranks[0].h4, b * HC_DIM),
+                    );
+                }
+            }
+
+            // Attention HC + GDN/QSA
+            let is_qsa = is_qsa_layer(l);
+            for r in &self.ranks {
+                hip::set_device(r.dev);
+                let lw = &r.w.layers[l];
+                Self::run_hc_mix(r, &lw.attn_hc, b);
+                match &lw.attn {
+                    AttnWeights::Gdn(gdn) => {
+                        let conv_dim = (2 * gdn.hk_local + gdn.hv_local) * GDN_D;
+                        Self::run_plain8(r, &gdn.in_proj_qkv, r.mixed.ptr(), r.qkv_in.ptr(), b, true);
+                        Self::run_plain8(r, &gdn.in_proj_z, r.mixed.ptr(), r.z_or_q.ptr(), b, false);
+                        unsafe {
+                            hip::fk_bf16_gemm(
+                                r.s,
+                                gdn.in_proj_a.ptr(),
+                                r.mixed.ptr(),
+                                r.a_buf.ptr(),
+                                gdn.hv_local as i32,
+                                HIDDEN as i32,
+                                b as i32,
+                                gdn.hv_local as i32,
+                            );
+                            hip::fk_bf16_gemm(
+                                r.s,
+                                gdn.in_proj_b.ptr(),
+                                r.mixed.ptr(),
+                                r.b_buf.ptr(),
+                                gdn.hv_local as i32,
+                                HIDDEN as i32,
+                                b as i32,
+                                gdn.hv_local as i32,
+                            );
+                            hip::fk_gdn_conv(
+                                r.s,
+                                r.qkv_in.ptr(),
+                                gdn.conv1d.ptr(),
+                                r.gdn_conv_states[gdn_idx].ptr(),
+                                r.qkv_out.ptr(),
+                                conv_dim as i32,
+                                b as i32,
+                                pos0 as i32,
+                                1,
+                            );
+                            hip::fk_gdn_step(
+                                r.s,
+                                r.gdn_states[gdn_idx].ptr(),
+                                r.qkv_out.ptr(),
+                                r.z_or_q.ptr(),
+                                r.a_buf.ptr(),
+                                r.b_buf.ptr(),
+                                gdn.a_log.ptr(),
+                                gdn.dt_bias.ptr(),
+                                gdn.norm_w.ptr(),
+                                r.attn_core.ptr(),
+                                gdn.hk_local as i32,
+                                gdn.hv_local as i32,
+                                b as i32,
+                                EPS,
+                                1,
+                            );
+                        }
+                        Self::run_plain8(r, &gdn.out_proj, r.attn_core.ptr(), r.own_out.ptr(), b, true);
+                    }
+                    AttnWeights::Qsa(qsa) => {
+                        Self::run_plain8(r, &qsa.q_proj, r.mixed.ptr(), r.qkv_in.ptr(), b, true);
+                        unsafe {
+                            hip::fk_bf16_gemm(
+                                r.s,
+                                qsa.k_proj.ptr(),
+                                r.mixed.ptr(),
+                                r.k_buf.ptr(),
+                                (qsa.hkv_local * QSA_D) as i32,
+                                HIDDEN as i32,
+                                b as i32,
+                                (qsa.hkv_local * QSA_D) as i32,
+                            );
+                            hip::fk_bf16_gemm(
+                                r.s,
+                                qsa.v_proj.ptr(),
+                                r.mixed.ptr(),
+                                r.v_buf.ptr(),
+                                (qsa.hkv_local * QSA_D) as i32,
+                                HIDDEN as i32,
+                                b as i32,
+                                (qsa.hkv_local * QSA_D) as i32,
+                            );
+                            hip::fk_qsa_prep(
+                                r.s,
+                                r.qkv_in.ptr(),
+                                r.k_buf.ptr(),
+                                r.v_buf.ptr(),
+                                qsa.q_norm.ptr(),
+                                qsa.k_norm.ptr(),
+                                r.z_or_q.ptr(),
+                                r.qsa_kc[qsa_idx].ptr(),
+                                r.qsa_vc[qsa_idx].ptr(),
+                                qsa.hq_local as i32,
+                                qsa.hkv_local as i32,
+                                pos0 as i32,
+                                b as i32,
+                                EPS,
+                                1,
+                            );
+                            hip::fk_qsa_attn(
+                                r.s,
+                                r.z_or_q.ptr(),
+                                r.qkv_in.ptr(),
+                                r.qsa_kc[qsa_idx].ptr(),
+                                r.qsa_vc[qsa_idx].ptr(),
+                                r.attn_core.ptr(),
+                                qsa.hq_local as i32,
+                                qsa.hkv_local as i32,
+                                pos0 as i32,
+                                b as i32,
+                            );
+                        }
+                        Self::run_plain8(r, &qsa.o_proj, r.attn_core.ptr(), r.own_out.ptr(), b, true);
+                    }
+                }
+            }
+            if is_qsa {
+                qsa_idx += 1;
+            } else {
+                gdn_idx += 1;
+            }
+            self.exchange(b, false);
+            for r in &self.ranks {
+                hip::set_device(r.dev);
+                unsafe {
+                    hip::fk_hc_inject(
+                        r.s,
+                        r.h4.ptr(),
+                        r.own_out.ptr(),
+                        r.peer_out.ptr(),
+                        r.hc_inj.ptr(),
+                        b as i32,
+                    );
+                }
+            }
+            if let Some(d) = dumps.as_deref_mut()
+                && matches!(l, 0 | 3)
+            {
+                d.insert(
+                    format!("layer_{l}_after_attn"),
+                    Self::dump_buf(&self.ranks[0], &self.ranks[0].h4, b * HC_DIM),
+                );
+            }
+
+            // MLP HC + MoE (routed top-8 + shared expert)
+            let n_pairs = (b * TOP_K) as i32;
+            for r in &self.ranks {
+                hip::set_device(r.dev);
+                let lw = &r.w.layers[l];
+                let moe = &lw.moe;
+                Self::run_hc_mix(r, &lw.mlp_hc, b);
+                unsafe {
+                    // Router + top-8
+                    hip::fk_bf16_gemm(
+                        r.s,
+                        moe.router.ptr(),
+                        r.mixed.ptr(),
+                        r.router_logits.ptr(),
+                        N_EXPERTS as i32,
+                        HIDDEN as i32,
+                        b as i32,
+                        N_EXPERTS as i32,
+                    );
+                    hip::fk_moe_route(
+                        r.s,
+                        r.router_logits.ptr(),
+                        r.moe_tok_idx.ptr(),
+                        r.moe_exp_ids.ptr(),
+                        r.moe_weights.ptr(),
+                        b as i32,
+                    );
+                    // Quantize mixed once for all 8 experts' gate_up
+                    hip::fk_had_quant(
+                        r.s,
+                        r.mixed.ptr(),
+                        moe.gu_sign_in.ptr(),
+                        HIDDEN as i32,
+                        HIDDEN as i32,
+                        b as i32,
+                        r.xq.ptr(),
+                        r.xd.ptr(),
+                        r.xtot.ptr(),
+                        xs,
+                    );
+                    // Routed gate_up [512, 2048] per rank
+                    hip::fk_moe_pairs(
+                        r.s,
+                        moe.gu_streams.ptr(),
+                        moe.gu_word_off.ptr(),
+                        moe.gu_is_t6.ptr(),
+                        moe.gu_srow.ptr(),
+                        moe.gu_units.ptr(),
+                        MOE_INTER as i32,
+                        HIDDEN as i32,
+                        n_pairs,
+                        r.moe_tok_idx.ptr(),
+                        r.moe_exp_ids.ptr(),
+                        r.xq.ptr(),
+                        r.xd.ptr(),
+                        r.xtot.ptr(),
+                        xs,
+                        r.moe_gu_y.ptr(),
+                    );
+                    // Fused H_128 unrot + SwiGLU + per-expert down sign_in + H_256 + quant
+                    hip::fk_moe_swiglu_had_quant(
+                        r.s,
+                        r.moe_gu_y.ptr(),
+                        moe.gu_out_signs.ptr(),
+                        moe.down_in_signs.ptr(),
+                        r.moe_exp_ids.ptr(),
+                        r.xq.ptr(),
+                        r.xd.ptr(),
+                        r.xtot.ptr(),
+                        xs,
+                        n_pairs,
+                    );
+                    // Routed down [2048, 256] per rank
+                    hip::fk_moe_pairs(
+                        r.s,
+                        moe.down_streams.ptr(),
+                        moe.down_word_off.ptr(),
+                        moe.down_is_t6.ptr(),
+                        moe.down_srow.ptr(),
+                        moe.down_units.ptr(),
+                        HIDDEN as i32,
+                        (MOE_INTER / 2) as i32,
+                        n_pairs,
+                        r.moe_pair_idx.ptr(),
+                        r.moe_exp_ids.ptr(),
+                        r.xq.ptr(),
+                        r.xd.ptr(),
+                        r.xtot.ptr(),
+                        xs,
+                        r.moe_dn_y.ptr(),
+                    );
+                    // Fused H_128 unrot + weighted sum over top-8
+                    hip::fk_moe_down_unrot_reduce(
+                        r.s,
+                        r.moe_dn_y.ptr(),
+                        moe.down_out_signs.ptr(),
+                        r.moe_exp_ids.ptr(),
+                        r.moe_weights.ptr(),
+                        r.own_out.ptr(),
+                        b as i32,
+                    );
+                    // Add shared expert on rank 0 before exchange so own + peer includes it once
+                    if r.w.rank == 0 {
+                        hip::fk_bf16_gemm(
+                            r.s,
+                            moe.shared_gate.ptr(),
+                            r.mixed.ptr(),
+                            r.sh_gate.ptr(),
+                            SHARED_INTER as i32,
+                            HIDDEN as i32,
+                            b as i32,
+                            SHARED_INTER as i32,
+                        );
+                        hip::fk_bf16_gemm(
+                            r.s,
+                            moe.shared_up.ptr(),
+                            r.mixed.ptr(),
+                            r.sh_up.ptr(),
+                            SHARED_INTER as i32,
+                            HIDDEN as i32,
+                            b as i32,
+                            SHARED_INTER as i32,
+                        );
+                        hip::fk_shared_swiglu(
+                            r.s,
+                            r.sh_gate.ptr(),
+                            r.sh_up.ptr(),
+                            r.sh_act.ptr(),
+                            (b * SHARED_INTER) as i32,
+                        );
+                        hip::fk_bf16_gemm(
+                            r.s,
+                            moe.shared_down.ptr(),
+                            r.sh_act.ptr(),
+                            r.sh_out.ptr(),
+                            HIDDEN as i32,
+                            SHARED_INTER as i32,
+                            b as i32,
+                            HIDDEN as i32,
+                        );
+                        hip::fk_bf16_gemm(
+                            r.s,
+                            moe.shared_gate_proj.ptr(),
+                            r.mixed.ptr(),
+                            r.sh_gsc.ptr(),
+                            1,
+                            HIDDEN as i32,
+                            b as i32,
+                            1,
+                        );
+                        hip::fk_shared_gate_add(
+                            r.s,
+                            r.own_out.ptr(),
+                            r.sh_out.ptr(),
+                            r.sh_gsc.ptr(),
+                            HIDDEN as i32,
+                            b as i32,
+                        );
+                    }
+                }
+            }
+            self.exchange(b, false);
+            for r in &self.ranks {
+                hip::set_device(r.dev);
+                unsafe {
+                    hip::fk_hc_inject(
+                        r.s,
+                        r.h4.ptr(),
+                        r.own_out.ptr(),
+                        r.peer_out.ptr(),
+                        r.hc_inj.ptr(),
+                        b as i32,
+                    );
+                }
+            }
+            if let Some(d) = dumps.as_deref_mut()
+                && matches!(l, 0 | 1 | 2 | 3 | 19 | 39)
+            {
+                d.insert(
+                    format!("layer_{l}"),
+                    Self::dump_buf(&self.ranks[0], &self.ranks[0].h4, b * HC_DIM),
+                );
+            }
+        }
+
+        // Final hyper_connection_mixer (exact BF16) + lm_head (row-sharded plain8)
+        for r in &self.ranks {
+            hip::set_device(r.dev);
+            let fhc = &r.w.final_hc;
+            unsafe {
+                hip::fk_hc_norm(
+                    r.s,
+                    r.h4.ptr(),
+                    fhc.hc_norm.ptr(),
+                    r.hc_normed.ptr(),
+                    r.hc_scaled.ptr(),
+                    b as i32,
+                    EPS,
+                );
+                hip::fk_bf16_gemm(
+                    r.s,
+                    fhc.w_down.ptr(),
+                    r.hc_scaled.ptr(),
+                    r.hc_lora.ptr(),
+                    HC_RANK as i32,
+                    HC_DIM as i32,
+                    b as i32,
+                    HC_RANK as i32,
+                );
+                hip::fk_silu_inplace(r.s, r.hc_lora.ptr(), (b * HC_RANK) as i32);
+                hip::fk_bf16_gemm(
+                    r.s,
+                    fhc.w_up.ptr(),
+                    r.hc_lora.ptr(),
+                    r.hc_mix_w.ptr(),
+                    HC_DIM as i32,
+                    HC_RANK as i32,
+                    b as i32,
+                    HC_DIM as i32,
+                );
+                hip::fk_hc_mix_combine(
+                    r.s,
+                    r.hc_mix_w.ptr(),
+                    r.hc_normed.ptr(),
+                    r.mixed.ptr(),
+                    b as i32,
+                );
+            }
+            Self::run_plain8(r, &r.w.lm_head, r.mixed.ptr(), r.logits.ptr(), b, true);
+            unsafe {
+                hip::pk_argmax(
+                    r.s,
+                    r.logits.ptr(),
+                    r.w.vocab_n as i64,
+                    r.w.vocab_n as i64,
+                    b as i32,
+                    r.best.ptr(),
+                );
+            }
+        }
+        if let Some(d) = dumps {
+            d.insert(
+                "final_mix".into(),
+                Self::dump_buf(&self.ranks[0], &self.ranks[0].mixed, b * HIDDEN),
+            );
+        }
+
+        // Gather argmax from both ranks
+        let mut best_per_rank = Vec::with_capacity(2);
+        for r in &self.ranks {
+            hip::set_device(r.dev);
+            let mut host = vec![0i32; b * 2];
+            unsafe { r.best.download(&mut host, r.s) };
+            hip::sync(r.s);
+            best_per_rank.push((r.w.vocab0, host));
+        }
+
+        let mut argmax = Vec::with_capacity(b);
+        for t in 0..b {
+            let mut best_id = 0u32;
+            let mut best_val = f32::NEG_INFINITY;
+            for (v0, host) in &best_per_rank {
+                let val = f32::from_bits(host[2 * t] as u32);
+                let idx = host[2 * t + 1] as usize + v0;
+                if val > best_val {
+                    best_val = val;
+                    best_id = idx as u32;
+                }
+            }
+            argmax.push(best_id);
+        }
+
+        let logits_out = if want_logits {
+            let mut full = vec![0.0f32; b * VOCAB];
+            for r in &self.ranks {
+                hip::set_device(r.dev);
+                let mut part = vec![0.0f32; b * r.w.vocab_n];
+                unsafe { r.logits.download(&mut part, r.s) };
+                hip::sync(r.s);
+                for t in 0..b {
+                    full[t * VOCAB + r.w.vocab0..t * VOCAB + r.w.vocab0 + r.w.vocab_n]
+                        .copy_from_slice(&part[t * r.w.vocab_n..(t + 1) * r.w.vocab_n]);
+                }
+            }
+            full
+        } else {
+            Vec::new()
+        };
+
+        self.pos += b;
+        Ok((argmax, logits_out))
+    }
+
+    /// Prefill an arbitrary-length prompt in chunks of `MAX_BATCH`, returning the greedy next token.
+    pub fn prefill(&mut self, tokens: &[u32]) -> Result<u32, String> {
+        let mut next = 0u32;
+        for chunk in tokens.chunks(MAX_BATCH) {
+            let (am, _) = self.forward_chunk(chunk, false, None)?;
+            next = *am.last().unwrap();
+        }
+        Ok(next)
+    }
+
+    /// Score prompt NLL over `tokens[1..]` (exact log-softmax on GPU logits).
+    pub fn score(&mut self, tokens: &[u32]) -> Result<(f64, usize), String> {
+        if tokens.len() < 2 {
+            return Err("score requires at least 2 tokens".into());
+        }
+        self.reset();
+        let mut total_nll = 0.0f64;
+        let mut count = 0usize;
+        let mut off = 0usize;
+        while off < tokens.len() {
+            let end = (off + MAX_BATCH).min(tokens.len());
+            let (_, logits) = self.forward_chunk(&tokens[off..end], true, None)?;
+            for t in 0..(end - off) {
+                let global_t = off + t;
+                if global_t + 1 >= tokens.len() {
+                    break;
+                }
+                let row = &logits[t * VOCAB..(t + 1) * VOCAB];
+                let max_l = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let sum_exp: f64 = row.iter().map(|&v| ((v - max_l) as f64).exp()).sum();
+                let target = tokens[global_t + 1] as usize;
+                let lp = (row[target] - max_l) as f64 - sum_exp.ln();
+                total_nll -= lp;
+                count += 1;
+            }
+            off = end;
+        }
+        Ok((total_nll / count as f64, count))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::ChatTemplate;
+    use crate::tokenizer::Tokenizer;
+
+    #[test]
+    #[ignore = "requires 2x ROCm GPUs and Qwen4-35B-A3B-FITQ checkpoint on disk"]
+    fn qwen4_prefill_vs_decode_state_parity() {
+        let dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
+        let tok = Tokenizer::from_qwen4_dir(dir).unwrap();
+        let tmpl = ChatTemplate::qwen4();
+        let msgs = serde_json::json!([{"role": "user", "content": "What is the capital of France? Answer in one word."}]);
+        let mut kw = serde_json::Map::new();
+        kw.insert("enable_thinking".into(), serde_json::Value::Bool(false));
+        let ids = tmpl.encode(&tok, &msgs, None, &kw).unwrap();
+
+        let mut eng = Qwen4Engine::load(dir, 512).unwrap();
+        let mut dumps_all = BTreeMap::new();
+        let (am_all, logits_all) = eng.forward_chunk(&ids, true, Some(&mut dumps_all)).unwrap();
+        let last_all = &logits_all[(ids.len() - 1) * VOCAB..];
+
+        // Now reset, prefill first 17 tokens, then step token-by-token for the rest.
+        eng.reset();
+        eng.forward_chunk(&ids[..17], false, None).unwrap();
+        let mut last_step = Vec::new();
+        let mut dumps_17 = BTreeMap::new();
+        let mut dumps_step = BTreeMap::new();
+        let mut step_am = 0u32;
+        for (idx, &t) in ids[17..].iter().enumerate() {
+            let is_first = idx == 0;
+            let is_last = 17 + idx + 1 == ids.len();
+            let dump_ref = if is_first {
+                Some(&mut dumps_17)
+            } else if is_last {
+                Some(&mut dumps_step)
+            } else {
+                None
+            };
+            let (am, lg) = eng.forward_chunk(&[t], is_last, dump_ref).unwrap();
+            step_am = am[0];
+            if is_last {
+                last_step = lg;
+            }
+        }
+
+        eprintln!("--- tok 17 (first single step) ---");
+        for (k, v_step) in &dumps_17 {
+            let v_all = &dumps_all[k];
+            let dim = v_step.len();
+            let slice = &v_all[17 * dim..18 * dim];
+            let mx = slice.iter().zip(v_step.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            eprintln!("  {k:20}: max_abs={mx:.7}");
+        }
+        eprintln!("--- tok 34 (last single step) ---");
+
+        for (k, v_step) in &dumps_step {
+            let v_all = &dumps_all[k];
+            let dim = v_step.len();
+            let tail = &v_all[v_all.len() - dim..];
+            let (mut d, mut na, mut nb, mut mx) = (0.0f64, 0.0f64, 0.0f64, 0.0f32);
+            for (&a, &b) in tail.iter().zip(v_step.iter()) {
+                d += (a as f64) * (b as f64);
+                na += (a as f64) * (a as f64);
+                nb += (b as f64) * (b as f64);
+                mx = mx.max((a - b).abs());
+            }
+            let c = d / (na.sqrt() * nb.sqrt() + 1e-12);
+            eprintln!("  {k:20}: cos={c:.7} max_abs={mx:.6}");
+        }
+
+        assert_eq!(step_am, *am_all.last().unwrap(), "top-1 mismatch between prefill and decode");
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        let mut max_abs = 0.0f32;
+        for (&a, &b) in last_all.iter().zip(last_step.iter()) {
+            dot += (a as f64) * (b as f64);
+            na += (a as f64) * (a as f64);
+            nb += (b as f64) * (b as f64);
+            max_abs = max_abs.max((a - b).abs());
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt());
+        eprintln!("prefill-vs-decode parity: top1={step_am} cos={cos:.7} max_abs={max_abs:.5}");
+        assert!(cos > 0.99999, "prefill vs decode cosine too low: {cos}");
+    }
+}
