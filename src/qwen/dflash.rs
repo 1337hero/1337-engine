@@ -6,7 +6,7 @@ use std::time::Instant;
 use crate::fitq::codec::CodeName;
 use crate::fitq::{Fitq, RecordKind};
 use crate::hip::{self, DevBuf, Stream};
-use crate::qwen4::{EPS, HIDDEN};
+use crate::qwen::{EPS, HIDDEN};
 
 pub const DF2_LAYERS: usize = 5;
 pub const DF2_BLOCK: usize = 8;

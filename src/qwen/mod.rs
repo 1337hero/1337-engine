@@ -1,7 +1,8 @@
-//! Qwen4-35B-A3B FITQ TP=2 inference engine.
+//! Qwen-family FITQ inference engine with runtime geometry and TP=1/2/3 sharding.
 
 pub mod dflash;
 pub mod engine;
+pub mod geom;
 pub mod weights;
 
 pub const N_LAYERS: usize = 40;
