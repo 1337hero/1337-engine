@@ -325,6 +325,92 @@ fn fitq_dispatch(cmd: &str, dir: &std::path::Path, args: &[String]) -> ExitCode 
             );
             ExitCode::SUCCESS
         }
+        "serve" => {
+            let num = |k: &str, d: usize| opt(args, k).and_then(|v| v.parse().ok()).unwrap_or(d);
+            let port = num("--port", 8996);
+            let ctx = num("--ctx", 65536);
+            let host = opt(args, "--host").unwrap_or("127.0.0.1");
+            let no_draft = args.iter().any(|a| a == "--no-draft");
+            let draft_n = if no_draft { 0 } else { num("--draft-n", 7).min(7) };
+            let draft_path = if no_draft || draft_n == 0 {
+                None
+            } else if let Some(p) = opt(args, "--draft") {
+                Some(std::path::PathBuf::from(p))
+            } else {
+                dir.parent()
+                    .map(|p| p.join("Qwen4-35B-A3B-DFlash2-FITQ-t6"))
+                    .filter(|p| p.join("drafter.fitq").exists())
+            };
+            let tok_driver = match tokenizer::Tokenizer::from_qwen4_dir(dir) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("tokenizer: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let tok_http = match tokenizer::Tokenizer::from_qwen4_dir(dir) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("tokenizer: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut eng = match qwen4::engine::Qwen4Engine::load(dir, ctx) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("load: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Some(dp) = &draft_path
+                && let Err(e) = eng.load_drafter(dp)
+            {
+                eprintln!("drafter: {e}");
+                return ExitCode::FAILURE;
+            }
+            let effective_draft = if eng.has_drafter() { draft_n } else { 0 };
+            let defaults = sampler::SampleParams {
+                temperature: 1.0,
+                top_k: 20,
+                top_p: 0.95,
+                min_p: 0.0,
+                seed: 0,
+            };
+            let (jobs, rx) = std::sync::mpsc::channel();
+            let shared = std::sync::Arc::new(server::Shared {
+                model: opt(args, "--alias").unwrap_or("qwen4-35b-a3b").to_string(),
+                tok: tok_http,
+                template: chat::ChatTemplate::qwen4(),
+                default_kwargs: think_kwargs(args),
+                defaults,
+                jobs,
+                n_slots: 1,
+                ctx_size: ctx,
+            });
+            let listener = match std::net::TcpListener::bind((host, port as u16)) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("bind {host}:{port}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            eprintln!(
+                "listening on http://{host}:{port} (qwen4 fitq tp=2, ctx {ctx}, slots 1, draft {effective_draft})"
+            );
+            std::thread::spawn(move || server::serve(listener, shared));
+            sched::Driver::new(
+                eng,
+                tok_driver,
+                1,
+                sched::Config {
+                    draft_n: effective_draft,
+                    ctx,
+                    chunk: 64,
+                },
+            )
+            .run(rx);
+            ExitCode::SUCCESS
+        }
         "bench" => {
             let mut eng = match qwen4::engine::Qwen4Engine::load(dir, 4096) {
                 Ok(e) => e,

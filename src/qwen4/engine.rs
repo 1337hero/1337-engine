@@ -5,12 +5,14 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
+use crate::engine::RowOut;
 use crate::fitq::Fitq;
 use crate::hip::{self, DevBuf, Pinned, Stream};
 use crate::qwen4::dflash::{DF2_BLOCK, DF2_DRAFT_K, DF2_TAP_LAYERS, DFlash2Drafter};
 use crate::qwen4::weights::{
     AttnWeights, HcWeights, Plain8Dev, Qwen4RankWeights, load_all_ranks, load_ple_hash_meta,
 };
+use crate::sched::ServeBackend;
 use crate::qwen4::{
     EOS_ID, EPS, GDN_D, GDN_HK, GDN_HV, HC_DIM, HC_RANK, HIDDEN, MOE_INTER, N_EXPERTS, N_LAYERS,
     PLE_HEADS, PLE_SHARD_ROWS, PleHasher, QSA_D, QSA_HKV, SHARED_INTER, TOP_K, VOCAB, is_qsa_layer,
@@ -99,6 +101,7 @@ pub struct Qwen4Engine {
     xchg: Xchg,
     ple_hasher: PleHasher,
     drafter: Option<DFlash2Drafter>,
+    last_verify_tokens: Vec<u32>,
     pos: usize,
     max_ctx: usize,
 }
@@ -232,6 +235,7 @@ impl Qwen4Engine {
             },
             ple_hasher: PleHasher::new(ple_meta.mult, ple_meta.sizes, ple_meta.offs, EOS_ID),
             drafter: None,
+            last_verify_tokens: Vec::new(),
             pos: 0,
             max_ctx,
         })
@@ -533,37 +537,36 @@ impl Qwen4Engine {
         self.pos += n_accept;
     }
 
-    /// Run one DFlash2 speculative decode step starting from `anchor`.
-    /// Returns `(accepted_tokens, next_anchor)` where `accepted_tokens.len()` is `1..=8`
-    /// and is 100% lossless greedy-identical to single-token decode.
-    pub fn spec_step(&mut self, anchor: u32) -> Result<(Vec<u32>, u32), String> {
-        let pos0 = self.pos;
-        // 1. Run 5-layer DFlash2 drafter on GPU 0 -> h_draft [7, 2048]
-        {
-            let dr = self.drafter.as_ref().ok_or("no drafter loaded")?;
-            dr.draft_hidden(
-                self.ranks[0].w.embed_u8.ptr(),
-                self.ranks[0].w.embed_scale.ptr(),
-                anchor,
-                pos0,
-            );
-            // Copy h_draft [7, 2048] (56 KB) from GPU 0 to GPU 1's mixed buffer
-            hip::set_device(self.ranks[0].dev);
-            unsafe {
-                hip::copy_peer(
-                    self.ranks[1].mixed.ptr(),
-                    self.ranks[1].dev,
-                    dr.h_draft.ptr(),
-                    self.ranks[0].dev,
-                    DF2_DRAFT_K * HIDDEN,
-                    self.ranks[0].s,
-                );
-            }
-            hip::sync(self.ranks[0].s);
+    /// Run the DFlash2 drafter for `anchor`, returning up to `n` draft tokens (max 7).
+    pub fn draft_tokens(&self, anchor: u32, n: usize) -> Vec<u32> {
+        let Some(dr) = self.drafter.as_ref() else {
+            return Vec::new();
+        };
+        let n = n.min(DF2_DRAFT_K);
+        if n == 0 {
+            return Vec::new();
         }
+        let pos0 = self.pos;
+        dr.draft_hidden(
+            self.ranks[0].w.embed_u8.ptr(),
+            self.ranks[0].w.embed_scale.ptr(),
+            anchor,
+            pos0,
+        );
+        hip::set_device(self.ranks[0].dev);
+        unsafe {
+            hip::copy_peer(
+                self.ranks[1].mixed.ptr(),
+                self.ranks[1].dev,
+                dr.h_draft.ptr(),
+                self.ranks[0].dev,
+                DF2_DRAFT_K * HIDDEN,
+                self.ranks[0].s,
+            );
+        }
+        hip::sync(self.ranks[0].s);
 
-        // 2. Shared TP=2 lm_head on 7 draft rows + local top-16 on each GPU
-        let h_draft_ptr0 = self.drafter.as_ref().unwrap().h_draft.ptr();
+        let h_draft_ptr0 = dr.h_draft.ptr();
         for (ri, r) in self.ranks.iter().enumerate() {
             hip::set_device(r.dev);
             let x_ptr = if ri == 0 { h_draft_ptr0 } else { r.mixed.ptr() };
@@ -583,7 +586,6 @@ impl Qwen4Engine {
             }
         }
 
-        // Download 7x16 local candidates from both ranks and merge into global top-16
         let mut c0 = vec![0i32; DF2_DRAFT_K * 16];
         let mut u0 = vec![0.0f32; DF2_DRAFT_K * 16];
         let mut c1 = vec![0i32; DF2_DRAFT_K * 16];
@@ -610,29 +612,44 @@ impl Qwen4Engine {
                 merged[j] = (u0[l * 16 + j], c0[l * 16 + j]);
                 merged[16 + j] = (u1[l * 16 + j], c1[l * 16 + j]);
             }
-            merged.sort_unstable_by(|a, b| {
-                b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
-            });
+            merged.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
             for j in 0..16 {
                 unary[l * 16 + j] = merged[j].0;
                 cand[l * 16 + j] = merged[j].1;
             }
         }
 
-        // 3. Candidate selector + greedy walk -> 7 draft tokens
-        let drafts = self
-            .drafter
-            .as_ref()
-            .unwrap()
-            .select_drafts(anchor, &cand, &unary);
+        dr.select_drafts(anchor, &cand, &unary)[..n].to_vec()
+    }
 
-        // 4. Target TP=2 verify block [anchor, d0..d6] (B = 8)
+    /// Download one row of full `[VOCAB]` logits from the last forward/verify step.
+    pub fn row_logits(&self, row: usize) -> Vec<f32> {
+        let mut full = vec![0.0f32; VOCAB];
+        for r in &self.ranks {
+            hip::set_device(r.dev);
+            let dst = &mut full[r.w.vocab0..r.w.vocab0 + r.w.vocab_n];
+            unsafe {
+                hip::download_ptr(dst, r.logits.ptr().add(row * r.w.vocab_n), r.s);
+            }
+            hip::sync(r.s);
+        }
+        full
+    }
+
+    /// Run one DFlash2 speculative decode step starting from `anchor`.
+    /// Returns `(accepted_tokens, next_anchor)` where `accepted_tokens.len()` is `1..=8`
+    /// and is 100% lossless greedy-identical to single-token decode.
+    pub fn spec_step(&mut self, anchor: u32) -> Result<(Vec<u32>, u32), String> {
+        if !self.has_drafter() {
+            return Err("no drafter loaded".into());
+        }
+        let drafts = self.draft_tokens(anchor, DF2_DRAFT_K);
+
         let mut block = [0u32; DF2_BLOCK];
         block[0] = anchor;
         block[1..].copy_from_slice(&drafts);
         let target_out = self.verify_block(&block)?;
 
-        // 5. Exact lossless greedy acceptance
         let mut k = 0usize;
         while k < DF2_DRAFT_K && drafts[k] == target_out[k] {
             k += 1;
@@ -640,7 +657,6 @@ impl Qwen4Engine {
         let n_accept = k + 1;
         let next_anchor = target_out[k];
 
-        // 6. Commit only the `n_accept` accepted tokens to PLE/GDN states + DFlash2 context ring
         self.commit_verify(&block, n_accept);
 
         let mut emitted = Vec::with_capacity(n_accept);
@@ -1583,6 +1599,51 @@ impl Qwen4Engine {
             off = end;
         }
         Ok((total_nll / count as f64, count))
+    }
+}
+
+impl ServeBackend for Qwen4Engine {
+    fn reset(&mut self, _slot: usize) {
+        Qwen4Engine::reset(self);
+    }
+
+    fn step(&mut self, groups: &[(usize, &[u32], bool)]) -> Vec<RowOut> {
+        assert_eq!(groups.len(), 1, "Qwen4Engine serve currently supports n_slots = 1");
+        let (_, tokens, commit) = groups[0];
+        if commit {
+            let mut last_am = Vec::new();
+            for chunk in tokens.chunks(MAX_BATCH) {
+                let (am, _) = self
+                    .forward_chunk(chunk, false, None)
+                    .expect("qwen4 prefill chunk");
+                last_am = am;
+            }
+            last_am
+                .into_iter()
+                .map(|token| RowOut { token, logit: 0.0 })
+                .collect()
+        } else {
+            self.last_verify_tokens.clear();
+            self.last_verify_tokens.extend_from_slice(tokens);
+            let am = self.verify_block(tokens).expect("qwen4 verify block");
+            am.into_iter()
+                .map(|token| RowOut { token, logit: 0.0 })
+                .collect()
+        }
+    }
+
+    fn draft(&mut self, lasts: &[(usize, u32)], n: usize) -> Vec<Vec<u32>> {
+        assert_eq!(lasts.len(), 1);
+        vec![self.draft_tokens(lasts[0].1, n)]
+    }
+
+    fn accept(&mut self, _slot: usize, n: usize) {
+        let toks = std::mem::take(&mut self.last_verify_tokens);
+        self.commit_verify(&toks, n);
+    }
+
+    fn logits(&self, row: usize) -> Vec<f32> {
+        self.row_logits(row)
     }
 }
 

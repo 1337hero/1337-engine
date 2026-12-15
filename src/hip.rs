@@ -997,6 +997,18 @@ pub unsafe fn copy_d2d<T>(dst: *mut T, src: *const T, n: usize, s: Stream) {
     }
 }
 
+pub unsafe fn download_ptr<T>(dst: &mut [T], src: *const T, s: Stream) {
+    unsafe {
+        ck(hipMemcpyAsync(
+            dst.as_mut_ptr() as *mut c_void,
+            src as *const c_void,
+            std::mem::size_of_val(dst),
+            2, // hipMemcpyDeviceToHost
+            s,
+        ))
+    }
+}
+
 /// Copy `n` elements from one card's buffer to another's, queued on `s` (the source's stream).
 ///
 /// # Safety
