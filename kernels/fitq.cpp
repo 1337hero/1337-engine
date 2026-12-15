@@ -581,11 +581,6 @@ __global__ void k_fitq_silu_inplace(float * __restrict__ x, int n) {
     if (i < n) x[i] = silu_f(x[i]);
 }
 
-__global__ void k_fitq_add_inplace(float * __restrict__ dst, const float * __restrict__ src, int n) {
-    const int i = blockIdx.x * 256 + threadIdx.x;
-    if (i < n) dst[i] += src[i];
-}
-
 __global__ void k_fitq_hc_mix_combine(const float * __restrict__ mix_logits, const float * __restrict__ normed,
                                       float * __restrict__ mixed) {
     const int d = blockIdx.x * 256 + threadIdx.x;
@@ -598,19 +593,6 @@ __global__ void k_fitq_hc_mix_combine(const float * __restrict__ mix_logits, con
         acc += sigmoid_f(lrow[s * 2048]) * nrow[s * 2048];
     }
     mixed[(int64_t) b * 2048 + d] = acc * 0.25f;
-}
-
-__global__ void k_fitq_hc_inject(float * __restrict__ hidden, const float * __restrict__ own,
-                                 const float * __restrict__ peer, const float * __restrict__ inj_logits) {
-    const int d = blockIdx.x * 256 + threadIdx.x;
-    const int b = blockIdx.y;
-    const float sub = own[(int64_t) b * 2048 + d] + (peer ? peer[(int64_t) b * 2048 + d] : 0.0f);
-    float * hrow = hidden + (int64_t) b * 8192 + d;
-    const float * irow = inj_logits + (int64_t) b * 4;
-    #pragma unroll
-    for (int s = 0; s < 4; s++) {
-        hrow[s * 2048] += sub * (2.0f * sigmoid_f(irow[s]));
-    }
 }
 
 // PLE packedrow t4 (d=128) GPU gather across local shards on this rank.
@@ -2107,47 +2089,233 @@ __global__ void k_fitq_plain8_tiled(const uint4 * __restrict__ U8_tiled, const _
     }
 }
 
-// Fused TP=2 coherent-host exchange + HC-4 residual injection (eliminates peer_out + 80 launches/tok!).
-static __device__ __forceinline__ int64_t fxld_i(const int64_t * p) {
-    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
-}
-static __device__ __forceinline__ void fxst_i(int64_t * p, int64_t v) {
-    __atomic_store_n(p, v, __ATOMIC_RELEASE);
-}
-static __device__ __forceinline__ float fxld_f(const float * p) {
-    int v = __atomic_load_n((const int *) p, __ATOMIC_RELAXED);
-    float f; memcpy(&f, &v, 4); return f;
-}
-static __device__ __forceinline__ void fxst_f(float * p, float f) {
-    int v; memcpy(&v, &f, 4); __atomic_store_n((int *) p, v, __ATOMIC_RELAXED);
+static constexpr int P2P_MAX_BLOCKS = 256;
+static constexpr int P2P_THREADS = 32;
+static constexpr int P2P_CHUNK_VEC = P2P_MAX_BLOCKS * P2P_THREADS;
+static constexpr int P2P_CHUNK_ELEMS = P2P_CHUNK_VEC * 4;
+static constexpr uint32_t P2P_SALT = 0x9e3779b9u;
+static constexpr int P2P_DEFAULT_SPIN = 80000000;
+
+static __device__ __forceinline__ uint32_t p2p_mix(uint32_t x, uint32_t idx) {
+    uint32_t h = x ^ (idx * P2P_SALT);
+    h ^= h >> 16;
+    h *= 0x85ebca6bu;
+    h ^= h >> 13;
+    h *= 0xc2b2ae35u;
+    h ^= h >> 16;
+    return h;
 }
 
-__global__ void k_fitq_xchg_hc_inject(const float * __restrict__ own, float * host_out, int64_t * my_flags,
-                                      const float * host_in, const int64_t * peer_flags,
-                                      float * __restrict__ hidden, const float * __restrict__ inj_logits,
-                                      int n, int64_t seq, int * err) {
-    const int t = threadIdx.x, blk = blockIdx.x;
-    const int first = blk * 256 + t, stride = gridDim.x * 256;
-    for (int i = first; i < n; i += stride) fxst_f(host_out + i, own[i]);
-    __syncthreads();
-    if (t == 0) {
-        fxst_i(my_flags + blk, seq);
-        int spins = 0;
-        while (fxld_i(peer_flags + blk) < seq && spins < 4000000) spins++;
-        if (spins == 4000000) atomicAdd(err, 1);
+static __device__ __forceinline__ uint32_t p2p_mix_u4(uint4 v, uint32_t base) {
+    return p2p_mix(v.x, base) + p2p_mix(v.y, base + 1u)
+         + p2p_mix(v.z, base + 2u) + p2p_mix(v.w, base + 3u);
+}
+
+static __device__ __forceinline__ uint32_t p2p_wave_sum(uint32_t v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor(v, off, 32);
     }
-    __syncthreads();
-    for (int i = first; i < n; i += stride) {
-        const float sub = own[i] + fxld_f(host_in + i);
-        const int b = i >> 11;
-        const int d = i & 2047;
-        float * hrow = hidden + (int64_t) b * 8192 + d;
-        const float * irow = inj_logits + (int64_t) b * 4;
-        #pragma unroll
-        for (int s = 0; s < 4; s++) {
-            hrow[s * 2048] += sub * (2.0f * sigmoid_f(irow[s]));
+    return v;
+}
+
+static __device__ __forceinline__ float4 u4_to_f4(uint4 u) {
+    return make_float4(__uint_as_float(u.x), __uint_as_float(u.y),
+                       __uint_as_float(u.z), __uint_as_float(u.w));
+}
+
+static __device__ __forceinline__ float4 f4_add(float4 a, float4 b) {
+    return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+}
+
+static __device__ __forceinline__ void p2p_write_hc_inject(
+    float4 sum, float * __restrict__ hidden, const float * __restrict__ inj_logits,
+    int vec_idx, int hidden_vec) {
+    const int b = vec_idx / hidden_vec;
+    const int d4 = vec_idx - b * hidden_vec;
+    float4 * hrow = reinterpret_cast<float4 *>(hidden) + (int64_t) b * (4 * hidden_vec) + d4;
+    const float * irow = inj_logits + (int64_t) b * 4;
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        const float w = 2.0f * sigmoid_f(irow[s]);
+        float4 cur = hrow[s * hidden_vec];
+        cur.x += sum.x * w;
+        cur.y += sum.y * w;
+        cur.z += sum.z * w;
+        cur.w += sum.w * w;
+        hrow[s * hidden_vec] = cur;
+    }
+}
+
+static __device__ __forceinline__ void p2p_store_u4_sys(uint4 * dst, uint4 v) {
+    uint64_t * p = reinterpret_cast<uint64_t *>(dst);
+    const uint64_t lo = (uint64_t) v.x | ((uint64_t) v.y << 32);
+    const uint64_t hi = (uint64_t) v.z | ((uint64_t) v.w << 32);
+    __hip_atomic_store(p, lo, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    __hip_atomic_store(p + 1, hi, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+static __device__ __forceinline__ uint4 p2p_load_u4_sys(const uint4 * src) {
+    const uint64_t * p = reinterpret_cast<const uint64_t *>(src);
+    const uint64_t lo = __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    const uint64_t hi = __hip_atomic_load(p + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+    return make_uint4((uint32_t) lo, (uint32_t) (lo >> 32), (uint32_t) hi, (uint32_t) (hi >> 32));
+}
+
+template <int TP, bool HC_INJECT>
+__global__ __launch_bounds__(32) void k_fitq_p2p_allreduce(
+    const float * __restrict__ own_in,
+    const float * __restrict__ residual_in,
+    float * __restrict__ out,
+    const float * __restrict__ inj_logits,
+    float * __restrict__ my_scratch,
+    uint64_t * __restrict__ my_flags,
+    uint32_t * __restrict__ seq_ctrs,
+    float * __restrict__ peer0_scratch,
+    uint64_t * __restrict__ peer0_flags,
+    float * __restrict__ peer1_scratch,
+    uint64_t * __restrict__ peer1_flags,
+    int n_vec,
+    int hidden_vec,
+    int my_rank,
+    int spin_limit,
+    int * err) {
+    const int lane = (int) threadIdx.x;
+    const int blk = (int) blockIdx.x;
+    const uint32_t seq = __shfl(lane == 0 ? (atomicAdd(&seq_ctrs[blk], 1u) + 1u) : 0u, 0, 32);
+    const int slot = (int) (seq & 1u);
+    const int send_off = (slot * TP + my_rank) * P2P_CHUNK_VEC;
+    const int my_msg_off = (slot * TP + my_rank) * P2P_MAX_BLOCKS + blk;
+
+    const uint4 * own_u4 = reinterpret_cast<const uint4 *>(own_in);
+    uint4 * p0_dst = reinterpret_cast<uint4 *>(peer0_scratch) + send_off;
+    uint4 * p1_dst = (TP == 3) ? (reinterpret_cast<uint4 *>(peer1_scratch) + send_off) : nullptr;
+    const uint4 * my_scr = reinterpret_cast<const uint4 *>(my_scratch);
+
+    const int peer_r0 = (TP == 2) ? (1 - my_rank) : (my_rank == 0 ? 1 : 0);
+    const int peer_r1 = (TP == 3) ? (my_rank == 2 ? 1 : 2) : -1;
+
+    const int idx = blk * P2P_THREADS + lane;
+    const bool active = idx < n_vec;
+    uint4 own_v = make_uint4(0, 0, 0, 0);
+    uint32_t send_h = 0u;
+    if (active) {
+        own_v = own_u4[idx];
+        p2p_store_u4_sys(&p0_dst[idx], own_v);
+        if (TP == 3) p2p_store_u4_sys(&p1_dst[idx], own_v);
+        send_h = p2p_mix_u4(own_v, (uint32_t) (idx << 2));
+    }
+    const uint32_t blk_send = p2p_wave_sum(send_h);
+    asm volatile("s_wait_storecnt 0x0" ::: "memory");
+
+    int timeout = 0;
+    uint32_t exp0 = 0u;
+    uint32_t exp1 = 0u;
+    if (lane == 0) {
+        const uint64_t msg = ((uint64_t) blk_send << 32) | (uint64_t) seq;
+        __hip_atomic_store(&peer0_flags[my_msg_off], msg, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        if (TP == 3) {
+            __hip_atomic_store(&peer1_flags[my_msg_off], msg, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+
+        const int p0_fidx = (slot * TP + peer_r0) * P2P_MAX_BLOCKS + blk;
+        int spins = 0;
+        uint64_t got0 = 0;
+        for (;;) {
+            got0 = __hip_atomic_load(&my_flags[p0_fidx], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            if ((uint32_t) got0 == seq) break;
+            if (++spins >= spin_limit) { timeout = 1; atomicExch(err, 1); break; }
+            __builtin_amdgcn_s_sleep(1);
+        }
+        exp0 = (uint32_t) (got0 >> 32);
+
+        if (TP == 3 && !timeout) {
+            const int p1_fidx = (slot * TP + peer_r1) * P2P_MAX_BLOCKS + blk;
+            spins = 0;
+            uint64_t got1 = 0;
+            for (;;) {
+                got1 = __hip_atomic_load(&my_flags[p1_fidx], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+                if ((uint32_t) got1 == seq) break;
+                if (++spins >= spin_limit) { timeout = 1; atomicExch(err, 1); break; }
+                __builtin_amdgcn_s_sleep(1);
+            }
+            exp1 = (uint32_t) (got1 >> 32);
         }
     }
+    if (__shfl(timeout, 0, 32)) return;
+    exp0 = __shfl(exp0, 0, 32);
+    if (TP == 3) exp1 = __shfl(exp1, 0, 32);
+
+    uint4 recv0 = make_uint4(0, 0, 0, 0);
+    const uint4 * src0 = my_scr + (slot * TP + peer_r0) * P2P_CHUNK_VEC;
+    for (int tries = 0;; ++tries) {
+        uint32_t rh = 0u;
+        if (active) {
+            recv0 = p2p_load_u4_sys(&src0[idx]);
+            rh = p2p_mix_u4(recv0, (uint32_t) (idx << 2));
+        }
+        if (p2p_wave_sum(rh) == exp0) break;
+        if (tries >= spin_limit) {
+            if (lane == 0) atomicExch(err, 1);
+            return;
+        }
+        __builtin_amdgcn_s_sleep(1);
+    }
+
+    uint4 recv1 = make_uint4(0, 0, 0, 0);
+    if (TP == 3) {
+        const uint4 * src1 = my_scr + (slot * TP + peer_r1) * P2P_CHUNK_VEC;
+        for (int tries = 0;; ++tries) {
+            uint32_t rh = 0u;
+            if (active) {
+                recv1 = p2p_load_u4_sys(&src1[idx]);
+                rh = p2p_mix_u4(recv1, (uint32_t) (idx << 2));
+            }
+            if (p2p_wave_sum(rh) == exp1) break;
+            if (tries >= spin_limit) {
+                if (lane == 0) atomicExch(err, 1);
+                return;
+            }
+            __builtin_amdgcn_s_sleep(1);
+        }
+    }
+
+    if (active) {
+        float4 v[3];
+        v[my_rank] = u4_to_f4(own_v);
+        v[peer_r0] = u4_to_f4(recv0);
+        if (TP == 3) v[peer_r1] = u4_to_f4(recv1);
+        float4 sum = f4_add(v[0], v[1]);
+        if (TP == 3) sum = f4_add(sum, v[2]);
+        if (HC_INJECT) {
+            p2p_write_hc_inject(sum, out, inj_logits, idx, hidden_vec);
+        } else {
+            if (residual_in) {
+                sum = f4_add(reinterpret_cast<const float4 *>(residual_in)[idx], sum);
+            }
+            reinterpret_cast<float4 *>(out)[idx] = sum;
+        }
+    }
+}
+
+__global__ void k_fitq_local_reduce_add(const float * __restrict__ own_in,
+                                        const float * __restrict__ residual_in,
+                                        float * __restrict__ out, int n_vec) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= n_vec) return;
+    float4 v = reinterpret_cast<const float4 *>(own_in)[i];
+    if (residual_in) v = f4_add(reinterpret_cast<const float4 *>(residual_in)[i], v);
+    reinterpret_cast<float4 *>(out)[i] = v;
+}
+
+__global__ void k_fitq_local_hc_inject(const float * __restrict__ own_in,
+                                       float * __restrict__ hidden,
+                                       const float * __restrict__ inj_logits,
+                                       int n_vec, int hidden_vec) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= n_vec) return;
+    const float4 v = reinterpret_cast<const float4 *>(own_in)[i];
+    p2p_write_hc_inject(v, hidden, inj_logits, i, hidden_vec);
 }
 
 // Group (tok_idx[p], exp_ids[p]) pairs by expert id on GPU (zero host sync!).
@@ -2632,23 +2800,6 @@ __global__ void k_df2_walk(const float * __restrict__ scores, const int32_t * __
     }
 }
 
-__global__ void k_fitq_xchg(const float * __restrict__ own, float * host_out, int64_t * my_flags,
-                            const float * host_in, const int64_t * peer_flags, float * __restrict__ peer,
-                            int n, int64_t seq, int * err) {
-    const int t = threadIdx.x, blk = blockIdx.x;
-    const int first = blk * 256 + t, stride = gridDim.x * 256;
-    for (int i = first; i < n; i += stride) fxst_f(host_out + i, own[i]);
-    __syncthreads();
-    if (t == 0) {
-        fxst_i(my_flags + blk, seq);
-        int spins = 0;
-        while (fxld_i(peer_flags + blk) < seq && spins < 4000000) spins++;
-        if (spins == 4000000) atomicAdd(err, 1);
-    }
-    __syncthreads();
-    for (int i = first; i < n; i += stride) peer[i] = fxld_f(host_in + i);
-}
-
 // Grid: (B), Block: 256. out[b*2] = max logit bits, out[b*2 + 1] = index (lowest index wins ties).
 __global__ void k_fitq_argmax(const float * __restrict__ logits, int64_t n, int64_t stride,
                               int32_t * __restrict__ out) {
@@ -2708,17 +2859,8 @@ void fk_silu_inplace(hipStream_t s, float * x, int n) {
     hipLaunchKernelGGL(k_fitq_silu_inplace, dim3((uint32_t) ((n + 255) / 256)), dim3(256), 0, s, x, n);
 }
 
-void fk_add_inplace(hipStream_t s, float * dst, const float * src, int n) {
-    hipLaunchKernelGGL(k_fitq_add_inplace, dim3((uint32_t) ((n + 255) / 256)), dim3(256), 0, s, dst, src, n);
-}
-
 void fk_hc_mix_combine(hipStream_t s, const float * mix_logits, const float * normed, float * mixed, int B) {
     hipLaunchKernelGGL(k_fitq_hc_mix_combine, dim3(8, (uint32_t) B), dim3(256), 0, s, mix_logits, normed, mixed);
-}
-
-void fk_hc_inject(hipStream_t s, float * hidden, const float * own, const float * peer,
-                  const float * inj_logits, int B) {
-    hipLaunchKernelGGL(k_fitq_hc_inject, dim3(8, (uint32_t) B), dim3(256), 0, s, hidden, own, peer, inj_logits);
 }
 
 void fk_ple_gather_t4(hipStream_t s, const uint32_t * const * shard_streams, const void * const * shard_scales,
@@ -2990,26 +3132,79 @@ void fk_plain8_tiled(hipStream_t s, const uint8_t * u8_tiled, const void * s_row
                        (const uint4 *) u8_tiled, (const _Float16 *) s_row, xq, xd, xs, b_off, y, cols, N, y_stride);
 }
 
-void fk_xchg(hipStream_t s, const float * own, float * host_out, int64_t * my_flags,
-             const float * host_in, const int64_t * peer_flags, float * peer,
-             int n, int64_t seq, int * err) {
-    int blks = (n + 255) / 256;
-    if (blks > 20) blks = 20;
-    hipLaunchKernelGGL(k_fitq_xchg, dim3((uint32_t) blks), dim3(256), 0, s,
-                       own, host_out, my_flags, host_in, peer_flags, peer, n, seq, err);
+void fk_p2p_allreduce(hipStream_t s, const float * own_in, const float * residual_in, float * out,
+                      float * my_scratch, uint64_t * my_flags, uint32_t * seq_ctrs,
+                      float * peer0_scratch, uint64_t * peer0_flags,
+                      float * peer1_scratch, uint64_t * peer1_flags,
+                      int n_elems, int my_rank, int tp, int spin_limit, int * err) {
+    if (n_elems <= 0) return;
+    if (tp == 1) {
+        if (residual_in == nullptr && out == own_in) return;
+        const int n_vec = n_elems >> 2;
+        const uint32_t blks = (uint32_t) ((n_vec + 255) / 256);
+        hipLaunchKernelGGL(k_fitq_local_reduce_add, dim3(blks), dim3(256), 0, s,
+                           own_in, residual_in, out, n_vec);
+        return;
+    }
+    const int cap = spin_limit > 0 ? spin_limit : P2P_DEFAULT_SPIN;
+    for (int off = 0; off < n_elems; off += P2P_CHUNK_ELEMS) {
+        const int chunk = (n_elems - off) < P2P_CHUNK_ELEMS ? (n_elems - off) : P2P_CHUNK_ELEMS;
+        const int n_vec = chunk >> 2;
+        const uint32_t blks = (uint32_t) ((n_vec + P2P_THREADS - 1) / P2P_THREADS);
+        const float * res = residual_in ? (residual_in + off) : nullptr;
+        if (tp == 2) {
+            hipLaunchKernelGGL((k_fitq_p2p_allreduce<2, false>), dim3(blks), dim3(P2P_THREADS), 0, s,
+                               own_in + off, res, out + off, nullptr, my_scratch, my_flags, seq_ctrs,
+                               peer0_scratch, peer0_flags, nullptr, nullptr,
+                               n_vec, 0, my_rank, cap, err);
+        } else if (tp == 3) {
+            hipLaunchKernelGGL((k_fitq_p2p_allreduce<3, false>), dim3(blks), dim3(P2P_THREADS), 0, s,
+                               own_in + off, res, out + off, nullptr, my_scratch, my_flags, seq_ctrs,
+                               peer0_scratch, peer0_flags, peer1_scratch, peer1_flags,
+                               n_vec, 0, my_rank, cap, err);
+        }
+    }
 }
 
 void fk_argmax(hipStream_t s, const float * logits, int64_t n, int64_t stride, int B, int32_t * out) {
     hipLaunchKernelGGL(k_fitq_argmax, dim3((uint32_t) B), dim3(256), 0, s, logits, n, stride, out);
 }
 
-void fk_xchg_hc_inject(hipStream_t s, const float * own, float * host_out, int64_t * my_flags,
-                       const float * host_in, const int64_t * peer_flags,
-                       float * hidden, const float * inj_logits, int n, int64_t seq, int * err) {
-    int blks = (n + 255) / 256;
-    if (blks > 20) blks = 20;
-    hipLaunchKernelGGL(k_fitq_xchg_hc_inject, dim3((uint32_t) blks), dim3(256), 0, s,
-                       own, host_out, my_flags, host_in, peer_flags, hidden, inj_logits, n, seq, err);
+void fk_p2p_allreduce_hc_inject(hipStream_t s, const float * own_in, float * hidden, const float * inj_logits,
+                                float * my_scratch, uint64_t * my_flags, uint32_t * seq_ctrs,
+                                float * peer0_scratch, uint64_t * peer0_flags,
+                                float * peer1_scratch, uint64_t * peer1_flags,
+                                int B, int hidden_dim, int my_rank, int tp, int spin_limit, int * err) {
+    if (B <= 0 || hidden_dim <= 0) return;
+    const int hidden_vec = hidden_dim >> 2;
+    if (tp == 1) {
+        const int n_vec = B * hidden_vec;
+        const uint32_t blks = (uint32_t) ((n_vec + 255) / 256);
+        hipLaunchKernelGGL(k_fitq_local_hc_inject, dim3(blks), dim3(256), 0, s,
+                           own_in, hidden, inj_logits, n_vec, hidden_vec);
+        return;
+    }
+    const int cap = spin_limit > 0 ? spin_limit : P2P_DEFAULT_SPIN;
+    const int max_rows = P2P_CHUNK_VEC / hidden_vec;
+    for (int row = 0; row < B; row += max_rows) {
+        const int chunk_b = (B - row) < max_rows ? (B - row) : max_rows;
+        const int n_vec = chunk_b * hidden_vec;
+        const uint32_t blks = (uint32_t) ((n_vec + P2P_THREADS - 1) / P2P_THREADS);
+        const float * own_off = own_in + (int64_t) row * hidden_dim;
+        float * h4_off = hidden + (int64_t) row * (4 * hidden_dim);
+        const float * inj_off = inj_logits + (int64_t) row * 4;
+        if (tp == 2) {
+            hipLaunchKernelGGL((k_fitq_p2p_allreduce<2, true>), dim3(blks), dim3(P2P_THREADS), 0, s,
+                               own_off, nullptr, h4_off, inj_off, my_scratch, my_flags, seq_ctrs,
+                               peer0_scratch, peer0_flags, nullptr, nullptr,
+                               n_vec, hidden_vec, my_rank, cap, err);
+        } else if (tp == 3) {
+            hipLaunchKernelGGL((k_fitq_p2p_allreduce<3, true>), dim3(blks), dim3(P2P_THREADS), 0, s,
+                               own_off, nullptr, h4_off, inj_off, my_scratch, my_flags, seq_ctrs,
+                               peer0_scratch, peer0_flags, peer1_scratch, peer1_flags,
+                               n_vec, hidden_vec, my_rank, cap, err);
+        }
+    }
 }
 
 void fk_shared_down_add(hipStream_t s, const uint16_t * w, const float * act, const float * gsc,
