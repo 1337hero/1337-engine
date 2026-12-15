@@ -1,0 +1,64 @@
+# 1337 Engine roadmap
+
+FITQ-native inference server for hybrid Qwen models on AMD Radeon AI PRO R9700 (`gfx1201`) GPUs.
+
+## Guardrails
+
+- Keep a single Cargo crate, two dependencies (`serde_json`, `unicode-general-category`), and a ~20k LOC ceiling across Rust and HIP C++.
+- Replace hardcoded Qwen4 constants in place (`src/qwen4/` -> `src/qwen/`). Use runtime geometry and small block enums instead of `dyn` trait hierarchies or duplicate model crates.
+- Stream and execute `.fitq` tensors directly on GPU (`plain8` + split-trellis `t4`/`t6`, universal `rot_in = 128` cut blocks). Do not repack weights on load.
+- Require greedy parity against reference oracles before measuring speed at every stage, plus clean `cargo fmt --check`, `cargo clippy -- -D warnings`, and `cargo test`.
+
+## Target spectrum and R9700 scoreboard
+
+All benchmarks target ArchBox (3x R9700, 96 GB total VRAM, 64 GB DDR4) using local BF16 checkpoints converted with `fitq` (`--role-widths`, `rot_in = 128`).
+
+| Tier | Model | Arch (`3 GDN : 1 Attn`) | Target TP | Current `1337` | Radiance R9700 baseline | Goal |
+|---|---|---|---|---|---|---|
+| Dense | `Qwen3.8-27B` | 64L (`qwen3_5`), 1-stream RMS, dense GQA, SwiGLU | `TP=1, 2, 3` | Not supported | `59-74 tok/s` (TP=2) | Match or beat Radiance on TP=2; scale to TP=3 |
+| Mid MoE | `Qwen4-35B-A3B` | 40L (`qwen4_moe`), 4-stream HC, QSA, 256 exp, L1 PLE | `TP=2` | `81 tok/s` B=1, `164-277 tok/s` DFlash2, `709 tok/s` prefill | `111 tok/s` B=1, `319-381 tok/s` DFlash2, `9.9k tok/s` prefill | `110+ tok/s` B=1, `400+ tok/s` tree spec, `10k+ tok/s` prefill |
+| Big MoE | `Qwen3.8-Flash-Next` | 48L (`qwen4_exp`), 4-stream HC, QSA, 512 exp, L1 PLE | `TP=3` | Not supported | `203.8 tok/s` (TP=2, PCIe-bound) | 100% VRAM experts on TP=3 (`~21 GiB/card`), host-pinned L1 PLE, `250+ tok/s` |
+
+## Stage 1: unified Qwen geometry, `TP=1/2/3`, and BAR1 P2P
+
+Generalize the Qwen4 TP=2 engine to cover the `qwen4_moe`, `qwen4_exp`, and `qwen3_5` families across one, two, or three GPUs.
+
+- Replace compile-time Qwen4 dimensions in `src/qwen/` with `QwenGeom` parsed from `config.json` and `.fitq` metadata. Parameterize layer execution with closed enums: `ResidualKind::{HyperConn4, RmsNorm}`, `AttnKind::{Qsa, DenseGqa}`, `FfnKind::{MoeRoutedShared, DenseSwiGlu}`, and `Option<PleConfig>`.
+- Build `ShardPlan` for `TP=1, 2, 3` on `128`-element FITQ Hadamard cut boundaries:
+  - Replicate KV and QSA indexer projections when `kv_heads < tp`.
+  - Split grouped GDN heads along whole key-head groups, such as `(6, 5, 5)` k-heads (`(18, 15, 15)` v-heads) on `TP=3`.
+  - Support owned-expert MoE sharding (`(171, 171, 170)` whole experts on `TP=3` Flash-Next) alongside intra-expert `128`-block splitting.
+  - Add zero-copy host-pinned Layer-1 PLE gather over PCIe (`< 3 us/step` for Flash-Next's `~26.7 GiB` `t4` n-gram table, keeping all 96 GB VRAM free for weights and KV).
+- Delete the host-pinned `fk_xchg` DDR4 bounce buffer and replace it with direct BAR1 P2P pull allreduce inside `hc_inject` and `rmsnorm` with atomic step flags for `TP=2` and `TP=3` (no-op on `TP=1`).
+- Exit gate: zero-diff greedy parity on `Qwen4-35B-A3B` (`TP=2`), plus oracle parity and end-to-end generation on locally converted `Qwen3.8-27B` (`TP=1/2/3`) and `Qwen3.8-Flash-Next` (`TP=3`).
+
+## Stage 2: RDNA4 decode and prefill speed
+
+Hit Radiance-class raw step latency and prefill throughput across all three models at once.
+
+- Capture fixed-shape HIP Graphs for decode and verify (`B=1`, `B=8`, `B=16`) driven by device-resident position and token buffers to cut ~500 host kernel launches per step.
+- Move argmax, temperature, top-k, and top-p sampling onto the GPU to eliminate `1 MB/row` FP32 logit DtoH copies during `T > 0` verification.
+- Profile and fuse `B=1` and `B=8/16` critical paths across `27B`, `35B`, and `Flash-Next` (`12.3 ms` -> `~8.5-9.0 ms` target on Qwen4 `B=1`).
+- Build a dedicated prefill path (`709` -> `10k+ tok/s`):
+  - `M=32/64` tiled INT8 WMMA GEMM and grouped MoE prefill so FITQ tiles decode once per prompt tile instead of once per row.
+  - Chunked parallel GDN scan (`chunk = 64`).
+  - Dense causal attention fast-path when `pos <= 2051` (exact match to QSA below budget 2048) and selective last-token `lm_head`.
+
+## Stage 3: tree speculation and native MTP
+
+Increase accepted tokens per target pass and support checkpoints without external drafter files.
+
+- Upgrade DFlash2 from a linear `B=8` chain to a 16-row `K=15` candidate tree verified in a single target pass via a `u16` ancestor bitmask in QSA/GQA and tree-aware GDN state advancement.
+- Load built-in 1-layer `mtp.*` weights directly from `.fitq` checkpoints so `Qwen3.8-27B` and `Qwen3.8-Flash-Next` run speculative decoding from a single file.
+
+## Stage 4: paged KV and agentic serving
+
+Make `1337-engine` a production backend behind `llama-swap` for multi-turn coding harnesses.
+
+- Add a 16-token paged KV cache (FP16 and FP8/i8) for `n_slots = 2..8` continuous batching and shared prefix blocks.
+- Snapshot `(GDN state, conv1d window, PLE n-gram tail)` into a bounded LRU pool at chunk and turn boundaries so branching agent turns reuse prefixes without re-prefilling from token 0.
+
+## Deferred
+
+- GPU SyA trellis kernels (`t2`, `t2p5`, `t3`, `t3p5`, `t5`) for stock sub-4-bit mixed FITQ packs (`3.20 bpw`). `--role-widths` (`t4/t6 + plain8`) covers all Stage 1-4 targets.
+- Lazy-loaded `int8row` vision tower (`model.visual.*`) and mRoPE image token injection once text serving is complete.
