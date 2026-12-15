@@ -79,7 +79,10 @@ unsafe extern "C" {
     fn hipStreamCreate(s: *mut Stream) -> c_int;
     fn hipStreamSynchronize(s: Stream) -> c_int;
     fn hipEventCreate(e: *mut Event) -> c_int;
+    fn hipEventDestroy(e: Event) -> c_int;
     fn hipEventRecord(e: Event, s: Stream) -> c_int;
+    fn hipEventSynchronize(e: Event) -> c_int;
+    fn hipEventElapsedTime(ms: *mut f32, start: Event, stop: Event) -> c_int;
     fn hipStreamWaitEvent(s: Stream, e: Event, flags: u32) -> c_int;
     fn hipMemGetInfo(free: *mut usize, total: *mut usize) -> c_int;
     fn hipGetErrorString(e: c_int) -> *const c_char;
@@ -465,6 +468,7 @@ unsafe extern "C" {
         conv_state: *mut f32,
         qkv_out: *mut f32,
         conv_dim: i32,
+        in_stride: i32,
         b: i32,
         state_pos: i32,
         commit: i32,
@@ -483,6 +487,8 @@ unsafe extern "C" {
         out: *mut f32,
         hk: i32,
         hv: i32,
+        z_stride: i32,
+        ab_stride: i32,
         b: i32,
         eps: f32,
         commit: i32,
@@ -500,6 +506,7 @@ unsafe extern "C" {
         vc: *mut u16,
         hq: i32,
         hkv: i32,
+        kv_stride: i32,
         pos0: i32,
         b: i32,
         eps: f32,
@@ -561,6 +568,105 @@ unsafe extern "C" {
         d: i32,
         b: i32,
     );
+    pub fn fk_hc_norm_quant_inject(
+        s: Stream,
+        x: *const f32,
+        hc_norm_w: *const u16,
+        w_inject: *const u16,
+        sign_in: *const u32,
+        normed: *mut f32,
+        inj_out: *mut f32,
+        xq: *mut i8,
+        xd: *mut f32,
+        xtot: *mut f32,
+        xs: i32,
+        b: i32,
+    );
+    pub fn fk_plain8_sdot4(
+        s: Stream,
+        u8_w: *const u8,
+        s_row: *const u16,
+        xq: *const i8,
+        xd: *const f32,
+        xs: i32,
+        y: *mut f32,
+        m: i32,
+        k: i32,
+        b: i32,
+        y_stride: i32,
+    );
+    pub fn fk_hc_lora_act_quant(
+        s: Stream,
+        lora_in: *const f32,
+        down_out_signs: *const u32,
+        up_in_signs: *const u32,
+        xq: *mut i8,
+        xd: *mut f32,
+        xtot: *mut f32,
+        xs: i32,
+        b: i32,
+    );
+    pub fn fk_hc_up_combine(
+        s: Stream,
+        u8_w: *const u8,
+        s_row: *const u16,
+        out_signs: *const u32,
+        xq: *const i8,
+        xd: *const f32,
+        xs: i32,
+        normed: *const f32,
+        mixed: *mut f32,
+        b: i32,
+    );
+    pub fn fk_shared_gate_up_swiglu(
+        s: Stream,
+        w_gate: *const u16,
+        w_up: *const u16,
+        w_gsc: *const u16,
+        x: *const f32,
+        act: *mut f32,
+        gsc_out: *mut f32,
+        sh_local: i32,
+        k: i32,
+        b: i32,
+    );
+    pub fn fk_shared_down_add(
+        s: Stream,
+        w: *const u16,
+        act: *const f32,
+        gsc: *const f32,
+        own_out: *mut f32,
+        m: i32,
+        k: i32,
+        b: i32,
+    );
+    pub fn fk_plain8_tiled(
+        s: Stream,
+        u8_tiled: *const u8,
+        s_row: *const u16,
+        xq: *const i8,
+        xd: *const f32,
+        xs: i32,
+        b_off: i32,
+        y: *mut f32,
+        rows: i64,
+        cols: i32,
+        n: i32,
+        y_stride: i32,
+    );
+    pub fn fk_xchg_hc_inject(
+        s: Stream,
+        own: *const f32,
+        host_out: *mut f32,
+        my_flags: *mut i64,
+        host_in: *const f32,
+        peer_flags: *const i64,
+        hidden: *mut f32,
+        inj_logits: *const f32,
+        n: i32,
+        seq: i64,
+        err: *mut i32,
+    );
 }
 
 #[track_caller]
@@ -598,9 +704,22 @@ pub fn event_create() -> Event {
     e
 }
 
+pub fn event_destroy(e: Event) {
+    unsafe { ck(hipEventDestroy(e)) };
+}
+
 /// Mark the current tail of stream s for another stream to wait on.
 pub fn event_record(e: Event, s: Stream) {
     unsafe { ck(hipEventRecord(e, s)) }
+}
+
+pub fn event_elapsed_ms(start: Event, stop: Event) -> f32 {
+    let mut ms = 0.0f32;
+    unsafe {
+        ck(hipEventSynchronize(stop));
+        ck(hipEventElapsedTime(&mut ms, start, stop));
+    }
+    ms
 }
 
 /// Make everything queued on `s` from now on wait for the point `e` marks (on any stream).

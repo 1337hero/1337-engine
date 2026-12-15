@@ -276,6 +276,59 @@ fn fitq_dispatch(cmd: &str, dir: &std::path::Path, args: &[String]) -> ExitCode 
             );
             ExitCode::SUCCESS
         }
+        "bench" => {
+            let mut eng = match qwen4::engine::Qwen4Engine::load(dir, 4096) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("load: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            // Warmup + measure unprofiled steady-state B=1 and B=8
+            let prompt: Vec<u32> = vec![248045, 846, 198, 3710, 369, 279, 6511, 314, 9338, 30];
+            eng.prefill(&prompt).unwrap();
+            for _ in 0..5 {
+                eng.forward_chunk(&[57590], false, None).unwrap();
+            }
+            let t0 = std::time::Instant::now();
+            let n1 = 30;
+            for _ in 0..n1 {
+                eng.forward_chunk(&[57590], false, None).unwrap();
+            }
+            let b1_ms = t0.elapsed().as_secs_f64() * 1000.0 / n1 as f64;
+            println!("Unprofiled B=1: {:.2} ms/step ({:.1} tok/s)", b1_ms, 1000.0 / b1_ms);
+
+            let batch8 = [57590u32; 8];
+            for _ in 0..3 {
+                eng.forward_chunk(&batch8, false, None).unwrap();
+            }
+            let t1 = std::time::Instant::now();
+            let n8 = 15;
+            for _ in 0..n8 {
+                eng.forward_chunk(&batch8, false, None).unwrap();
+            }
+            let b8_ms = t1.elapsed().as_secs_f64() * 1000.0 / n8 as f64;
+            println!("Unprofiled B=8: {:.2} ms/step ({:.1} tok/s if 8 accepted)", b8_ms, 8000.0 / b8_ms);
+
+            // Profile one B=1 step and one B=8 step
+            let p1 = eng.profile_chunk(&[57590]).unwrap();
+            let tot1: f64 = p1.iter().map(|(_, v)| v).sum();
+            println!("\n=== Profile B=1 (sum={tot1:.2} ms) ===");
+            for (k, v) in &p1 {
+                println!("  {k:22}: {v:6.2} ms ({:5.1}%)", 100.0 * v / tot1);
+            }
+            let p8 = eng.profile_chunk(&batch8).unwrap();
+            let tot8: f64 = p8.iter().map(|(_, v)| v).sum();
+            println!("\n=== Profile B=8 (sum={tot8:.2} ms) ===");
+            for (k, v) in &p8 {
+                println!("  {k:22}: {v:6.2} ms ({:5.1}%)", 100.0 * v / tot8);
+            }
+            println!("\n=== Layer-0 individual kernel microbench (B=1, avg 50x, µs) ===");
+            for (k, us) in eng.microbench_layer0() {
+                println!("  {k:28}: {us:6.2} µs");
+            }
+            ExitCode::SUCCESS
+        }
         "dump-oracle" => {
             let Some(out_dir) = args.first() else {
                 eprintln!("usage: dump-oracle <model> <out-dir>");
