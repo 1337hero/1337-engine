@@ -1,160 +1,119 @@
-//! Runtime model geometry for the Qwen family.
-//!
-//! One engine serves every checkpoint family; the differences (layer count, hidden
-//! size, head counts, MoE vs dense, hyper-connection vs RMSNorm residual, ...) are
-//! data, parsed from the checkpoint's `config.json` and cross-checked against the
-//! FITQ tensor metadata. Nothing in the engine hard-codes a family any more.
-//!
-//! Families:
-//! - `qwen4_moe` — Qwen4-35B-A3B: hyper-connection residual, GDN + QSA attention, MoE FFN.
-//! - `qwen4_exp` — Qwen3.8-Flash-Next: same block structure, different head counts.
-//! - `qwen3_5`   — Qwen3.8-27B: RMSNorm residual, GDN + dense GQA attention, dense SwiGLU FFN.
-
 use std::path::Path;
 
 use serde_json::Value;
 
-use crate::fitq::Fitq;
+use crate::fitq::{Fitq, RecordKind};
 
-/// How the residual stream is carried between blocks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResidualKind {
-    /// Hyper-connection: `streams` parallel residual streams mixed by the HC block.
     HyperConn4 { rank: usize },
-    /// Plain RMSNorm residual: a single hidden-wide stream.
     RmsNorm,
 }
 
-/// The attention block a layer runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttnKind {
-    /// Grouped-query attention with a sparse indexer (Qwen4).
     Qsa {
         budget: usize,
         idx_hq: usize,
         idx_dim: usize,
         idx_group: usize,
     },
-    /// Dense grouped-query attention, no indexer (Qwen3.5).
     DenseGqa,
-    /// Gated delta network recurrence (linear attention).
-    Gdn,
 }
 
-/// The feed-forward block a layer runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FfnKind {
-    /// Mixture-of-experts with a shared expert.
     Moe {
         n_experts: usize,
         top_k: usize,
         moe_inter: usize,
         shared_inter: usize,
-        mode: MoeShardMode,
     },
-    /// Single gated dense MLP.
-    DenseSwiGlu { inter: usize },
+    DenseSwiGlu {
+        inter: usize,
+    },
 }
 
-/// Activation applied to the GDN output gate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GdnGateAct {
     Sigmoid,
     Silu,
 }
 
-/// How MoE expert weights are distributed across ranks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MoeShardMode {
-    /// Every rank holds every expert; expert weight matrices are split.
     IntraExpert,
-    /// Each rank owns whole experts; the router is replicated.
     OwnedExperts,
 }
 
-/// Where the layer-1 PLE embedding table lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlePlacement {
     Vram,
-    #[allow(dead_code)] // wired by the host-mapped PLE path (stretch goal)
     HostMapped,
 }
 
-/// PLE configuration for families that carry one.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PleConfig {
-    #[allow(dead_code)] // consumed once host-mapped PLE lands
+    pub layer: usize,
+    pub embed_dim: usize,
+    pub n_heads: usize,
+    pub n_shards: usize,
+    pub shard_rows: usize,
     pub placement: PlePlacement,
 }
 
-/// The full geometry of one checkpoint, derived from its `config.json`.
-///
-/// Some fields (rope, gate activation, PLE placement) are parsed for every family but only
-/// consumed by the paths that use them; the unused ones are kept so the geometry is complete.
-#[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct QwenGeom {
-    /// `model_type` from the text config.
     pub model_type: String,
+    pub tensor_prefix: String,
     pub n_layers: usize,
     pub hidden: usize,
     pub vocab: usize,
-
-    /// Hyper-connection stream count; 1 for the RMSNorm family.
-    pub hc_streams: usize,
+    pub rms_norm_eps: f32,
+    pub eos_token_id: u32,
     pub residual: ResidualKind,
-
-    // Gated delta network.
-    pub gdn_key_heads: usize,
-    pub gdn_value_heads: usize,
-    pub gdn_head_dim: usize,
-    pub gdn_conv_kernel: usize,
+    pub layer_is_full_attn: Vec<bool>,
+    pub attn: AttnKind,
+    pub hq: usize,
+    pub hkv: usize,
+    pub head_dim: usize,
+    pub rotary_dim: usize,
+    pub rope_theta: f32,
+    pub gdn_hk: usize,
+    pub gdn_hv: usize,
+    pub gdn_d: usize,
+    pub gdn_conv_k: usize,
     pub gdn_gate_act: GdnGateAct,
-
-    // Attention.
-    pub attn_heads: usize,
-    pub attn_kv_heads: usize,
-    pub attn_head_dim: usize,
-    pub attn_kind: AttnKind,
-    /// Layer index that carries the PLE embedding (None for the dense family).
-    pub ple_layer: Option<usize>,
-    pub ple: Option<PleConfig>,
-
-    // Feed-forward.
     pub ffn: FfnKind,
-
-    pub rope_theta: f64,
-    pub partial_rotary_factor: f64,
-
-    /// Vocabulary / row-parallel split granularity (FITQ Hadamard cut blocks).
-    pub row_pad: usize,
+    pub ple: Option<PleConfig>,
 }
 
-/// A per-rank slice of the sharded dimensions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShardPlan {
     pub tp: usize,
     pub rank: usize,
     pub vocab_start: usize,
     pub vocab_end: usize,
-    pub gdn_key_heads: usize,
-    pub gdn_key_head_start: usize,
-    pub gdn_value_heads: usize,
-    pub gdn_value_head_start: usize,
-    pub attn_heads: usize,
-    pub attn_head_start: usize,
-    pub attn_kv_heads: usize,
-    pub attn_kv_start: usize,
-    /// `(start, end)` expert ids owned by this rank under `MoeShardMode::OwnedExperts`.
+    pub hq_start: usize,
+    pub hq_local: usize,
+    pub hkv_start: usize,
+    pub hkv_local: usize,
+    pub kv_group_size: usize,
+    pub gdn_hk_start: usize,
+    pub gdn_hk_local: usize,
+    pub gdn_hv_start: usize,
+    pub gdn_hv_local: usize,
+    pub moe_mode: MoeShardMode,
     pub expert_start: usize,
     pub expert_end: usize,
+    pub dense_inter_start: usize,
+    pub dense_inter_end: usize,
+    pub ple_shard_start: usize,
+    pub ple_shard_end: usize,
 }
 
-/// Split `total` rows into `tp` contiguous, `pad`-aligned ranges. The remainder goes
-/// to the first ranks: rank `r` gets `base + (r < rem)` blocks.
 pub fn block_range(total: usize, pad: usize, tp: usize, rank: usize) -> (usize, usize) {
-    assert!(tp >= 1, "tp must be >= 1");
-    assert!(rank < tp, "rank {rank} out of range for tp {tp}");
+    assert!(tp >= 1 && rank < tp, "invalid rank {rank} for tp={tp}");
     let pad = pad.max(1);
     let blocks = total.div_ceil(pad);
     let base = blocks / tp;
@@ -169,9 +128,8 @@ pub fn block_range(total: usize, pad: usize, tp: usize, rank: usize) -> (usize, 
     (start, end)
 }
 
-/// Split `total` units into `tp` contiguous groups; the first `rem` ranks get one more.
 pub fn group_range(total: usize, tp: usize, rank: usize) -> (usize, usize) {
-    assert!(tp >= 1 && rank < tp);
+    assert!(tp >= 1 && rank < tp, "invalid rank {rank} for tp={tp}");
     let base = total / tp;
     let rem = total % tp;
     let start = base * rank + rank.min(rem);
@@ -180,200 +138,414 @@ pub fn group_range(total: usize, tp: usize, rank: usize) -> (usize, usize) {
 }
 
 impl QwenGeom {
-    /// Load `config.json` from `dir` and build the geometry.
-    pub fn load(dir: &Path) -> Result<Self, String> {
-        let path = dir.join("config.json");
-        let text =
-            std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        let cfg: Value =
-            serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
-        Self::from_config(&cfg)
-    }
-
-    /// Build the geometry from an already-parsed `config.json`.
-    pub fn from_config(cfg: &Value) -> Result<Self, String> {
+    pub fn from_config(cfg: &Value, ple_placement: PlePlacement) -> Result<Self, String> {
         let t = cfg.get("text_config").unwrap_or(cfg);
         let model_type = t
             .get("model_type")
             .and_then(Value::as_str)
-            .ok_or("config.json: missing text model_type")?
+            .or_else(|| cfg.get("model_type").and_then(Value::as_str))
+            .ok_or("config.json: missing model_type")?
             .to_string();
 
-        let n = |k: &str| -> Result<usize, String> {
+        let req_usize = |k: &str| -> Result<usize, String> {
             t.get(k)
                 .and_then(Value::as_u64)
                 .map(|v| v as usize)
                 .ok_or_else(|| format!("config.json: missing or non-integer {k:?}"))
         };
 
-        let hidden = n("hidden_size")?;
-        let n_layers = n("num_hidden_layers")?;
-        let vocab = n("vocab_size")?;
+        let is_qwen4 = matches!(
+            model_type.as_str(),
+            "qwen4_moe" | "qwen4_moe_text" | "qwen4_exp" | "qwen4_exp_text"
+        );
+        let is_qwen35 = matches!(
+            model_type.as_str(),
+            "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text"
+        );
+        if !is_qwen4 && !is_qwen35 {
+            return Err(format!("unsupported model_type {model_type:?}"));
+        }
 
-        let (residual, hc_streams) = match model_type.as_str() {
-            "qwen4_moe" | "qwen4_exp" => (
-                ResidualKind::HyperConn4 {
-                    rank: n("hc_lowrank")?,
-                },
-                4,
-            ),
-            "qwen3_5" => (ResidualKind::RmsNorm, 1),
-            other => return Err(format!("unsupported model_type {other:?}")),
-        };
+        let hidden = req_usize("hidden_size")?;
+        let n_layers = req_usize("num_hidden_layers")?;
+        let vocab = req_usize("vocab_size")?;
+        let rms_norm_eps = t
+            .get("rms_norm_eps")
+            .and_then(Value::as_f64)
+            .unwrap_or(1e-6) as f32;
+        let eos_token_id = t
+            .get("eos_token_id")
+            .and_then(|v| v.as_u64().or_else(|| v.as_array()?.first()?.as_u64()))
+            .unwrap_or(248_046) as u32;
 
-        let gdn_key_heads = n("linear_num_key_heads")?;
-        let gdn_value_heads = n("linear_num_value_heads")?;
-        let gdn_head_dim = n("linear_value_head_dim")?;
-        let gdn_conv_kernel = n("linear_conv_kernel_dim")?;
-        let gdn_gate_act = match t.get("output_gate_type").and_then(Value::as_str) {
-            Some("swish") | Some("silu") => GdnGateAct::Silu,
-            _ => GdnGateAct::Sigmoid,
-        };
-
-        let attn_heads = n("num_attention_heads")?;
-        let attn_kv_heads = n("num_key_value_heads")?;
-        let attn_head_dim = n("head_dim")?;
-
-        let full_interval = t
-            .get("full_attention_interval")
-            .and_then(Value::as_u64)
-            .unwrap_or(4) as usize;
-        let has_full = (0..n_layers).any(|l| (l + 1) % full_interval == 0);
-
-        let attn_kind = if !has_full {
-            AttnKind::Gdn
-        } else if model_type == "qwen3_5" {
-            AttnKind::DenseGqa
+        let residual = if is_qwen4 {
+            ResidualKind::HyperConn4 {
+                rank: req_usize("hc_lowrank")?,
+            }
         } else {
+            ResidualKind::RmsNorm
+        };
+
+        let gdn_hk = req_usize("linear_num_key_heads")?;
+        let gdn_hv = req_usize("linear_num_value_heads")?;
+        let gdn_d = req_usize("linear_value_head_dim")?;
+        let gdn_conv_k = req_usize("linear_conv_kernel_dim")?;
+        if gdn_hk == 0 || !gdn_hv.is_multiple_of(gdn_hk) {
+            return Err(format!(
+                "invalid GDN heads: hv={gdn_hv} not divisible by hk={gdn_hk}"
+            ));
+        }
+        let gdn_gate_act = match t.get("output_gate_type").and_then(Value::as_str) {
+            Some("sigmoid") => GdnGateAct::Sigmoid,
+            Some("silu" | "swish") => GdnGateAct::Silu,
+            Some(other) => return Err(format!("unsupported output_gate_type {other:?}")),
+            None => {
+                if is_qwen35 {
+                    GdnGateAct::Silu
+                } else {
+                    GdnGateAct::Sigmoid
+                }
+            }
+        };
+
+        let hq = req_usize("num_attention_heads")?;
+        let hkv = req_usize("num_key_value_heads")?;
+        let head_dim = req_usize("head_dim")?;
+        if hkv == 0 || !hq.is_multiple_of(hkv) {
+            return Err(format!(
+                "invalid attention heads: hq={hq} not divisible by hkv={hkv}"
+            ));
+        }
+
+        let attn = if is_qwen4 {
             AttnKind::Qsa {
                 budget: t
                     .get("indexer_budget")
                     .and_then(Value::as_u64)
                     .unwrap_or(2048) as usize,
-                idx_hq: n("indexer_n_heads")?,
-                idx_dim: n("indexer_head_dim")?,
+                idx_hq: req_usize("indexer_n_heads")?,
+                idx_dim: req_usize("indexer_head_dim")?,
                 idx_group: t
                     .get("indexer_compress_ratio")
                     .and_then(Value::as_u64)
                     .unwrap_or(4) as usize,
             }
+        } else {
+            AttnKind::DenseGqa
+        };
+
+        let full_interval = t
+            .get("full_attention_interval")
+            .and_then(Value::as_u64)
+            .unwrap_or(4) as usize;
+        let layer_is_full_attn = if let Some(arr) = t.get("layer_types").and_then(Value::as_array) {
+            if arr.len() != n_layers {
+                return Err(format!(
+                    "layer_types len {} != num_hidden_layers {n_layers}",
+                    arr.len()
+                ));
+            }
+            arr.iter()
+                .map(|v| match v.as_str() {
+                    Some("full_attention") => Ok(true),
+                    Some("linear_attention") => Ok(false),
+                    other => Err(format!("unknown layer_type {other:?}")),
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            (0..n_layers)
+                .map(|l| full_interval > 0 && (l + 1).is_multiple_of(full_interval))
+                .collect()
         };
 
         let ffn = match t.get("num_experts").and_then(Value::as_u64) {
-            Some(e) if e > 0 => {
-                let moe_inter = n("moe_intermediate_size")?;
-                FfnKind::Moe {
-                    n_experts: e as usize,
-                    top_k: n("num_experts_per_tok")?,
-                    moe_inter,
-                    shared_inter: n("shared_expert_intermediate_size")?,
-                    mode: MoeShardMode::IntraExpert,
-                }
-            }
+            Some(e) if e > 0 => FfnKind::Moe {
+                n_experts: e as usize,
+                top_k: req_usize("num_experts_per_tok")?,
+                moe_inter: req_usize("moe_intermediate_size")?,
+                shared_inter: req_usize("shared_expert_intermediate_size")?,
+            },
             _ => FfnKind::DenseSwiGlu {
-                inter: n("intermediate_size")?,
+                inter: req_usize("intermediate_size")?,
             },
         };
 
-        let ple_layer = if model_type == "qwen3_5" {
-            None
+        let ple = if is_qwen4 {
+            let ple_layer = t
+                .get("ple_layer_ids")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(Value::as_u64)
+                .map(|id| (id as usize).saturating_sub(1))
+                .unwrap_or(1);
+            let embed_dim = t
+                .get("ple_embed_dim")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or(hidden);
+            let heads_per_ngram = t
+                .get("heads_per_ngram")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or(8);
+            let ngram_size = t
+                .get("ngram_size")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or(3);
+            let n_shards = t
+                .get("split_ngram_parts")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or(128);
+            Some(PleConfig {
+                layer: ple_layer,
+                embed_dim,
+                n_heads: heads_per_ngram * ngram_size.saturating_sub(1).max(1),
+                n_shards,
+                shard_rows: 1_250_028,
+                placement: ple_placement,
+            })
         } else {
-            Some(1)
+            None
         };
-        let ple = ple_layer.map(|_| PleConfig {
-            placement: PlePlacement::Vram,
-        });
 
         let rope = t.get("rope_parameters").unwrap_or(t);
         let rope_theta = rope
             .get("rope_theta")
             .and_then(Value::as_f64)
-            .unwrap_or(1e7);
-        let partial_rotary_factor = t
+            .unwrap_or(1e7) as f32;
+        let partial_rotary = rope
             .get("partial_rotary_factor")
+            .or_else(|| t.get("partial_rotary_factor"))
             .and_then(Value::as_f64)
             .unwrap_or(0.25);
+        let rotary_dim = ((head_dim as f64) * partial_rotary).round() as usize;
 
         Ok(Self {
             model_type,
+            tensor_prefix: "model.language_model.".into(),
             n_layers,
             hidden,
             vocab,
-            hc_streams,
+            rms_norm_eps,
+            eos_token_id,
             residual,
-            gdn_key_heads,
-            gdn_value_heads,
-            gdn_head_dim,
-            gdn_conv_kernel,
-            gdn_gate_act,
-            attn_heads,
-            attn_kv_heads,
-            attn_head_dim,
-            attn_kind,
-            ple_layer,
-            ple,
-            ffn,
+            layer_is_full_attn,
+            attn,
+            hq,
+            hkv,
+            head_dim,
+            rotary_dim,
             rope_theta,
-            partial_rotary_factor,
-            row_pad: 128,
+            gdn_hk,
+            gdn_hv,
+            gdn_d,
+            gdn_conv_k,
+            gdn_gate_act,
+            ffn,
+            ple,
         })
     }
 
-    /// Whether layer `l` runs a full (non-GDN) attention block.
-    pub fn is_full_attn(&self, l: usize) -> bool {
-        !matches!(self.attn_kind, AttnKind::Gdn) && (l + 1).is_multiple_of(4)
-    }
+    pub fn from_config_and_fitq(
+        dir: &Path,
+        fitq: &Fitq,
+        ple_placement: PlePlacement,
+    ) -> Result<Self, String> {
+        let path = dir.join("config.json");
+        let text =
+            std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let cfg: Value =
+            serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
+        let mut geom = Self::from_config(&cfg, ple_placement)?;
 
-    /// The value-per-key-head ratio for the GDN recurrence.
-    pub fn gdn_v_per_k(&self) -> usize {
-        self.gdn_value_heads / self.gdn_key_heads
-    }
+        let gen_cfg_path = dir.join("generation_config.json");
+        if let Ok(gen_text) = std::fs::read_to_string(&gen_cfg_path)
+            && let Ok(gen_cfg) = serde_json::from_str::<Value>(&gen_text)
+            && let Some(eos) = gen_cfg
+                .get("eos_token_id")
+                .and_then(|v| v.as_u64().or_else(|| v.as_array()?.first()?.as_u64()))
+        {
+            geom.eos_token_id = eos as u32;
+        }
 
-    /// Resolve the MoE shard mode for a given `tp`.
-    pub fn moe_mode(&self, tp: usize) -> MoeShardMode {
-        let FfnKind::Moe { moe_inter, .. } = self.ffn else {
-            return MoeShardMode::IntraExpert;
-        };
-        if tp == 3 || moe_inter % (self.row_pad * tp) != 0 {
-            MoeShardMode::OwnedExperts
+        if fitq
+            .tensors
+            .contains_key("model.language_model.embed_tokens.weight")
+        {
+            geom.tensor_prefix = "model.language_model.".into();
+        } else if fitq.tensors.contains_key("model.embed_tokens.weight") {
+            geom.tensor_prefix = "model.".into();
         } else {
-            MoeShardMode::IntraExpert
+            return Err("FITQ missing embed_tokens.weight".into());
+        }
+
+        if let Some(ple) = &mut geom.ple {
+            if let Some(found) = (0..geom.n_layers).find(|&l| {
+                fitq.tensors.contains_key(&format!(
+                    "{}layers.{l}.ple.conv1d.weight",
+                    geom.tensor_prefix
+                ))
+            }) {
+                ple.layer = found;
+            }
+            let sh0 = format!(
+                "{}layers.{}.ple.ple_embedding.ngram_embedding.shard_0.weight",
+                geom.tensor_prefix, ple.layer
+            );
+            if let Ok(rec) = fitq.get(&sh0) {
+                ple.shard_rows = rec.shape[0];
+            }
+        }
+
+        geom.validate(fitq)?;
+        Ok(geom)
+    }
+
+    pub fn hc_streams(&self) -> usize {
+        match self.residual {
+            ResidualKind::HyperConn4 { .. } => 4,
+            ResidualKind::RmsNorm => 1,
         }
     }
 
-    /// Cross-check the geometry against the FITQ tensor metadata.
+    pub fn hc_dim(&self) -> usize {
+        self.hc_streams() * self.hidden
+    }
+
+    pub fn hc_rank(&self) -> usize {
+        match self.residual {
+            ResidualKind::HyperConn4 { rank } => rank,
+            ResidualKind::RmsNorm => 0,
+        }
+    }
+
+    pub fn is_full_attn(&self, l: usize) -> bool {
+        self.layer_is_full_attn.get(l).copied().unwrap_or(false)
+    }
+
+    pub fn gdn_v_per_k(&self) -> usize {
+        self.gdn_hv / self.gdn_hk
+    }
+
+    pub fn moe_mode(&self, tp: usize) -> MoeShardMode {
+        let FfnKind::Moe {
+            moe_inter,
+            shared_inter,
+            ..
+        } = self.ffn
+        else {
+            return MoeShardMode::IntraExpert;
+        };
+        if tp == 1 || (moe_inter.is_multiple_of(128 * tp) && shared_inter.is_multiple_of(4 * tp)) {
+            MoeShardMode::IntraExpert
+        } else {
+            MoeShardMode::OwnedExperts
+        }
+    }
+
     pub fn validate(&self, fitq: &Fitq) -> Result<(), String> {
-        let emb = fitq.get("model.language_model.embed_tokens.weight")?;
-        if emb.shape[0] != self.vocab {
+        let p = &self.tensor_prefix;
+        let emb = fitq.get(&format!("{p}embed_tokens.weight"))?;
+        if emb.shape != [self.vocab, self.hidden] {
             return Err(format!(
-                "embed_tokens rows {} disagree with vocab {}",
-                emb.shape[0], self.vocab
+                "embed_tokens shape {:?} != [{}, {}]",
+                emb.shape, self.vocab, self.hidden
             ));
         }
         let lm = fitq.get("lm_head.weight")?;
-        if lm.shape[0] != self.vocab {
+        if lm.shape != [self.vocab, self.hidden] {
             return Err(format!(
-                "lm_head rows {} disagree with vocab {}",
-                lm.shape[0], self.vocab
+                "lm_head shape {:?} != [{}, {}]",
+                lm.shape, self.vocab, self.hidden
             ));
         }
+
         for l in 0..self.n_layers {
-            let p = format!("model.language_model.layers.{l}.");
-            fitq.get(&format!("{p}input_layernorm.weight"))?;
+            let lp = format!("{p}layers.{l}.");
             match self.residual {
                 ResidualKind::HyperConn4 { .. } => {
-                    fitq.get(&format!("{p}attn_hyper_connection.hc_norm.weight"))?;
-                    fitq.get(&format!("{p}mlp_hyper_connection.hc_norm.weight"))?;
+                    fitq.get(&format!("{lp}attn_hyper_connection.hc_norm.weight"))?;
+                    fitq.get(&format!("{lp}mlp_hyper_connection.hc_norm.weight"))?;
                 }
-                ResidualKind::RmsNorm => {}
+                ResidualKind::RmsNorm => {
+                    fitq.get(&format!("{lp}input_layernorm.weight"))?;
+                    fitq.get(&format!("{lp}post_attention_layernorm.weight"))?;
+                }
+            }
+            if self.is_full_attn(l) {
+                fitq.get(&format!("{lp}self_attn.q_proj.weight"))?;
+                fitq.get(&format!("{lp}self_attn.o_proj.weight"))?;
+            } else {
+                fitq.get(&format!("{lp}linear_attn.in_proj_qkv.weight"))?;
+                fitq.get(&format!("{lp}linear_attn.out_proj.weight"))?;
             }
             match self.ffn {
                 FfnKind::Moe { .. } => {
-                    fitq.get(&format!("{p}mlp.gate.weight"))?;
+                    fitq.get(&format!("{lp}mlp.gate.weight"))?;
                 }
                 FfnKind::DenseSwiGlu { .. } => {
-                    fitq.get(&format!("{p}mlp.gate_proj.weight"))?;
-                    fitq.get(&format!("{p}mlp.down_proj.weight"))?;
+                    fitq.get(&format!("{lp}mlp.gate_proj.weight"))?;
+                    fitq.get(&format!("{lp}mlp.up_proj.weight"))?;
+                    fitq.get(&format!("{lp}mlp.down_proj.weight"))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn validate_tp(&self, fitq: &Fitq, tp: usize, plans: &[ShardPlan]) -> Result<(), String> {
+        if !(1..=3).contains(&tp) || plans.len() != tp {
+            return Err(format!("unsupported TP={tp} (must be 1, 2, or 3)"));
+        }
+        let check_col_cut = |name: &str, c0: usize, c1: usize| -> Result<(), String> {
+            let rec = fitq.get(name)?;
+            let rot_in = match &rec.kind {
+                RecordKind::Plain8 { rot_in, .. } | RecordKind::Packed { rot_in, .. } => *rot_in,
+                _ => return Ok(()),
+            };
+            if rot_in > 1 && (!c0.is_multiple_of(rot_in) || !(c1 - c0).is_multiple_of(rot_in)) {
+                return Err(format!(
+                    "{name}: TP={tp} column cut [{c0}..{c1}] crosses FITQ rot_in={rot_in} boundary"
+                ));
+            }
+            Ok(())
+        };
+
+        let p = &self.tensor_prefix;
+        let first_gdn = (0..self.n_layers).find(|&l| !self.is_full_attn(l));
+        let first_full = (0..self.n_layers).find(|&l| self.is_full_attn(l));
+
+        for plan in plans {
+            if let Some(l) = first_gdn {
+                let v0 = plan.gdn_hv_start * self.gdn_d;
+                let v1 = v0 + plan.gdn_hv_local * self.gdn_d;
+                check_col_cut(
+                    &format!("{p}layers.{l}.linear_attn.out_proj.weight"),
+                    v0,
+                    v1,
+                )?;
+            }
+            if let Some(l) = first_full {
+                let o0 = plan.hq_start * self.head_dim;
+                let o1 = o0 + plan.hq_local * self.head_dim;
+                check_col_cut(&format!("{p}layers.{l}.self_attn.o_proj.weight"), o0, o1)?;
+            }
+            match self.ffn {
+                FfnKind::Moe { moe_inter, .. } => {
+                    if plan.moe_mode == MoeShardMode::IntraExpert {
+                        let i_loc = moe_inter / tp;
+                        let i0 = plan.rank * i_loc;
+                        check_col_cut(&format!("{p}layers.0.mlp.experts.0.down"), i0, i0 + i_loc)?;
+                    }
+                }
+                FfnKind::DenseSwiGlu { .. } => {
+                    check_col_cut(
+                        &format!("{p}layers.0.mlp.down_proj.weight"),
+                        plan.dense_inter_start,
+                        plan.dense_inter_end,
+                    )?;
                 }
             }
         }
@@ -382,57 +554,101 @@ impl QwenGeom {
 }
 
 impl ShardPlan {
-    /// Build the shard plan for `rank` out of `tp` ranks.
-    pub fn new(geom: &QwenGeom, tp: usize, rank: usize) -> Self {
-        assert!(tp >= 1 && rank < tp, "rank {rank} must be < tp {tp}");
-        let (vocab_start, vocab_end) = block_range(geom.vocab, geom.row_pad, tp, rank);
+    pub fn new(geom: &QwenGeom, tp: usize, rank: usize) -> Result<Self, String> {
+        Self::with_moe_mode(geom, tp, rank, geom.moe_mode(tp))
+    }
 
-        let (gk0, gk1) = group_range(geom.gdn_key_heads, tp, rank);
-        let v_per_k = geom.gdn_v_per_k();
-        let gdn_key_heads = gk1 - gk0;
-        let gdn_value_heads = gdn_key_heads * v_per_k;
+    pub fn with_moe_mode(
+        geom: &QwenGeom,
+        tp: usize,
+        rank: usize,
+        moe_mode: MoeShardMode,
+    ) -> Result<Self, String> {
+        if !(1..=3).contains(&tp) {
+            return Err(format!("TP={tp} unsupported (expected 1, 2, or 3)"));
+        }
+        if rank >= tp {
+            return Err(format!("rank {rank} out of range for TP={tp}"));
+        }
+        if !geom.hq.is_multiple_of(tp) {
+            return Err(format!(
+                "attention heads ({}) not divisible by TP={tp}",
+                geom.hq
+            ));
+        }
 
-        let (a0, a1) = group_range(geom.attn_heads, tp, rank);
-        let attn_heads = a1 - a0;
-
-        let (kv0, kv1) = if geom.attn_kv_heads.is_multiple_of(tp) {
-            group_range(geom.attn_kv_heads, tp, rank)
+        let (vocab_start, vocab_end) = block_range(geom.vocab, 128, tp, rank);
+        let hq_local = geom.hq / tp;
+        let hq_start = rank * hq_local;
+        let kv_group_size = geom.hq / geom.hkv;
+        let (hkv_start, hkv_end) = if geom.hkv.is_multiple_of(tp) {
+            group_range(geom.hkv, tp, rank)
         } else {
-            (0, geom.attn_kv_heads)
+            (0, geom.hkv)
         };
+
+        let (gk0, gk1) = group_range(geom.gdn_hk, tp, rank);
+        let v_per_k = geom.gdn_v_per_k();
 
         let (expert_start, expert_end) = match geom.ffn {
-            FfnKind::Moe { n_experts, .. } => group_range(n_experts, tp, rank),
-            _ => (0, 0),
+            FfnKind::Moe { n_experts, .. } => match moe_mode {
+                MoeShardMode::IntraExpert => (0, n_experts),
+                MoeShardMode::OwnedExperts => group_range(n_experts, tp, rank),
+            },
+            FfnKind::DenseSwiGlu { .. } => (0, 0),
         };
 
-        Self {
+        let (dense_inter_start, dense_inter_end) = match geom.ffn {
+            FfnKind::DenseSwiGlu { inter } => block_range(inter, 128, tp, rank),
+            FfnKind::Moe { .. } => (0, 0),
+        };
+
+        let (ple_shard_start, ple_shard_end) = match geom.ple {
+            Some(ple) => match ple.placement {
+                PlePlacement::Vram => group_range(ple.n_shards, tp, rank),
+                PlePlacement::HostMapped => (0, ple.n_shards),
+            },
+            None => (0, 0),
+        };
+
+        Ok(Self {
             tp,
             rank,
             vocab_start,
             vocab_end,
-            gdn_key_heads,
-            gdn_key_head_start: gk0,
-            gdn_value_heads,
-            gdn_value_head_start: gk0 * v_per_k,
-            attn_heads,
-            attn_head_start: a0,
-            attn_kv_heads: kv1 - kv0,
-            attn_kv_start: kv0,
+            hq_start,
+            hq_local,
+            hkv_start,
+            hkv_local: hkv_end - hkv_start,
+            kv_group_size,
+            gdn_hk_start: gk0,
+            gdn_hk_local: gk1 - gk0,
+            gdn_hv_start: gk0 * v_per_k,
+            gdn_hv_local: (gk1 - gk0) * v_per_k,
+            moe_mode,
             expert_start,
             expert_end,
-        }
+            dense_inter_start,
+            dense_inter_end,
+            ple_shard_start,
+            ple_shard_end,
+        })
     }
 
-    /// Row range of this rank's vocabulary shard.
-    pub fn vocab_rows(&self) -> (usize, usize) {
-        (self.vocab_start, self.vocab_end)
+    pub fn vocab_len(&self) -> usize {
+        self.vocab_end - self.vocab_start
     }
 
-    /// Rows of the GDN qkv projection owned by this rank.
-    #[allow(dead_code)] // used by the dense/GDN kernel-wiring work
-    pub fn gdn_qkv_rows(&self, geom: &QwenGeom) -> usize {
-        (2 * self.gdn_key_heads + self.gdn_value_heads) * geom.gdn_head_dim
+    pub fn dense_inter_len(&self) -> usize {
+        self.dense_inter_end - self.dense_inter_start
+    }
+
+    pub fn gdn_conv_dim(&self, geom: &QwenGeom) -> usize {
+        (2 * self.gdn_hk_local + self.gdn_hv_local) * geom.gdn_d
+    }
+
+    pub fn gdn_qkvz_dim(&self, geom: &QwenGeom) -> usize {
+        self.gdn_conv_dim(geom) + self.gdn_hv_local * geom.gdn_d
     }
 }
 
@@ -442,8 +658,9 @@ mod tests {
 
     fn qwen4_cfg() -> Value {
         serde_json::json!({
+            "model_type": "qwen4_moe",
             "text_config": {
-                "model_type": "qwen4_moe",
+                "model_type": "qwen4_moe_text",
                 "hidden_size": 2048, "num_hidden_layers": 40, "vocab_size": 248320,
                 "hc_lowrank": 256,
                 "linear_num_key_heads": 16, "linear_num_value_heads": 32,
@@ -454,6 +671,8 @@ mod tests {
                 "indexer_compress_ratio": 4,
                 "num_experts": 256, "num_experts_per_tok": 8,
                 "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512,
+                "ple_layer_ids": [2], "ple_embed_dim": 2048, "heads_per_ngram": 8,
+                "ngram_size": 3, "split_ngram_parts": 128,
                 "full_attention_interval": 4, "partial_rotary_factor": 0.25,
                 "rope_parameters": {"rope_theta": 10000000.0}
             }
@@ -463,7 +682,7 @@ mod tests {
     fn flash_cfg() -> Value {
         serde_json::json!({
             "text_config": {
-                "model_type": "qwen4_exp",
+                "model_type": "qwen4_exp_text",
                 "hidden_size": 2560, "num_hidden_layers": 48, "vocab_size": 262144,
                 "hc_lowrank": 320,
                 "linear_num_key_heads": 16, "linear_num_value_heads": 48,
@@ -482,189 +701,164 @@ mod tests {
 
     fn qwen35_cfg() -> Value {
         serde_json::json!({
+            "model_type": "qwen3_5",
             "text_config": {
-                "model_type": "qwen3_5",
+                "model_type": "qwen3_5_text",
                 "hidden_size": 5120, "num_hidden_layers": 64, "vocab_size": 248320,
                 "linear_num_key_heads": 16, "linear_num_value_heads": 48,
                 "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4,
-                "output_gate_type": "swish",
                 "num_attention_heads": 24, "num_key_value_heads": 4, "head_dim": 256,
                 "intermediate_size": 17408,
-                "full_attention_interval": 4, "partial_rotary_factor": 0.25,
-                "rope_parameters": {"rope_theta": 10000000.0}
+                "full_attention_interval": 4,
+                "rope_parameters": {"rope_theta": 10000000.0, "partial_rotary_factor": 0.25}
             }
         })
     }
 
     #[test]
-    fn parses_each_family() {
-        let g = QwenGeom::from_config(&qwen4_cfg()).unwrap();
-        assert!(matches!(g.residual, ResidualKind::HyperConn4 { rank: 256 }));
+    fn parses_all_three_families() {
+        let q4 = QwenGeom::from_config(&qwen4_cfg(), PlePlacement::Vram).unwrap();
+        assert_eq!(q4.residual, ResidualKind::HyperConn4 { rank: 256 });
+        assert_eq!(q4.hc_dim(), 8192);
+        assert_eq!(q4.gdn_gate_act, GdnGateAct::Sigmoid);
+        assert_eq!(q4.ple.unwrap().layer, 1);
+        assert_eq!(q4.rotary_dim, 64);
         assert!(matches!(
-            g.ffn,
+            q4.ffn,
             FfnKind::Moe {
                 n_experts: 256,
                 top_k: 8,
                 ..
             }
         ));
-        assert!(matches!(
-            g.attn_kind,
-            AttnKind::Qsa {
-                budget: 2048,
-                idx_hq: 4,
-                ..
-            }
-        ));
-        assert_eq!(g.gdn_gate_act, GdnGateAct::Sigmoid);
 
-        let f = QwenGeom::from_config(&flash_cfg()).unwrap();
-        assert_eq!(f.gdn_v_per_k(), 3);
-        assert!(matches!(
-            f.ffn,
-            FfnKind::Moe {
-                n_experts: 512,
-                top_k: 10,
-                ..
-            }
-        ));
+        let fl = QwenGeom::from_config(&flash_cfg(), PlePlacement::HostMapped).unwrap();
+        assert_eq!(fl.residual, ResidualKind::HyperConn4 { rank: 320 });
+        assert_eq!(fl.hc_dim(), 10240);
+        assert_eq!(fl.gdn_v_per_k(), 3);
+        assert_eq!(fl.ple.unwrap().placement, PlePlacement::HostMapped);
 
-        let d = QwenGeom::from_config(&qwen35_cfg()).unwrap();
-        assert_eq!(d.residual, ResidualKind::RmsNorm);
-        assert_eq!(d.hc_streams, 1);
-        assert!(matches!(d.ffn, FfnKind::DenseSwiGlu { inter: 17408 }));
-        assert_eq!(d.attn_kind, AttnKind::DenseGqa);
-        assert_eq!(d.gdn_gate_act, GdnGateAct::Silu);
-        assert!(d.ple_layer.is_none());
+        let q35 = QwenGeom::from_config(&qwen35_cfg(), PlePlacement::Vram).unwrap();
+        assert_eq!(q35.residual, ResidualKind::RmsNorm);
+        assert_eq!(q35.hc_dim(), 5120);
+        assert_eq!(q35.attn, AttnKind::DenseGqa);
+        assert_eq!(q35.gdn_gate_act, GdnGateAct::Silu);
+        assert_eq!(q35.ffn, FfnKind::DenseSwiGlu { inter: 17408 });
+        assert!(q35.ple.is_none());
     }
 
     #[test]
-    fn rejects_unknown_family() {
-        let cfg = serde_json::json!({"text_config": {"model_type": "llama"}});
-        assert!(QwenGeom::from_config(&cfg).is_err());
+    fn rejects_unknown_family_and_non_divisible_hq() {
+        let bad = serde_json::json!({"text_config": {"model_type": "llama"}});
+        assert!(QwenGeom::from_config(&bad, PlePlacement::Vram).is_err());
+
+        let q4 = QwenGeom::from_config(&qwen4_cfg(), PlePlacement::Vram).unwrap();
+        assert!(ShardPlan::new(&q4, 1, 0).is_ok());
+        assert!(ShardPlan::new(&q4, 2, 1).is_ok());
+        assert!(ShardPlan::new(&q4, 3, 0).is_err());
+        assert!(ShardPlan::new(&q4, 4, 0).is_err());
     }
 
     #[test]
-    fn vocab_blocks_cover_and_align() {
-        for vocab in [248320usize, 262144, 248320] {
+    fn vocab_and_dense_inter_splits_align_on_128() {
+        for vocab in [248_320usize, 262_144] {
             for tp in [1, 2, 3] {
-                let mut covered = 0;
                 let mut prev = 0;
-                for rank in 0..tp {
-                    let (s, e) = block_range(vocab, 128, tp, rank);
+                for r in 0..tp {
+                    let (s, e) = block_range(vocab, 128, tp, r);
                     assert_eq!(s, prev);
-                    assert_eq!((e - s) % 128, 0);
+                    assert!((e - s).is_multiple_of(128));
                     prev = e;
-                    covered += e - s;
                 }
-                assert_eq!(covered, vocab);
+                assert_eq!(prev, vocab);
             }
         }
+        assert_eq!(block_range(248_320, 128, 3, 0), (0, 647 * 128));
+        assert_eq!(block_range(248_320, 128, 3, 1), (647 * 128, 1294 * 128));
+        assert_eq!(block_range(248_320, 128, 3, 2), (1294 * 128, 248_320));
+
+        let q35 = QwenGeom::from_config(&qwen35_cfg(), PlePlacement::Vram).unwrap();
+        let lens: Vec<usize> = (0..3)
+            .map(|r| ShardPlan::new(&q35, 3, r).unwrap().dense_inter_len())
+            .collect();
+        assert_eq!(lens, [46 * 128, 45 * 128, 45 * 128]);
     }
 
     #[test]
-    fn vocab_tp3_split_matches_spec() {
-        // 248320 -> (647, 647, 646) * 128 on TP=3.
-        let a = block_range(248320, 128, 3, 0);
-        let b = block_range(248320, 128, 3, 1);
-        let c = block_range(248320, 128, 3, 2);
-        assert_eq!(a, (0, 647 * 128));
-        assert_eq!(b, (647 * 128, 1294 * 128));
-        assert_eq!(c, (1294 * 128, 248320));
+    fn flash_and_27b_tp3_sharding_matches_spec() {
+        let fl = QwenGeom::from_config(&flash_cfg(), PlePlacement::Vram).unwrap();
+        let plans: Vec<_> = (0..3).map(|r| ShardPlan::new(&fl, 3, r).unwrap()).collect();
+        assert_eq!(
+            plans.iter().map(|p| p.gdn_hk_local).collect::<Vec<_>>(),
+            [6, 5, 5]
+        );
+        assert_eq!(
+            plans.iter().map(|p| p.gdn_hv_local).collect::<Vec<_>>(),
+            [18, 15, 15]
+        );
+        assert_eq!(
+            plans
+                .iter()
+                .map(|p| p.gdn_hv_local * fl.gdn_d)
+                .collect::<Vec<_>>(),
+            [2304, 1920, 1920]
+        );
+        assert_eq!(
+            plans.iter().map(|p| p.hkv_local).collect::<Vec<_>>(),
+            [2, 2, 2]
+        );
+        assert_eq!(
+            plans
+                .iter()
+                .map(|p| p.expert_end - p.expert_start)
+                .collect::<Vec<_>>(),
+            [171, 171, 170]
+        );
+        assert!(
+            plans
+                .iter()
+                .all(|p| p.moe_mode == MoeShardMode::OwnedExperts)
+        );
+
+        let q35 = QwenGeom::from_config(&qwen35_cfg(), PlePlacement::Vram).unwrap();
+        let p35: Vec<_> = (0..3)
+            .map(|r| ShardPlan::new(&q35, 3, r).unwrap())
+            .collect();
+        assert_eq!(
+            p35.iter().map(|p| p.hq_local).collect::<Vec<_>>(),
+            [8, 8, 8]
+        );
+        assert_eq!(
+            p35.iter().map(|p| p.hkv_local).collect::<Vec<_>>(),
+            [4, 4, 4]
+        );
+        assert_eq!(p35[0].kv_group_size, 6);
+        assert_eq!(p35[1].hq_start / p35[1].kv_group_size - p35[1].hkv_start, 1);
+        assert_eq!(
+            (p35[1].hq_start + 4) / p35[1].kv_group_size - p35[1].hkv_start,
+            2
+        );
     }
 
     #[test]
-    fn gdn_head_groups_match_spec() {
-        let g = QwenGeom::from_config(&qwen4_cfg()).unwrap();
-        // 16 key heads on TP=3 -> (6, 5, 5), value heads x2 -> (12, 10, 10).
-        let h: Vec<usize> = (0..3)
-            .map(|r| ShardPlan::new(&g, 3, r).gdn_key_heads)
-            .collect();
-        assert_eq!(h, [6, 5, 5]);
-        let v: Vec<usize> = (0..3)
-            .map(|r| ShardPlan::new(&g, 3, r).gdn_value_heads)
-            .collect();
-        assert_eq!(v, [12, 10, 10]);
-        // Every rank's qkv rows are a whole multiple of the head dim.
-        for r in 0..3 {
-            let p = ShardPlan::new(&g, 3, r);
-            assert_eq!(p.gdn_qkv_rows(&g) % g.gdn_head_dim, 0);
-        }
-    }
+    fn moe_mode_and_ple_host_placement() {
+        let q4 = QwenGeom::from_config(&qwen4_cfg(), PlePlacement::HostMapped).unwrap();
+        assert_eq!(q4.moe_mode(1), MoeShardMode::IntraExpert);
+        assert_eq!(q4.moe_mode(2), MoeShardMode::IntraExpert);
+        assert_eq!(q4.moe_mode(3), MoeShardMode::OwnedExperts);
+        let p = ShardPlan::new(&q4, 2, 1).unwrap();
+        assert_eq!((p.ple_shard_start, p.ple_shard_end), (0, 128));
 
-    #[test]
-    fn gdn_tp3_dims_match_spec() {
-        // Flash-Next: 16/48 heads, v_per_k=3 -> (6,5,5) k = (18,15,15) v = (2304,1920,1920) dims.
-        let g = QwenGeom::from_config(&flash_cfg()).unwrap();
-        let dims: Vec<usize> = (0..3)
-            .map(|r| ShardPlan::new(&g, 3, r).gdn_key_heads * g.gdn_head_dim)
+        let fl = QwenGeom::from_config(&flash_cfg(), PlePlacement::Vram).unwrap();
+        assert_eq!(fl.moe_mode(1), MoeShardMode::IntraExpert);
+        assert_eq!(fl.moe_mode(2), MoeShardMode::OwnedExperts);
+        assert_eq!(fl.moe_mode(3), MoeShardMode::OwnedExperts);
+        let pv: Vec<_> = (0..3)
+            .map(|r| {
+                let p = ShardPlan::new(&fl, 3, r).unwrap();
+                p.ple_shard_end - p.ple_shard_start
+            })
             .collect();
-        assert_eq!(dims, [6 * 128, 5 * 128, 5 * 128]);
-        let vdims: Vec<usize> = (0..3)
-            .map(|r| ShardPlan::new(&g, 3, r).gdn_value_heads * g.gdn_head_dim)
-            .collect();
-        assert_eq!(vdims, [18 * 128, 15 * 128, 15 * 128]);
-    }
-
-    #[test]
-    fn kv_replicates_when_not_divisible() {
-        // Qwen4 hkv=2 on TP=3 -> replicated (2, 2, 2).
-        let g = QwenGeom::from_config(&qwen4_cfg()).unwrap();
-        let kv: Vec<usize> = (0..3)
-            .map(|r| ShardPlan::new(&g, 3, r).attn_kv_heads)
-            .collect();
-        assert_eq!(kv, [2, 2, 2]);
-        // Qwen4 hkv=2 on TP=2 -> split (1, 1).
-        let kv2: Vec<usize> = (0..2)
-            .map(|r| ShardPlan::new(&g, 2, r).attn_kv_heads)
-            .collect();
-        assert_eq!(kv2, [1, 1]);
-        // 27B hkv=4 on TP=3 -> replicated (4, 4, 4).
-        let d = QwenGeom::from_config(&qwen35_cfg()).unwrap();
-        let kv3: Vec<usize> = (0..3)
-            .map(|r| ShardPlan::new(&d, 3, r).attn_kv_heads)
-            .collect();
-        assert_eq!(kv3, [4, 4, 4]);
-    }
-
-    #[test]
-    fn attn_heads_divide_for_supported_tp() {
-        let g = QwenGeom::from_config(&qwen4_cfg()).unwrap();
-        assert_eq!(ShardPlan::new(&g, 2, 0).attn_heads, 8);
-        let d = QwenGeom::from_config(&qwen35_cfg()).unwrap();
-        assert_eq!(ShardPlan::new(&d, 3, 0).attn_heads, 8);
-    }
-
-    #[test]
-    fn moe_mode_selection() {
-        let g = QwenGeom::from_config(&qwen4_cfg()).unwrap();
-        assert_eq!(g.moe_mode(2), MoeShardMode::IntraExpert);
-        assert_eq!(g.moe_mode(3), MoeShardMode::OwnedExperts);
-        let f = QwenGeom::from_config(&flash_cfg()).unwrap();
-        assert_eq!(f.moe_mode(2), MoeShardMode::OwnedExperts);
-        assert_eq!(f.moe_mode(3), MoeShardMode::OwnedExperts);
-    }
-
-    #[test]
-    fn owned_expert_partitioning() {
-        let g = QwenGeom::from_config(&qwen4_cfg()).unwrap();
-        // 256 experts on TP=3 -> (86, 85, 85).
-        let e: Vec<usize> = (0..3)
-            .map(|r| ShardPlan::new(&g, 3, r).expert_end - ShardPlan::new(&g, 3, r).expert_start)
-            .collect();
-        assert_eq!(e, [86, 85, 85]);
-        let f = QwenGeom::from_config(&flash_cfg()).unwrap();
-        // 512 experts on TP=3 -> (171, 171, 170).
-        let ef: Vec<usize> = (0..3)
-            .map(|r| ShardPlan::new(&f, 3, r).expert_end - ShardPlan::new(&f, 3, r).expert_start)
-            .collect();
-        assert_eq!(ef, [171, 171, 170]);
-    }
-
-    #[test]
-    fn dense_inter_splits_on_128() {
-        assert_eq!(block_range(17408, 128, 2, 0), (0, 68 * 128));
-        assert_eq!(block_range(17408, 128, 3, 0), (0, 46 * 128));
-        assert_eq!(block_range(17408, 128, 3, 2).1, 17408);
+        assert_eq!(pv, [43, 43, 42]);
     }
 }
