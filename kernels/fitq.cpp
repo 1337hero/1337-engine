@@ -2346,6 +2346,46 @@ __global__ void k_df2_walk(const float * __restrict__ scores, const int32_t * __
     }
 }
 
+__global__ void k_fitq_xchg(const float * __restrict__ own, float * host_out, int64_t * my_flags,
+                            const float * host_in, const int64_t * peer_flags, float * __restrict__ peer,
+                            int n, int64_t seq, int * err) {
+    const int t = threadIdx.x, blk = blockIdx.x;
+    const int first = blk * 256 + t, stride = gridDim.x * 256;
+    for (int i = first; i < n; i += stride) fxst_f(host_out + i, own[i]);
+    __syncthreads();
+    if (t == 0) {
+        fxst_i(my_flags + blk, seq);
+        int spins = 0;
+        while (fxld_i(peer_flags + blk) < seq && spins < 4000000) spins++;
+        if (spins == 4000000) atomicAdd(err, 1);
+    }
+    __syncthreads();
+    for (int i = first; i < n; i += stride) peer[i] = fxld_f(host_in + i);
+}
+
+// Grid: (B), Block: 256. out[b*2] = max logit bits, out[b*2 + 1] = index (lowest index wins ties).
+__global__ void k_fitq_argmax(const float * __restrict__ logits, int64_t n, int64_t stride,
+                              int32_t * __restrict__ out) {
+    __shared__ float bv[256];
+    __shared__ int   bi[256];
+    const int b = blockIdx.x, t = threadIdx.x;
+    const float * l = logits + (int64_t) b * stride;
+    float best = -INFINITY;
+    int   idx = 0x7fffffff;
+    for (int64_t j = t; j < n; j += 256) {
+        if (l[j] > best) { best = l[j]; idx = (int) j; }
+    }
+    bv[t] = best; bi[t] = idx;
+    __syncthreads();
+    if (t == 0) {
+        for (int i = 1; i < 256; i++) {
+            if (bv[i] > best || (bv[i] == best && bi[i] < idx)) { best = bv[i]; idx = bi[i]; }
+        }
+        memcpy(&out[b * 2], &best, 4);
+        out[b * 2 + 1] = idx;
+    }
+}
+
 extern "C" {
 
 void fk_embed_int8row(hipStream_t s, const uint8_t * u8_w, const void * scale, const int32_t * tokens,
@@ -2621,6 +2661,19 @@ void fk_plain8_tiled(hipStream_t s, const uint8_t * u8_tiled, const void * s_row
     const uint32_t ntr = (uint32_t) (rows / 16);
     hipLaunchKernelGGL((k_fitq_plain8_tiled<4>), dim3(1, ntr), dim3(128), 0, s,
                        (const uint4 *) u8_tiled, (const _Float16 *) s_row, xq, xd, xs, b_off, y, cols, N, y_stride);
+}
+
+void fk_xchg(hipStream_t s, const float * own, float * host_out, int64_t * my_flags,
+             const float * host_in, const int64_t * peer_flags, float * peer,
+             int n, int64_t seq, int * err) {
+    int blks = (n + 255) / 256;
+    if (blks > 20) blks = 20;
+    hipLaunchKernelGGL(k_fitq_xchg, dim3((uint32_t) blks), dim3(256), 0, s,
+                       own, host_out, my_flags, host_in, peer_flags, peer, n, seq, err);
+}
+
+void fk_argmax(hipStream_t s, const float * logits, int64_t n, int64_t stride, int B, int32_t * out) {
+    hipLaunchKernelGGL(k_fitq_argmax, dim3((uint32_t) B), dim3(256), 0, s, logits, n, stride, out);
 }
 
 void fk_xchg_hc_inject(hipStream_t s, const float * own, float * host_out, int64_t * my_flags,
