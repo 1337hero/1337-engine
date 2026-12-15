@@ -2,7 +2,7 @@
 
 use crate::hip;
 use crate::qwen::geom::{FfnKind, GdnGateAct};
-use crate::qwen::weights::{AttnWeights, FfnWeights, ResidualWeights};
+use crate::qwen::weights::{AttnWeights, FfnWeights, ProjDev, ResidualWeights};
 
 use super::engine::QwenEngine;
 use super::forward::Tracer;
@@ -60,7 +60,10 @@ impl QwenEngine {
         let up_sin = hc.w_up.sign_in.as_ref().unwrap().ptr();
         let up_sout = hc.w_up.out_signs.as_ref().unwrap().ptr();
         let conv_dim = (2 * gdn.hk_local + gdn.hv_local) * self.geom.gdn_d;
-        let qkvz_rows = gdn.in_proj_qkvz.rows as i32;
+        let ProjDev::Plain8(qkvz) = &gdn.in_proj_qkvz else {
+            return Vec::new();
+        };
+        let qkvz_rows = qkvz.rows as i32;
         let ab_stride = (2 * gdn.hv_local) as i32;
         let gu_rows = (2 * moe.inter_local) as i32;
         let inter_local = moe.inter_local as i32;
@@ -145,9 +148,9 @@ impl QwenEngine {
                     hip::fk_had_quant(
                         r.s,
                         r.mixed.ptr(),
-                        gdn.in_proj_qkvz.sign_in.as_ref().unwrap().ptr(),
+                        qkvz.sign_in.as_ref().unwrap().ptr(),
                         hidden,
-                        gdn.in_proj_qkvz.rot_in as i32,
+                        qkvz.rot_in as i32,
                         1,
                         r.xq.ptr(),
                         r.xd.ptr(),
@@ -160,8 +163,8 @@ impl QwenEngine {
                 unsafe {
                     hip::fk_plain8_tiled(
                         r.s,
-                        gdn.in_proj_qkvz.u8_w.ptr(),
-                        gdn.in_proj_qkvz.s_row.ptr(),
+                        qkvz.u8_w.ptr(),
+                        qkvz.s_row.ptr(),
                         r.xq.ptr(),
                         r.xd.ptr(),
                         xs,
@@ -179,7 +182,7 @@ impl QwenEngine {
                     hip::fk_had_out128(
                         r.s,
                         r.qkv_in.ptr(),
-                        gdn.in_proj_qkvz.out_signs.as_ref().unwrap().ptr(),
+                        qkvz.out_signs.as_ref().unwrap().ptr(),
                         qkvz_rows,
                         1,
                         qkvz_rows,

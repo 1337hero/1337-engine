@@ -1,4 +1,4 @@
-//! 1337 Engine — FITQ-native inference engine for Qwen4-35B-A3B on ROCm/gfx1201.
+//! 1337 Engine — FITQ-native inference engine for Qwen models on ROCm/gfx1201.
 
 mod api;
 mod chat;
@@ -20,13 +20,13 @@ use std::time::Instant;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "1337 Engine — FITQ-native Qwen4-35B-A3B engine (ROCm/gfx1201)
+        "1337 Engine — FITQ-native Qwen inference engine (ROCm/gfx1201)
 
 usage: 1337-engine <command> <model-dir|model.fitq> [args]
 
   inspect                         container summary (tensor counts, kinds, size)
-  encode   <text|->               tokenize with Qwen4 tiktoken.model
-  render   <text> [--no-think]    render Qwen4 chat prompt and print token ids
+  encode   <text|->               tokenize with model tokenizer
+  render   <text> [--no-think]    render chat prompt and print token ids
   score    <text|->               exact prompt NLL and perplexity
   gen      <prompt> [flags]       greedy generation (auto-loads sibling DFlash2 drafter)
              --n N --ctx N --raw --no-think --draft <dir> --no-draft --tp N --ple-host
@@ -622,8 +622,11 @@ fn serve_cmd(dir: &Path, args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let default_alias = dir.file_name().and_then(|s| s.to_str()).unwrap_or("qwen");
+    let model_type = eng.geom().model_type.clone();
+    let tp = eng.tp();
     let shared = Arc::new(server::Shared {
-        model: opt(args, "--alias").unwrap_or("qwen4-35b-a3b").to_string(),
+        model: opt(args, "--alias").unwrap_or(default_alias).to_string(),
         tok: tok_http,
         template,
         default_kwargs: think_kwargs(args),
@@ -640,7 +643,7 @@ fn serve_cmd(dir: &Path, args: &[String]) -> ExitCode {
         }
     };
     eprintln!(
-        "listening on http://{host}:{port} (qwen4 fitq tp=2, ctx {ctx}, slots 1, draft {effective_draft})"
+        "listening on http://{host}:{port} ({model_type} fitq tp={tp}, ctx {ctx}, slots 1, draft {effective_draft})"
     );
     std::thread::spawn(move || server::serve(listener, shared));
     sched::Driver::new(

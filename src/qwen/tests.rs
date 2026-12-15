@@ -706,3 +706,176 @@ fn qwen4_owned_experts_matches_intra_expert_exact() {
     );
     assert!(cos > 0.99, "logits cosine too low: {cos}");
 }
+
+#[test]
+#[ignore = "requires local Qwen3.8-27B-FITQ checkpoint on disk"]
+fn qwen38_27b_validate_tp_plans() {
+    use crate::fitq::Fitq;
+    use crate::qwen::geom::{PlePlacement, QwenGeom, ShardPlan};
+
+    let dir = Path::new("/home/mikekey/models/fitq-qwen38/Qwen3.8-27B-FITQ");
+    let fq = Fitq::open(dir).expect("open Qwen3.8-27B-FITQ");
+    let geom = QwenGeom::from_config_and_fitq(dir, &fq, PlePlacement::Vram)
+        .expect("parse Qwen3.8-27B geom");
+    assert_eq!(geom.model_type, "qwen3_5");
+    assert_eq!(geom.n_layers, 64);
+    assert_eq!(geom.hidden, 5120);
+    for tp in [1usize, 2, 3] {
+        let plans: Vec<ShardPlan> = (0..tp)
+            .map(|r| ShardPlan::new(&geom, tp, r))
+            .collect::<Result<_, _>>()
+            .unwrap_or_else(|e| panic!("Qwen3.8-27B ShardPlan(tp={tp}) failed: {e}"));
+        geom.validate_tp(&fq, tp, &plans)
+            .unwrap_or_else(|e| panic!("Qwen3.8-27B validate_tp(tp={tp}) failed: {e}"));
+        assert_eq!(plans.len(), tp);
+        eprintln!("Qwen3.8-27B validate_tp(tp={tp}): OK");
+    }
+}
+
+#[test]
+#[ignore = "requires ROCm GPUs and local Qwen3.8-27B-FITQ checkpoint on disk"]
+fn qwen38_27b_gpu_vs_oracle_and_tp_parity() {
+    use crate::chat::ChatTemplate;
+    use crate::hip;
+    use crate::oracle;
+    use crate::qwen::geom::PlePlacement;
+    use crate::tokenizer::Tokenizer;
+
+    let dir = Path::new("/home/mikekey/models/fitq-qwen38/Qwen3.8-27B-FITQ");
+    let tok = Tokenizer::from_model_dir(dir).expect("load Qwen3.8 tokenizer");
+    let tmpl = ChatTemplate::from_model_dir(dir).expect("load Qwen3.8 chat template");
+
+    let raw_ids = tok.encode("The capital of France is", false);
+    assert!(!raw_ids.is_empty());
+
+    let oracle_out =
+        oracle::forward_parity(dir, &raw_ids).expect("CPU oracle forward on Qwen3.8-27B");
+    let oracle_dumps = oracle_out.checkpoints;
+    let oracle_logits = oracle_out.logits;
+    let oracle_best = oracle_out.top1;
+    eprintln!(
+        "Qwen3.8-27B CPU oracle: {} prompt tokens -> top1={oracle_best} {:?}",
+        raw_ids.len(),
+        tok.decode(&[oracle_best])
+    );
+
+    let cosine = |a: &[f32], b: &[f32]| -> f64 {
+        assert_eq!(a.len(), b.len());
+        let dot: f64 = a.iter().zip(b).map(|(&x, &y)| x as f64 * y as f64).sum();
+        let na: f64 = a.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+        let nb: f64 = b.iter().map(|&x| (x as f64).powi(2)).sum::<f64>().sqrt();
+        dot / (na * nb)
+    };
+    let max_abs = |a: &[f32], b: &[f32]| -> f32 {
+        a.iter()
+            .zip(b)
+            .map(|(&x, &y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+
+    let n_dev = hip::init().min(3);
+    assert!(n_dev >= 1, "need at least 1 ROCm GPU");
+
+    let msgs = serde_json::json!([
+        {"role": "user", "content": "What is the capital of France? Reply with one word."}
+    ]);
+    let mut kw = serde_json::Map::new();
+    kw.insert("enable_thinking".into(), serde_json::Value::Bool(false));
+    let chat_ids = tmpl
+        .encode(&tok, &msgs, None, &kw)
+        .expect("encode Qwen3.8 chat prompt");
+
+    let mut tp1_chat_gen: Option<Vec<u32>> = None;
+
+    for tp in 1..=n_dev {
+        let mut eng = QwenEngine::load(dir, 512, tp, PlePlacement::Vram).expect("load Qwen3.8-27B");
+        let mut gpu_dumps: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+        let (ids_out, gpu_logits) = eng
+            .forward_chunk(&raw_ids, true, Some(&mut gpu_dumps))
+            .expect("GPU prefill");
+        let gpu_best = *ids_out.last().unwrap();
+
+        eprintln!("=== Qwen3.8-27B GPU TP={tp} vs CPU oracle ===");
+        for key in [
+            "embed",
+            "layer_0_after_attn",
+            "layer_0",
+            "layer_1",
+            "layer_2",
+            "layer_3",
+            "layer_19",
+            "layer_63",
+            "final_mix",
+        ] {
+            if let (Some(o), Some(g)) = (oracle_dumps.get(key), gpu_dumps.get(key)) {
+                eprintln!(
+                    "  {key:20} cos={:.6} max_abs={:.3e}",
+                    cosine(o, g),
+                    max_abs(o, g)
+                );
+            }
+        }
+        let logits_cos = cosine(&oracle_logits, &gpu_logits);
+        let logits_max = max_abs(&oracle_logits, &gpu_logits);
+        eprintln!(
+            "  {:20} cos={logits_cos:.6} max_abs={logits_max:.3e} top1 gpu={gpu_best} ({:?}) oracle={oracle_best} ({:?})",
+            "logits",
+            tok.decode(&[gpu_best]),
+            tok.decode(&[oracle_best])
+        );
+
+        assert!(
+            max_abs(&oracle_dumps["embed"], &gpu_dumps["embed"]) < 1e-5,
+            "TP={tp} embed mismatch"
+        );
+        assert!(
+            cosine(&oracle_dumps["layer_0"], &gpu_dumps["layer_0"]) > 0.9999,
+            "TP={tp} layer_0 cosine too low"
+        );
+        assert!(
+            logits_cos > 0.99,
+            "TP={tp} logits cosine vs CPU oracle too low: {logits_cos}"
+        );
+        assert_eq!(
+            gpu_best, oracle_best,
+            "TP={tp} greedy top-1 differs from CPU oracle"
+        );
+
+        // Multi-step greedy decode via ChatML to exercise prefill + recurrent GDN + KV decode.
+        eng.reset();
+        let mut generated = Vec::new();
+        let (first_out, _) = eng
+            .forward_chunk(&chat_ids, false, None)
+            .expect("chat prefill");
+        let mut next = *first_out.last().unwrap();
+        let eos = eng.geom().eos_token_id;
+        for _ in 0..16 {
+            generated.push(next);
+            if next == eos {
+                break;
+            }
+            let (step_out, _) = eng
+                .forward_chunk(&[next], false, None)
+                .expect("chat decode step");
+            next = step_out[0];
+        }
+        let decoded = tok.decode(&generated);
+        eprintln!(
+            "Qwen3.8-27B TP={tp} chat gen ({} toks): {:?}",
+            generated.len(),
+            decoded
+        );
+        assert!(
+            decoded.contains("Paris"),
+            "TP={tp} greedy answer did not contain Paris: {decoded:?}"
+        );
+        if let Some(ref ref_gen) = tp1_chat_gen {
+            assert_eq!(
+                &generated, ref_gen,
+                "TP={tp} greedy decode diverged from TP=1: {generated:?} vs {ref_gen:?}"
+            );
+        } else {
+            tp1_chat_gen = Some(generated);
+        }
+    }
+}

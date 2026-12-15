@@ -635,6 +635,20 @@ impl QwenGeom {
             Ok(())
         };
 
+        let check_row_cut = |name: &str, r0: usize, r1: usize| -> Result<(), String> {
+            let rec = fitq.get(name)?;
+            let rot_out = match &rec.kind {
+                RecordKind::Plain8 { rot_out, .. } | RecordKind::Packed { rot_out, .. } => *rot_out,
+                _ => return Ok(()),
+            };
+            if rot_out > 1 && (!r0.is_multiple_of(rot_out) || !(r1 - r0).is_multiple_of(rot_out)) {
+                return Err(format!(
+                    "{name}: TP={tp} row cut [{r0}..{r1}] crosses FITQ rot_out={rot_out} boundary"
+                ));
+            }
+            Ok(())
+        };
+
         let p = &self.tensor_prefix;
         let first_gdn = (0..self.n_layers).find(|&l| !self.is_full_attn(l));
         let first_full = (0..self.n_layers).find(|&l| self.is_full_attn(l));
@@ -650,6 +664,10 @@ impl QwenGeom {
                 )?;
             }
             if let Some(l) = first_full {
+                let kv0 = plan.hkv_start * self.head_dim;
+                let kv1 = kv0 + plan.hkv_local * self.head_dim;
+                check_row_cut(&format!("{p}layers.{l}.self_attn.k_proj.weight"), kv0, kv1)?;
+                check_row_cut(&format!("{p}layers.{l}.self_attn.v_proj.weight"), kv0, kv1)?;
                 let o0 = plan.hq_start * self.head_dim;
                 let o1 = o0 + plan.hq_local * self.head_dim;
                 check_col_cut(&format!("{p}layers.{l}.self_attn.o_proj.weight"), o0, o1)?;
