@@ -15,6 +15,7 @@ const HIP_ERROR_PEER_ACCESS_ALREADY_ENABLED: c_int = 704;
 
 pub const P2P_MAX_BLOCKS: usize = 256;
 pub const P2P_CHUNK_ELEMS: usize = P2P_MAX_BLOCKS * 32 * 4;
+pub const P2P_DEFAULT_SPIN: i32 = 80_000_000;
 
 unsafe extern "C" {
     fn hipGetDeviceCount(count: *mut c_int) -> c_int;
@@ -42,6 +43,7 @@ unsafe extern "C" {
     ) -> c_int;
     fn hipMemsetAsync(dst: *mut c_void, value: c_int, size: usize, s: Stream) -> c_int;
     fn hipStreamCreate(s: *mut Stream) -> c_int;
+    fn hipStreamDestroy(s: Stream) -> c_int;
     fn hipStreamSynchronize(s: Stream) -> c_int;
     fn hipEventCreate(e: *mut Event) -> c_int;
     fn hipEventDestroy(e: Event) -> c_int;
@@ -672,6 +674,15 @@ pub fn stream_create() -> Stream {
     s
 }
 
+/// Destroy a HIP stream created by [`stream_create`].
+///
+/// # Safety
+/// `s` must be a live stream from [`stream_create`] with no subsequent submissions or destroys.
+pub unsafe fn stream_destroy(s: Stream) {
+    // SAFETY: caller guarantees `s` is a valid live stream and is not used after this call.
+    unsafe { ck(hipStreamDestroy(s)) };
+}
+
 pub fn event_create() -> Event {
     let mut e = ptr::null_mut();
     unsafe { ck(hipEventCreate(&mut e)) };
@@ -875,9 +886,12 @@ pub unsafe fn copy_peer<T>(
 
 pub struct FinegrainedBuf<T: DeviceScalar> {
     ptr: *mut T,
+    len: usize,
 }
 
 impl<T: DeviceScalar> FinegrainedBuf<T> {
+    /// Allocate fine-grained BAR1-accessible memory on the active device and zero it before
+    /// returning so peer GPUs may immediately write into `ptr()` without racing the zero-fill.
     pub fn zeroed(len: usize, s: Stream) -> Self {
         let bytes = len
             .checked_mul(size_of::<T>())
@@ -894,19 +908,31 @@ impl<T: DeviceScalar> FinegrainedBuf<T> {
         if bytes > 0 {
             // SAFETY: `p` covers `bytes` allocated fine-grained device memory on the active device.
             unsafe { ck(hipMemsetAsync(p, 0, bytes, s)) };
+            sync(s);
         }
-        Self { ptr: p.cast::<T>() }
+        Self {
+            ptr: p.cast::<T>(),
+            len,
+        }
     }
 
     pub fn ptr(&self) -> *mut T {
         self.ptr
+    }
+
+    pub fn zero(&self, s: Stream) {
+        let bytes = self.len * size_of::<T>();
+        if bytes > 0 {
+            // SAFETY: `self.ptr` covers `bytes` of fine-grained memory live for `self`'s lifetime.
+            unsafe { ck(hipMemsetAsync(self.ptr.cast::<c_void>(), 0, bytes, s)) };
+        }
     }
 }
 
 impl<T: DeviceScalar> Drop for FinegrainedBuf<T> {
     fn drop(&mut self) {
         // SAFETY: `self.ptr` was allocated by `hipExtMallocWithFlags` and is freed once on drop.
-        unsafe { hipFree(self.ptr.cast::<c_void>()) };
+        unsafe { ck(hipFree(self.ptr.cast::<c_void>())) };
     }
 }
 
@@ -1048,7 +1074,12 @@ mod tests {
                 }
             }
 
+            let tp_i32 = i32::try_from(tp).unwrap();
+            let n_i32 = i32::try_from(n).unwrap();
+            let b_i32 = i32::try_from(b).unwrap();
+            let h_i32 = i32::try_from(h).unwrap();
             for (i, r) in ranks.iter().enumerate() {
+                let rank_i32 = i32::try_from(i).unwrap();
                 set_device(r.dev);
                 // SAFETY: peer BAR1 scratch/flag pointers are valid for `ranks`' lifetime and
                 // `enable_peer_mesh` verified peer access across `devs`.
@@ -1066,10 +1097,10 @@ mod tests {
                             r.peer_flags[0],
                             r.peer_scratch[1],
                             r.peer_flags[1],
-                            n as i32,
-                            i as i32,
-                            tp as i32,
-                            0,
+                            n_i32,
+                            rank_i32,
+                            tp_i32,
+                            P2P_DEFAULT_SPIN,
                             r.err.ptr(),
                         ),
                         1 => fk_p2p_allreduce_hc_inject(
@@ -1084,11 +1115,11 @@ mod tests {
                             r.peer_flags[0],
                             r.peer_scratch[1],
                             r.peer_flags[1],
-                            b as i32,
-                            h as i32,
-                            i as i32,
-                            tp as i32,
-                            0,
+                            b_i32,
+                            h_i32,
+                            rank_i32,
+                            tp_i32,
+                            P2P_DEFAULT_SPIN,
                             r.err.ptr(),
                         ),
                         _ => fk_p2p_allreduce(
@@ -1103,10 +1134,10 @@ mod tests {
                             r.peer_flags[0],
                             r.peer_scratch[1],
                             r.peer_flags[1],
-                            n as i32,
-                            i as i32,
-                            tp as i32,
-                            0,
+                            n_i32,
+                            rank_i32,
+                            tp_i32,
+                            P2P_DEFAULT_SPIN,
                             r.err.ptr(),
                         ),
                     }
@@ -1201,6 +1232,14 @@ mod tests {
                 r.dev
             );
         }
+
+        let streams: Vec<(usize, Stream)> = ranks.iter().map(|r| (r.dev, r.s)).collect();
+        drop(ranks);
+        for (dev, s) in streams {
+            set_device(dev);
+            // SAFETY: all rank streams were synced above and `ranks` buffers are already dropped.
+            unsafe { stream_destroy(s) };
+        }
     }
 
     #[test]
@@ -1226,46 +1265,59 @@ mod tests {
         }
         set_device(0);
         let s = stream_create();
-        let max_elems = 2048;
-        let own = DevBuf::<f32>::zeroed(max_elems, s);
-        let out = DevBuf::<f32>::zeroed(max_elems, s);
-        let my_scratch = FinegrainedBuf::<f32>::zeroed(p2p_scratch_len(2), s);
-        let my_flags = FinegrainedBuf::<u64>::zeroed(p2p_flags_len(2), s);
-        let peer_scratch = FinegrainedBuf::<f32>::zeroed(p2p_scratch_len(2), s);
-        let peer_flags = FinegrainedBuf::<u64>::zeroed(p2p_flags_len(2), s);
-        let seq_ctrs = DevBuf::<u32>::zeroed(P2P_MAX_BLOCKS, s);
-        let err = DevBuf::<i32>::zeroed(1, s);
-        sync(s);
+        {
+            let max_elems = 2048usize;
+            let own = DevBuf::<f32>::zeroed(max_elems, s);
+            let out = DevBuf::<f32>::zeroed(max_elems, s);
+            let my_scratch = FinegrainedBuf::<f32>::zeroed(p2p_scratch_len(2), s);
+            let my_flags = FinegrainedBuf::<u64>::zeroed(p2p_flags_len(2), s);
+            let peer_scratch = FinegrainedBuf::<f32>::zeroed(p2p_scratch_len(2), s);
+            let peer_flags = FinegrainedBuf::<u64>::zeroed(p2p_flags_len(2), s);
+            let seq_ctrs = DevBuf::<u32>::zeroed(P2P_MAX_BLOCKS, s);
+            let err = DevBuf::<i32>::zeroed(1, s);
+            sync(s);
 
-        // SAFETY: all allocations live on device 0 until `sync(s)` below; peer never signals.
-        unsafe {
-            fk_p2p_allreduce(
-                s,
-                own.ptr(),
-                ptr::null(),
-                out.ptr(),
-                my_scratch.ptr(),
-                my_flags.ptr(),
-                seq_ctrs.ptr(),
-                peer_scratch.ptr(),
-                peer_flags.ptr(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                max_elems as i32,
-                0,
-                2,
-                500,
-                err.ptr(),
+            // SAFETY: all allocations live on device 0 until `sync(s)` below; peer never signals.
+            unsafe {
+                fk_p2p_allreduce(
+                    s,
+                    own.ptr(),
+                    ptr::null(),
+                    out.ptr(),
+                    my_scratch.ptr(),
+                    my_flags.ptr(),
+                    seq_ctrs.ptr(),
+                    peer_scratch.ptr(),
+                    peer_flags.ptr(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    i32::try_from(max_elems).unwrap(),
+                    0,
+                    2,
+                    500,
+                    err.ptr(),
+                );
+            }
+
+            let mut got_err = [0i32; 1];
+            // SAFETY: `got_err` remains live until `sync(s)`.
+            unsafe { err.download(&mut got_err, s) };
+            sync(s);
+            assert_eq!(
+                got_err[0], 1,
+                "missing peer should trigger timeout error flag"
             );
-        }
 
-        let mut got_err = [0i32; 1];
-        // SAFETY: `got_err` remains live until `sync(s)`.
-        unsafe { err.download(&mut got_err, s) };
-        sync(s);
-        assert_eq!(
-            got_err[0], 1,
-            "missing peer should trigger timeout error flag"
-        );
+            peer_flags.zero(s);
+            my_flags.zero(s);
+            seq_ctrs.zero(s);
+            err.zero(s);
+            // SAFETY: `got_err` remains live until `sync(s)`.
+            unsafe { err.download(&mut got_err, s) };
+            sync(s);
+            assert_eq!(got_err[0], 0, "error flag should clear after reset");
+        }
+        // SAFETY: `s` was synced above and all device allocations using it have dropped.
+        unsafe { stream_destroy(s) };
     }
 }

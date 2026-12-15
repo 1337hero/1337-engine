@@ -3,6 +3,8 @@
 
 #include <hip/hip_runtime.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <math.h>
 #include <string.h>
 
@@ -2213,16 +2215,16 @@ __global__ __launch_bounds__(32) void k_fitq_p2p_allreduce(
     uint32_t exp1 = 0u;
     if (lane == 0) {
         const uint64_t msg = ((uint64_t) blk_send << 32) | (uint64_t) seq;
-        __hip_atomic_store(&peer0_flags[my_msg_off], msg, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        __hip_atomic_store(&peer0_flags[my_msg_off], msg, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
         if (TP == 3) {
-            __hip_atomic_store(&peer1_flags[my_msg_off], msg, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            __hip_atomic_store(&peer1_flags[my_msg_off], msg, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
         }
 
         const int p0_fidx = (slot * TP + peer_r0) * P2P_MAX_BLOCKS + blk;
         int spins = 0;
         uint64_t got0 = 0;
         for (;;) {
-            got0 = __hip_atomic_load(&my_flags[p0_fidx], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            got0 = __hip_atomic_load(&my_flags[p0_fidx], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
             if ((uint32_t) got0 == seq) break;
             if (++spins >= spin_limit) { timeout = 1; atomicExch(err, 1); break; }
             __builtin_amdgcn_s_sleep(1);
@@ -2234,7 +2236,7 @@ __global__ __launch_bounds__(32) void k_fitq_p2p_allreduce(
             spins = 0;
             uint64_t got1 = 0;
             for (;;) {
-                got1 = __hip_atomic_load(&my_flags[p1_fidx], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+                got1 = __hip_atomic_load(&my_flags[p1_fidx], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
                 if ((uint32_t) got1 == seq) break;
                 if (++spins >= spin_limit) { timeout = 1; atomicExch(err, 1); break; }
                 __builtin_amdgcn_s_sleep(1);
@@ -3138,6 +3140,11 @@ void fk_p2p_allreduce(hipStream_t s, const float * own_in, const float * residua
                       float * peer1_scratch, uint64_t * peer1_flags,
                       int n_elems, int my_rank, int tp, int spin_limit, int * err) {
     if (n_elems <= 0) return;
+    if ((n_elems & 3) != 0 || tp < 1 || tp > 3 || my_rank < 0 || my_rank >= tp) {
+        fprintf(stderr, "fk_p2p_allreduce invalid args: n_elems=%d my_rank=%d tp=%d\n",
+                n_elems, my_rank, tp);
+        abort();
+    }
     if (tp == 1) {
         if (residual_in == nullptr && out == own_in) return;
         const int n_vec = n_elems >> 2;
@@ -3157,7 +3164,7 @@ void fk_p2p_allreduce(hipStream_t s, const float * own_in, const float * residua
                                own_in + off, res, out + off, nullptr, my_scratch, my_flags, seq_ctrs,
                                peer0_scratch, peer0_flags, nullptr, nullptr,
                                n_vec, 0, my_rank, cap, err);
-        } else if (tp == 3) {
+        } else {
             hipLaunchKernelGGL((k_fitq_p2p_allreduce<3, false>), dim3(blks), dim3(P2P_THREADS), 0, s,
                                own_in + off, res, out + off, nullptr, my_scratch, my_flags, seq_ctrs,
                                peer0_scratch, peer0_flags, peer1_scratch, peer1_flags,
@@ -3176,6 +3183,12 @@ void fk_p2p_allreduce_hc_inject(hipStream_t s, const float * own_in, float * hid
                                 float * peer1_scratch, uint64_t * peer1_flags,
                                 int B, int hidden_dim, int my_rank, int tp, int spin_limit, int * err) {
     if (B <= 0 || hidden_dim <= 0) return;
+    if ((hidden_dim & 3) != 0 || hidden_dim < 4 || hidden_dim > P2P_CHUNK_ELEMS
+        || tp < 1 || tp > 3 || my_rank < 0 || my_rank >= tp) {
+        fprintf(stderr, "fk_p2p_allreduce_hc_inject invalid args: B=%d hidden_dim=%d my_rank=%d tp=%d\n",
+                B, hidden_dim, my_rank, tp);
+        abort();
+    }
     const int hidden_vec = hidden_dim >> 2;
     if (tp == 1) {
         const int n_vec = B * hidden_vec;
@@ -3198,7 +3211,7 @@ void fk_p2p_allreduce_hc_inject(hipStream_t s, const float * own_in, float * hid
                                own_off, nullptr, h4_off, inj_off, my_scratch, my_flags, seq_ctrs,
                                peer0_scratch, peer0_flags, nullptr, nullptr,
                                n_vec, hidden_vec, my_rank, cap, err);
-        } else if (tp == 3) {
+        } else {
             hipLaunchKernelGGL((k_fitq_p2p_allreduce<3, true>), dim3(blks), dim3(P2P_THREADS), 0, s,
                                own_off, nullptr, h4_off, inj_off, my_scratch, my_flags, seq_ctrs,
                                peer0_scratch, peer0_flags, peer1_scratch, peer1_flags,
