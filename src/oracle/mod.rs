@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::chat::ChatTemplate;
 use crate::fitq::Fitq;
-use crate::qwen4::{IDX_BUDGET, IDX_DIM, N_LAYERS, VOCAB, is_qsa_layer};
+use crate::qwen::{IDX_BUDGET, IDX_DIM, N_LAYERS, VOCAB, is_qsa_layer};
 use crate::tokenizer::Tokenizer;
 
 use forward::{IDX_BUDGET_GROUPS, IDX_GROUP, Perturb, Tap, forward};
