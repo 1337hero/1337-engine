@@ -5,6 +5,42 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError};
 use std::time::Instant;
 
 use crate::engine::{Engine, RowOut};
+
+#[derive(Default, Clone, Copy)]
+pub struct StepTiming {
+    pub steps: u64,
+    pub rows: u64,
+    pub draft_s: f64,
+    pub verify_s: f64,
+}
+
+impl StepTiming {
+    pub fn add(&mut self, rows: usize, draft_s: f64, verify_s: f64) {
+        self.steps += 1;
+        self.rows += rows as u64;
+        self.draft_s += draft_s;
+        self.verify_s += verify_s;
+    }
+
+    pub fn report(&self, drafted: usize, accepted: usize, tokens: usize, decode_s: f64) {
+        let s = self.steps.max(1) as f64;
+        eprintln!(
+            "[step] {:.0} steps  rows/step {:.2}  draft {:.0} us/step  verify {:.0} us/step  \
+             accept {:.2}/{:.2} ({:.1}%)  tok/step {:.2}  {} tok in {:.0} ms = {:.1} tok/s",
+            s,
+            self.rows as f64 / s,
+            self.draft_s * 1e6 / s,
+            self.verify_s * 1e6 / s,
+            accepted as f64 / s,
+            drafted as f64 / s,
+            100.0 * accepted as f64 / drafted.max(1) as f64,
+            (accepted + self.steps as usize) as f64 / s,
+            tokens,
+            decode_s * 1e3,
+            tokens as f64 / decode_s.max(1e-9),
+        );
+    }
+}
 use crate::hip::BMAX;
 use crate::sampler::{Rng, SampleParams, TokenLogprob, sample, token_logprob};
 use crate::tokenizer::Tokenizer;
@@ -58,6 +94,7 @@ struct Active {
     t_first: Option<Instant>,
     drafted: usize,
     accepted: usize,
+    timing: StepTiming,
 }
 
 #[derive(Default)]
@@ -190,6 +227,7 @@ impl Driver {
             t_first: None,
             drafted: 0,
             accepted: 0,
+            timing: StepTiming::default(),
         });
     }
 
@@ -268,11 +306,13 @@ impl Driver {
             .iter()
             .map(|&i| (i, self.slots[i].active.as_ref().unwrap().last.unwrap()))
             .collect();
+        let td = Instant::now();
         let drafts = if n_draft > 0 {
             self.eng.draft(&lasts, n_draft)
         } else {
             vec![Vec::new(); slots.len()]
         };
+        let draft_s = td.elapsed().as_secs_f64();
         let rows: Vec<Vec<u32>> = lasts
             .iter()
             .zip(&drafts)
@@ -283,11 +323,14 @@ impl Driver {
             .zip(&rows)
             .map(|(&i, r)| (i, r.as_slice(), false))
             .collect();
+        let tv = Instant::now();
         let out = self.eng.step(&groups);
+        let verify_s = tv.elapsed().as_secs_f64();
 
         let mut row0 = 0;
         for ((&i, r), d) in slots.iter().zip(&rows).zip(&drafts) {
             let a = self.slots[i].active.as_mut().unwrap();
+            a.timing.add(r.len(), draft_s, verify_s);
             // Row j's target token is the model's own choice given the accepted prefix; a draft
             // survives only if it equals that choice, so the output never depends on the drafter.
             let mut toks = Vec::new();
@@ -422,13 +465,17 @@ impl Driver {
             }
         }
         let t_first = a.t_first.unwrap_or_else(Instant::now);
+        let decode_s = t_first.elapsed().as_secs_f64();
+        if std::env::var_os("FCL_STEP_STATS").is_some() {
+            a.timing.report(a.drafted, a.accepted, a.n_gen, decode_s);
+        }
         let _ = a.job.tx.send(Event::Done(Done {
             finish_reason: reason,
             prompt_tokens: a.job.prompt.len(),
             cached_tokens: a.cached_tokens,
             completion_tokens: a.n_gen,
             prefill_s: (t_first - a.t0).as_secs_f64(),
-            decode_s: t_first.elapsed().as_secs_f64(),
+            decode_s,
             drafted: a.drafted,
             accepted: a.accepted,
         }));

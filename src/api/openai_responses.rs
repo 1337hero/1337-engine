@@ -21,7 +21,7 @@ use super::toolcall::{ToolCall, ToolCallParser};
 pub fn parse_request(
     req: &Value,
     template: &ChatTemplate,
-    _tok: &Tokenizer,
+    tok: &Tokenizer,
     default_kwargs: &Map<String, Value>,
     defaults: &SampleParams,
 ) -> Result<GenRequest, String> {
@@ -42,10 +42,8 @@ pub fn parse_request(
     let kwargs = merge_kwargs(default_kwargs, req.get("chat_template_kwargs"));
 
     let prompt_text = template.render(&messages, tools.as_ref(), &kwargs)?;
-    let thinking = kwargs
-        .get("enable_thinking")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let prompt_ids = Some(template.encode(tok, &messages, tools.as_ref(), &kwargs)?);
+    let thinking = template.thinking_enabled(&kwargs);
 
     let sampling = extract_sampling(req, defaults);
 
@@ -66,7 +64,7 @@ pub fn parse_request(
 
     Ok(GenRequest {
         prompt_text,
-        prompt_ids: None,
+        prompt_ids,
         max_tokens,
         sampling,
         stop,
