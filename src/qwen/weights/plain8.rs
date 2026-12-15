@@ -43,6 +43,13 @@ fn validate_quant_rot(
     if rot_out == 128 && !has_out_signs {
         return Err(format!("{name}: rot_out=128 requires out_signs"));
     }
+    // out_signs carries one u32 per 32 rows and the kernel reads `out_signs[r >> 5]`,
+    // so a row count that is not a multiple of 32 leaves the last group unmapped.
+    if has_out_signs && !rows.is_multiple_of(32) {
+        return Err(format!(
+            "{name}: rows={rows} is not a multiple of 32 for out_signs"
+        ));
+    }
     Ok(())
 }
 
@@ -72,6 +79,27 @@ fn code_is_t6(name: &str, code: CodeType) -> Result<bool, String> {
             other
         )),
     }
+}
+
+/// Row-cut alignment a quantized projection can survive. The out_signs table
+/// indexes 32-row groups, and `fk_had_out128` rotates 128-row groups, so a cut
+/// that is not a multiple of `rot_out` would rotate rows the source tensor
+/// never grouped together.
+fn row_cut_align(rot_out: usize, has_out_signs: bool) -> usize {
+    if rot_out > 1 {
+        rot_out.max(32)
+    } else if has_out_signs {
+        32
+    } else {
+        16
+    }
+}
+
+/// `rows` comes from the file, so the derived span lengths are computed checked:
+/// a wrapping product would let `expect_len` pass against a short span.
+fn span_len(name: &str, what: &str, rows: usize, per_row: usize) -> Result<usize, String> {
+    rows.checked_mul(per_row)
+        .ok_or_else(|| format!("{name}: {what} length overflows"))
 }
 
 fn validate_row_ranges(
@@ -202,10 +230,20 @@ pub(super) fn load_plain8_full(
     else {
         return Err(format!("{name}: expected plain8"));
     };
-    expect_len(u8_part, rows * cols, name, "u8 body")?;
-    expect_len(s_row, rows * 2, name, "s_row")?;
+    expect_len(
+        u8_part,
+        span_len(name, "u8 body", rows, cols)?,
+        name,
+        "u8 body",
+    )?;
+    expect_len(s_row, span_len(name, "s_row", rows, 2)?, name, "s_row")?;
     if let Some(sp) = out_signs {
-        expect_len(sp, (rows / 32) * 4, name, "out_signs")?;
+        expect_len(
+            sp,
+            span_len(name, "out_signs", rows / 32, 4)?,
+            name,
+            "out_signs",
+        )?;
     }
     let u8_raw = fq.read_span(*u8_part).map_err(|e| format!("{name}: {e}"))?;
     let u8_up = if tiled {
@@ -262,12 +300,27 @@ pub(super) fn load_plain8_rows(
     else {
         return Err(format!("{name}: expected plain8"));
     };
-    expect_len(u8_part, full_rows * cols, name, "u8 body")?;
-    expect_len(s_row, full_rows * 2, name, "s_row")?;
+    expect_len(
+        u8_part,
+        span_len(name, "u8 body", full_rows, cols)?,
+        name,
+        "u8 body",
+    )?;
+    expect_len(s_row, span_len(name, "s_row", full_rows, 2)?, name, "s_row")?;
     if let Some(sp) = out_signs {
-        expect_len(sp, (full_rows / 32) * 4, name, "out_signs")?;
+        expect_len(
+            sp,
+            span_len(name, "out_signs", full_rows / 32, 4)?,
+            name,
+            "out_signs",
+        )?;
     }
-    let total_rows: usize = row_ranges.iter().map(|(a, b)| b - a).sum();
+    let total_rows = validate_row_ranges(
+        name,
+        row_ranges,
+        full_rows,
+        row_cut_align(*rot_out, out_signs.is_some()),
+    )?;
     let mut u8_sub = Vec::with_capacity(total_rows * cols);
     let mut sr_sub = Vec::with_capacity(total_rows);
     let sr_all = read_span_u16(fq, *s_row, name)?;
@@ -287,11 +340,6 @@ pub(super) fn load_plain8_rows(
         u8_sub.extend_from_slice(&chunk);
         sr_sub.extend_from_slice(slice(&sr_all, r0..r1, name, "s_row rows")?);
         if let (Some(all), Some(dst)) = (&os_all, &mut os_sub) {
-            if !r0.is_multiple_of(32) || !r1.is_multiple_of(32) {
-                return Err(format!(
-                    "{name}: row cut [{r0}..{r1}] not 32-aligned for out_signs"
-                ));
-            }
             dst.extend_from_slice(slice(all, r0 / 32..r1 / 32, name, "out_signs rows")?);
         }
     }
@@ -352,10 +400,20 @@ pub(super) fn load_plain8_cols(
             "{name}: column cut [{col0}..{col1}] crosses rot_in={rot_in}"
         ));
     }
-    expect_len(u8_part, rows * cols, name, "u8 body")?;
-    expect_len(s_row, rows * 2, name, "s_row")?;
+    expect_len(
+        u8_part,
+        span_len(name, "u8 body", rows, cols)?,
+        name,
+        "u8 body",
+    )?;
+    expect_len(s_row, span_len(name, "s_row", rows, 2)?, name, "s_row")?;
     if let Some(sp) = out_signs {
-        expect_len(sp, (rows / 32) * 4, name, "out_signs")?;
+        expect_len(
+            sp,
+            span_len(name, "out_signs", rows / 32, 4)?,
+            name,
+            "out_signs",
+        )?;
     }
     let u8_all = fq.read_span(*u8_part).map_err(|e| format!("{name}: {e}"))?;
     let mut u8_sub = Vec::with_capacity(rows * sub_cols);
@@ -462,15 +520,24 @@ pub(super) fn load_plain8_concat_rows(
         expect_len(u8_part, u8_bytes, name, "u8 body")?;
         expect_len(s_row, sr_bytes, name, "s_row")?;
         if let Some(sp) = out_signs {
-            expect_len(sp, (full_rows / 32) * 4, name, "out_signs")?;
+            expect_len(
+                sp,
+                span_len(name, "out_signs", full_rows / 32, 4)?,
+                name,
+                "out_signs",
+            )?;
         }
         let sr_all = read_span_u16(fq, *s_row, name)?;
         let os_all = match out_signs {
             Some(sp) => Some(read_span_u32(fq, *sp, name)?),
             None => None,
         };
-        let row_align = if out_signs.is_some() { 32 } else { 16 };
-        let sub_rows = validate_row_ranges(name, ranges, full_rows, row_align)?;
+        let sub_rows = validate_row_ranges(
+            name,
+            ranges,
+            full_rows,
+            row_cut_align(*ro, out_signs.is_some()),
+        )?;
         for &(r0, r1) in ranges {
             let byte_off = r0
                 .checked_mul(cols)
@@ -547,8 +614,12 @@ fn load_packed_rows(
         return Err(format!("{name}: expected packed"));
     };
     let is_t6 = code_is_t6(name, *code)?;
-    let row_align = if out_signs.is_some() { 32 } else { 16 };
-    let total_rows = validate_row_ranges(name, row_ranges, full_rows, row_align)?;
+    let total_rows = validate_row_ranges(
+        name,
+        row_ranges,
+        full_rows,
+        row_cut_align(*rot_out, out_signs.is_some()),
+    )?;
     validate_quant_rot(
         name,
         total_rows,
@@ -557,9 +628,14 @@ fn load_packed_rows(
         *rot_out,
         out_signs.is_some(),
     )?;
-    expect_len(s_row, full_rows * 2, name, "s_row")?;
+    expect_len(s_row, span_len(name, "s_row", full_rows, 2)?, name, "s_row")?;
     if let Some(sp) = out_signs {
-        expect_len(sp, (full_rows / 32) * 4, name, "out_signs")?;
+        expect_len(
+            sp,
+            span_len(name, "out_signs", full_rows / 32, 4)?,
+            name,
+            "out_signs",
+        )?;
     }
     let st_all = read_span_u32(fq, *streams, name)?;
     let st_sub = packed_streams_row_slice(&st_all, full_rows, cols, code.w, row_ranges, name)?;
@@ -643,9 +719,14 @@ fn load_packed_cols(
         ));
     }
     validate_quant_rot(name, rows, sub_cols, *rot_in, *rot_out, out_signs.is_some())?;
-    expect_len(s_row, rows * 2, name, "s_row")?;
+    expect_len(s_row, span_len(name, "s_row", rows, 2)?, name, "s_row")?;
     if let Some(sp) = out_signs {
-        expect_len(sp, (rows / 32) * 4, name, "out_signs")?;
+        expect_len(
+            sp,
+            span_len(name, "out_signs", rows / 32, 4)?,
+            name,
+            "out_signs",
+        )?;
     }
     let st_all = read_span_u32(fq, *streams, name)?;
     let st_sub = packed_streams_col_slice(&st_all, rows, cols, code.w, col0, col1, name)?;
@@ -735,12 +816,21 @@ fn load_packed_concat_rows(
                 "{name}: concat needs {cols} columns, record has {full_cols}"
             ));
         }
-        expect_len(s_row, full_rows * 2, name, "s_row")?;
+        expect_len(s_row, span_len(name, "s_row", full_rows, 2)?, name, "s_row")?;
         if let Some(sp) = out_signs {
-            expect_len(sp, (full_rows / 32) * 4, name, "out_signs")?;
+            expect_len(
+                sp,
+                span_len(name, "out_signs", full_rows / 32, 4)?,
+                name,
+                "out_signs",
+            )?;
         }
-        let row_align = if out_signs.is_some() { 32 } else { 16 };
-        let sub_rows = validate_row_ranges(name, ranges, full_rows, row_align)?;
+        let sub_rows = validate_row_ranges(
+            name,
+            ranges,
+            full_rows,
+            row_cut_align(*ro, out_signs.is_some()),
+        )?;
         let st_all = read_span_u32(fq, *streams, name)?;
         st_cat.extend_from_slice(&packed_streams_row_slice(
             &st_all, full_rows, cols, code.w, ranges, name,
@@ -1093,11 +1183,35 @@ mod tests {
     }
 
     #[test]
+    fn row_cut_align_covers_the_rotation_group() {
+        // out_signs indexes 32-row groups, but fk_had_out128 rotates 128-row groups,
+        // so a rot_out=128 tensor needs 128-aligned cuts, not 32.
+        assert_eq!(row_cut_align(128, true), 128);
+        assert_eq!(row_cut_align(128, false), 128);
+        assert_eq!(row_cut_align(1, true), 32);
+        assert_eq!(row_cut_align(1, false), 16);
+
+        // A 32-aligned cut that is not 128-aligned is rejected for rot_out=128...
+        assert!(validate_row_ranges("rot", &[(32, 160)], 512, row_cut_align(128, true)).is_err());
+        // ...but accepted for an unrotated tensor.
+        assert!(validate_row_ranges("flat", &[(32, 160)], 512, row_cut_align(1, true)).is_ok());
+        assert!(validate_row_ranges("ok", &[(128, 256)], 512, row_cut_align(128, true)).is_ok());
+    }
+
+    #[test]
+    fn span_len_reports_overflow_instead_of_wrapping() {
+        assert_eq!(span_len("ok", "s_row", 128, 2).unwrap(), 256);
+        assert!(span_len("huge", "s_row", usize::MAX / 2 + 1, 2).is_err());
+    }
+
+    #[test]
     fn validate_quant_rot_rejects_bad_params() {
         assert!(validate_quant_rot("ok", 128, 5120, 1024, 128, true).is_ok());
         assert!(validate_quant_rot("onesided", 128, 5120, 1024, 1, false).is_ok());
         assert!(validate_quant_rot("no_os", 128, 5120, 1024, 128, false).is_err());
         assert!(validate_quant_rot("bad_rot_in", 128, 5120, 2048, 128, true).is_err());
         assert!(validate_quant_rot("huge_unrot", 128, 17408, 1, 1, false).is_err());
+        assert!(validate_quant_rot("os_unaligned", 48, 5120, 1024, 1, true).is_err());
+        assert!(validate_quant_rot("os_aligned", 64, 5120, 1024, 1, true).is_ok());
     }
 }
