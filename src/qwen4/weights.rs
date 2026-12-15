@@ -69,6 +69,10 @@ pub struct QsaWeights {
     pub q_norm: DevBuf<u16>,  // [256] BF16
     pub k_norm: DevBuf<u16>,  // [256] BF16
     pub o_proj: Plain8Dev,    // [2048, 2048] local col-shard
+    // Sparse indexer (replicated on every rank: [640, 2048] qk proj + [128] norms).
+    pub idx_qk_proj: DevBuf<u16>, // [640, 2048] BF16
+    pub idx_q_norm: DevBuf<u16>,  // [128] BF16
+    pub idx_k_norm: DevBuf<u16>,  // [128] BF16
 }
 
 pub enum AttnWeights {
@@ -664,6 +668,9 @@ fn load_qsa(
         q_norm: upload_bf16(fq, &format!("{p}q_norm.weight"), s)?,
         k_norm: upload_bf16(fq, &format!("{p}k_norm.weight"), s)?,
         o_proj: load_plain8_cols(fq, &format!("{p}o_proj.weight"), o0, o1, true, s)?,
+        idx_qk_proj: upload_bf16(fq, &format!("{p}indexer.index_qk_proj.weight"), s)?,
+        idx_q_norm: upload_bf16(fq, &format!("{p}indexer.q_layernorm.weight"), s)?,
+        idx_k_norm: upload_bf16(fq, &format!("{p}indexer.k_layernorm.weight"), s)?,
     })
 }
 

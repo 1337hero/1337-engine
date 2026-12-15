@@ -12,8 +12,9 @@ use crate::qwen4::weights::{
     AttnWeights, HcWeights, Plain8Dev, Qwen4RankWeights, load_all_ranks, load_ple_hash_meta,
 };
 use crate::qwen4::{
-    EOS_ID, EPS, GDN_D, GDN_HK, GDN_HV, HC_DIM, HC_RANK, HIDDEN, MOE_INTER, N_EXPERTS, N_LAYERS,
-    PLE_HEADS, PLE_SHARD_ROWS, PleHasher, QSA_D, QSA_HKV, SHARED_INTER, TOP_K, VOCAB, is_qsa_layer,
+    EOS_ID, EPS, GDN_D, GDN_HK, GDN_HV, HC_DIM, HC_RANK, HIDDEN, IDX_BUDGET, IDX_DIM, IDX_GROUP,
+    IDX_HEADS, IDX_NGROUPS, IDX_QK_OUT, MOE_INTER, N_EXPERTS, N_LAYERS, PLE_HEADS, PLE_SHARD_ROWS,
+    PleHasher, QSA_D, QSA_HKV, QSA_HQ, SHARED_INTER, TOP_K, VOCAB, is_qsa_layer,
 };
 use crate::sched::{RowOut, ServeBackend};
 
@@ -31,11 +32,14 @@ struct RankState {
     s: Stream,
     w: Qwen4RankWeights,
     // Recurrent + KV states (single sequence for Stage 2; slot-indexed in Stage 3)
-    ple_conv_state: DevBuf<f32>,       // [9 * 8192]
-    gdn_conv_states: Vec<DevBuf<f32>>, // per GDN layer: [3 * 4096]
-    gdn_states: Vec<DevBuf<f32>>,      // per GDN layer: [16 * 128 * 128]
-    qsa_kc: Vec<DevBuf<u16>>,          // per QSA layer: [max_ctx * 1 * 256] fp16
-    qsa_vc: Vec<DevBuf<u16>>,          // per QSA layer: [max_ctx * 1 * 256] fp16
+    ple_conv_state: DevBuf<f32>,             // [9 * 8192]
+    gdn_conv_states: Vec<DevBuf<f32>>,       // per GDN layer: [3 * 4096]
+    gdn_states: Vec<DevBuf<f32>>,            // per GDN layer: [16 * 128 * 128]
+    qsa_kc: Vec<DevBuf<u16>>,                // per QSA layer: [max_ctx * 1 * 256] fp16
+    qsa_vc: Vec<DevBuf<u16>>,                // per QSA layer: [max_ctx * 1 * 256] fp16
+    idx_kc: Vec<DevBuf<u16>>, // per QSA layer: [max_groups * 128] fp16 compressed indexer keys
+    idx_k_tail: Vec<DevBuf<f32>>, // per QSA layer: [4 * 128] fp32 partial-group accumulator
+    verify_idx_tail_steps: Vec<DevBuf<f32>>, // per QSA layer: [DF2_BLOCK * 4 * 128] verify snapshots
     // Scratch buffers (sized for MAX_BATCH)
     tok_buf: DevBuf<i32>,
     ple_row_ids: DevBuf<i64>,
@@ -53,14 +57,24 @@ struct RankState {
     ple_gv: DevBuf<f32>,    // [B, 8192]
     ple_gvn: DevBuf<f32>,   // [B, 8192]
     // Attention scratch
-    qkv_in: DevBuf<f32>,    // [B, 6144] (GDN fused qkv+z or QSA qg)
-    qkv_out: DevBuf<f32>,   // [B, 4096] (GDN conv out)
-    q_rot: DevBuf<f32>,     // [B, 2048] (QSA q_rot)
-    ab_buf: DevBuf<f32>,    // [B, 32] (GDN fused a+b)
-    kv_buf: DevBuf<f32>,    // [B, 512] (QSA fused k+v)
-    attn_core: DevBuf<f32>, // [B, 2048]
-    own_out: DevBuf<f32>,   // [B, 2048]
-    peer_out: DevBuf<f32>,  // [B, 2048]
+    qkv_in: DevBuf<f32>,         // [B, 6144] (GDN fused qkv+z or QSA qg)
+    qkv_out: DevBuf<f32>,        // [B, 4096] (GDN conv out)
+    q_rot: DevBuf<f32>,          // [B, 2048] (QSA q_rot)
+    ab_buf: DevBuf<f32>,         // [B, 32] (GDN fused a+b)
+    kv_buf: DevBuf<f32>,         // [B, 512] (QSA fused k+v)
+    idx_qk: DevBuf<f32>,         // [B, 640] indexer qk GEMM out
+    idx_q: DevBuf<f32>,          // [B, 4 * 128] normed + roped indexer queries
+    idx_k_raw: DevBuf<f32>,      // [B, 128] raw indexer keys
+    idx_scores: DevBuf<f32>,     // [B, idx_score_stride] group scores (stride = max_ctx/4)
+    idx_sel: Vec<DevBuf<i32>>,   // per QSA layer: [B, IDX_NGROUPS] selected group ids (-1 padded)
+    idx_sel_n: Vec<DevBuf<i32>>, // per QSA layer: [B] selected group count per row
+    idx_pm: DevBuf<f32>,         // [B * hq_local * 8] split-K softmax maxes
+    idx_pl: DevBuf<f32>,         // [B * hq_local * 8] split-K softmax sums
+    idx_pacc: DevBuf<f32>,       // [B * hq_local * 8 * 256] split-K accumulators
+    idx_score_stride: usize,     // max_ctx/4: scores row stride (all complete groups)
+    attn_core: DevBuf<f32>,      // [B, 2048]
+    own_out: DevBuf<f32>,        // [B, 2048]
+    peer_out: DevBuf<f32>,       // [B, 2048]
     // Quantization scratch (for K up to 8192 -> 256 blocks, xs = MAX_BATCH * TOP_K = 512)
     xq: DevBuf<i8>,
     xd: DevBuf<f32>,
@@ -130,11 +144,22 @@ impl Qwen4Engine {
             let mut verify_gdn_states = Vec::new();
             let mut qsa_kc = Vec::new();
             let mut qsa_vc = Vec::new();
+            let mut idx_kc = Vec::new();
+            let mut idx_k_tail = Vec::new();
+            let mut verify_idx_tail_steps = Vec::new();
+            let mut idx_sel = Vec::new();
+            let mut idx_sel_n = Vec::new();
+            let max_groups = max_ctx.div_ceil(IDX_GROUP);
             for l in 0..N_LAYERS {
                 if is_qsa_layer(l) {
                     let hkv = QSA_HKV / 2;
                     qsa_kc.push(DevBuf::zeroed(max_ctx * hkv * QSA_D, s));
                     qsa_vc.push(DevBuf::zeroed(max_ctx * hkv * QSA_D, s));
+                    idx_kc.push(DevBuf::zeroed(max_groups * IDX_DIM, s));
+                    idx_k_tail.push(DevBuf::zeroed(IDX_GROUP * IDX_DIM, s));
+                    verify_idx_tail_steps.push(DevBuf::new(DF2_BLOCK * IDX_GROUP * IDX_DIM));
+                    idx_sel.push(DevBuf::new(MAX_BATCH * IDX_NGROUPS));
+                    idx_sel_n.push(DevBuf::new(MAX_BATCH));
                 } else {
                     let conv_dim = (2 * (GDN_HK / 2) + (GDN_HV / 2)) * GDN_D;
                     gdn_conv_states.push(DevBuf::zeroed(3 * conv_dim, s));
@@ -153,6 +178,9 @@ impl Qwen4Engine {
                 gdn_states,
                 qsa_kc,
                 qsa_vc,
+                idx_kc,
+                idx_k_tail,
+                verify_idx_tail_steps,
                 tok_buf: DevBuf::new(MAX_BATCH),
                 ple_row_ids: DevBuf::new(MAX_BATCH * PLE_HEADS),
                 h4: DevBuf::new(MAX_BATCH * HC_DIM),
@@ -173,6 +201,16 @@ impl Qwen4Engine {
                 q_rot: DevBuf::new(MAX_BATCH * 2048),
                 ab_buf: DevBuf::new(MAX_BATCH * 32),
                 kv_buf: DevBuf::new(MAX_BATCH * 512),
+                idx_qk: DevBuf::new(MAX_BATCH * IDX_QK_OUT),
+                idx_q: DevBuf::new(MAX_BATCH * IDX_HEADS * IDX_DIM),
+                idx_k_raw: DevBuf::new(MAX_BATCH * IDX_DIM),
+                idx_scores: DevBuf::new(MAX_BATCH * max_groups),
+                idx_sel,
+                idx_sel_n,
+                idx_pm: DevBuf::new(MAX_BATCH * (QSA_HQ / 2) * 8),
+                idx_pl: DevBuf::new(MAX_BATCH * (QSA_HQ / 2) * 8),
+                idx_pacc: DevBuf::new(MAX_BATCH * (QSA_HQ / 2) * 8 * QSA_D),
+                idx_score_stride: max_groups,
                 attn_core: DevBuf::new(MAX_BATCH * 2048),
                 own_out: DevBuf::new(MAX_BATCH * HIDDEN),
                 peer_out: DevBuf::new(MAX_BATCH * HIDDEN),
@@ -258,6 +296,9 @@ impl Qwen4Engine {
                 b.zero(r.s);
             }
             for b in &r.gdn_states {
+                b.zero(r.s);
+            }
+            for b in &r.idx_k_tail {
                 b.zero(r.s);
             }
         }
@@ -477,6 +518,39 @@ impl Qwen4Engine {
         v
     }
 
+    /// Selected group ids for row `row` of the QSA attention at absolute layer `l`
+    /// (rank 0) plus the selected count. Test/debug only: reads the last forward's selection scratch.
+    #[cfg(test)]
+    pub fn qsa_sel_debug(&self, l: usize, row: usize) -> (Vec<i32>, i32) {
+        let slot = l / IDX_GROUP;
+        let r = &self.ranks[0];
+        hip::set_device(r.dev);
+        let mut sel = vec![0i32; MAX_BATCH * IDX_NGROUPS];
+        let mut n = vec![0i32; MAX_BATCH];
+        // SAFETY: idx_sel and idx_sel_n are sized for MAX_BATCH * IDX_NGROUPS and MAX_BATCH on r.dev.
+        unsafe {
+            r.idx_sel[slot].download(&mut sel, r.s);
+            r.idx_sel_n[slot].download(&mut n, r.s);
+        }
+        hip::sync(r.s);
+        let start = row * IDX_NGROUPS;
+        (sel[start..start + IDX_NGROUPS].to_vec(), n[row])
+    }
+
+    /// Compressed indexer keys for the QSA attention at absolute layer `l` (rank 0):
+    /// first `n_groups` groups x 128 fp16.
+    #[cfg(test)]
+    pub fn qsa_idx_kc_debug(&self, l: usize, n_groups: usize) -> Vec<u16> {
+        let slot = l / IDX_GROUP;
+        let r = &self.ranks[0];
+        hip::set_device(r.dev);
+        let n = n_groups * IDX_DIM;
+        let mut v = vec![0u16; n];
+        unsafe { r.idx_kc[slot].download(&mut v, r.s) };
+        hip::sync(r.s);
+        v
+    }
+
     /// Run one chunk (`1 <= tokens.len() <= MAX_BATCH`) through all 40 layers + final mixer +
     /// lm_head. Returns full `[B, VOCAB]` logits when `want_logits` is true.
     pub fn forward_chunk(
@@ -547,6 +621,19 @@ impl Qwen4Engine {
                             .ptr()
                             .add((n_accept - 1) * state_elems),
                         state_elems,
+                        r.s,
+                    );
+                }
+                let tail_elems = IDX_GROUP * IDX_DIM;
+                // SAFETY: n_accept is in 1..=DF2_BLOCK; verify_idx_tail_steps[i] holds DF2_BLOCK
+                // consecutive post-step [4, 128] tail snapshots written during verify_block.
+                for i in 0..r.idx_k_tail.len() {
+                    hip::copy_d2d(
+                        r.idx_k_tail[i].ptr(),
+                        r.verify_idx_tail_steps[i]
+                            .ptr()
+                            .add((n_accept - 1) * tail_elems),
+                        tail_elems,
                         r.s,
                     );
                 }
@@ -966,18 +1053,101 @@ impl Qwen4Engine {
                                 EPS,
                                 1,
                             );
-                            hip::fk_qsa_attn(
+                            // SAFETY: all indexer scratch/state buffers are allocated on r.dev for
+                            // MAX_BATCH and max_groups = max_ctx.div_ceil(IDX_GROUP), with pos0 + b <= max_ctx;
+                            // when !commit, b <= DF2_BLOCK so verify_idx_tail_steps[qsa_idx] fits b snapshots.
+                            hip::fk_bf16_gemm(
                                 r.s,
-                                r.q_rot.ptr(),
-                                r.qkv_in.ptr(),
-                                r.qsa_kc[qsa_idx].ptr(),
-                                r.qsa_vc[qsa_idx].ptr(),
-                                r.attn_core.ptr(),
-                                qsa.hq_local as i32,
-                                qsa.hkv_local as i32,
+                                qsa.idx_qk_proj.ptr(),
+                                r.mixed.ptr(),
+                                r.idx_qk.ptr(),
+                                IDX_QK_OUT as i32,
+                                HIDDEN as i32,
+                                b as i32,
+                                IDX_QK_OUT as i32,
+                            );
+                            hip::fk_qsa_idx_qk(
+                                r.s,
+                                r.idx_qk.ptr(),
+                                qsa.idx_q_norm.ptr(),
+                                r.idx_q.ptr(),
+                                r.idx_k_raw.ptr(),
                                 pos0 as i32,
                                 b as i32,
                             );
+                            hip::fk_qsa_idx_finalize(
+                                r.s,
+                                r.idx_k_raw.ptr(),
+                                qsa.idx_k_norm.ptr(),
+                                r.idx_k_tail[qsa_idx].ptr(),
+                                if commit {
+                                    std::ptr::null_mut()
+                                } else {
+                                    r.verify_idx_tail_steps[qsa_idx].ptr()
+                                },
+                                r.idx_kc[qsa_idx].ptr(),
+                                pos0 as i32,
+                                b as i32,
+                                i32::from(commit),
+                            );
+                            if pos0 + b > IDX_BUDGET {
+                                hip::fk_qsa_idx_score(
+                                    r.s,
+                                    r.idx_q.ptr(),
+                                    r.idx_kc[qsa_idx].ptr(),
+                                    r.idx_scores.ptr(),
+                                    pos0 as i32,
+                                    b as i32,
+                                    r.idx_score_stride as i32,
+                                );
+                                hip::fk_qsa_idx_topk(
+                                    r.s,
+                                    r.idx_scores.ptr(),
+                                    r.idx_sel[qsa_idx].ptr(),
+                                    r.idx_sel_n[qsa_idx].ptr(),
+                                    pos0 as i32,
+                                    b as i32,
+                                    r.idx_score_stride as i32,
+                                );
+                                hip::fk_qsa_attn_sparse(
+                                    r.s,
+                                    r.q_rot.ptr(),
+                                    r.idx_sel[qsa_idx].ptr(),
+                                    r.idx_sel_n[qsa_idx].ptr(),
+                                    r.qsa_kc[qsa_idx].ptr(),
+                                    r.qsa_vc[qsa_idx].ptr(),
+                                    r.idx_pm.ptr(),
+                                    r.idx_pl.ptr(),
+                                    r.idx_pacc.ptr(),
+                                    qsa.hq_local as i32,
+                                    qsa.hkv_local as i32,
+                                    pos0 as i32,
+                                    b as i32,
+                                );
+                                hip::fk_qsa_attn_merge(
+                                    r.s,
+                                    r.idx_pm.ptr(),
+                                    r.idx_pl.ptr(),
+                                    r.idx_pacc.ptr(),
+                                    r.qkv_in.ptr(),
+                                    r.attn_core.ptr(),
+                                    qsa.hq_local as i32,
+                                    b as i32,
+                                );
+                            } else {
+                                hip::fk_qsa_attn(
+                                    r.s,
+                                    r.q_rot.ptr(),
+                                    r.qkv_in.ptr(),
+                                    r.qsa_kc[qsa_idx].ptr(),
+                                    r.qsa_vc[qsa_idx].ptr(),
+                                    r.attn_core.ptr(),
+                                    qsa.hq_local as i32,
+                                    qsa.hkv_local as i32,
+                                    pos0 as i32,
+                                    b as i32,
+                                );
+                            }
                         }
                         Self::run_plain8(
                             r,
@@ -997,7 +1167,7 @@ impl Qwen4Engine {
             }
             self.exchange_and_inject(b);
             if let Some(d) = dumps.as_deref_mut()
-                && matches!(l, 0 | 3)
+                && (l == 0 || is_qsa_layer(l))
             {
                 d.insert(
                     format!("layer_{l}_after_attn"),
@@ -1543,7 +1713,7 @@ impl Qwen4Engine {
                 });
                 gdn_idx += 1;
             } else {
-                timed!("07_qsa_proj_attn", {
+                timed!("07a_qsa_proj_prep", {
                     for r in &self.ranks {
                         hip::set_device(r.dev);
                         let AttnWeights::Qsa(qsa) = &r.w.layers[l].attn else {
@@ -1552,6 +1722,7 @@ impl Qwen4Engine {
                         let kv_half = qsa.hkv_local * QSA_D;
                         let kv_stride = (2 * kv_half) as i32;
                         Self::run_plain8(r, &qsa.q_proj, r.mixed.ptr(), r.qkv_in.ptr(), b, true);
+                        // SAFETY: scratch and KV cache buffers are allocated on r.dev for MAX_BATCH and max_ctx.
                         unsafe {
                             hip::fk_bf16_gemm(
                                 r.s,
@@ -1581,19 +1752,135 @@ impl Qwen4Engine {
                                 EPS,
                                 1,
                             );
-                            hip::fk_qsa_attn(
+                        }
+                    }
+                });
+                timed!("07b_qsa_idx_prep", {
+                    for r in &self.ranks {
+                        hip::set_device(r.dev);
+                        let AttnWeights::Qsa(qsa) = &r.w.layers[l].attn else {
+                            unreachable!()
+                        };
+                        // SAFETY: indexer buffers are sized for MAX_BATCH and max_groups on r.dev.
+                        unsafe {
+                            hip::fk_bf16_gemm(
                                 r.s,
-                                r.q_rot.ptr(),
-                                r.qkv_in.ptr(),
-                                r.qsa_kc[qsa_idx].ptr(),
-                                r.qsa_vc[qsa_idx].ptr(),
-                                r.attn_core.ptr(),
-                                qsa.hq_local as i32,
-                                qsa.hkv_local as i32,
+                                qsa.idx_qk_proj.ptr(),
+                                r.mixed.ptr(),
+                                r.idx_qk.ptr(),
+                                IDX_QK_OUT as i32,
+                                HIDDEN as i32,
+                                b as i32,
+                                IDX_QK_OUT as i32,
+                            );
+                            hip::fk_qsa_idx_qk(
+                                r.s,
+                                r.idx_qk.ptr(),
+                                qsa.idx_q_norm.ptr(),
+                                r.idx_q.ptr(),
+                                r.idx_k_raw.ptr(),
                                 pos0 as i32,
                                 b as i32,
                             );
+                            hip::fk_qsa_idx_finalize(
+                                r.s,
+                                r.idx_k_raw.ptr(),
+                                qsa.idx_k_norm.ptr(),
+                                r.idx_k_tail[qsa_idx].ptr(),
+                                std::ptr::null_mut(),
+                                r.idx_kc[qsa_idx].ptr(),
+                                pos0 as i32,
+                                b as i32,
+                                1,
+                            );
                         }
+                    }
+                });
+                if pos0 + b > IDX_BUDGET {
+                    timed!("07c_qsa_idx_sel", {
+                        for r in &self.ranks {
+                            hip::set_device(r.dev);
+                            // SAFETY: idx_scores and idx_sel/idx_sel_n are sized for MAX_BATCH and idx_score_stride.
+                            unsafe {
+                                hip::fk_qsa_idx_score(
+                                    r.s,
+                                    r.idx_q.ptr(),
+                                    r.idx_kc[qsa_idx].ptr(),
+                                    r.idx_scores.ptr(),
+                                    pos0 as i32,
+                                    b as i32,
+                                    r.idx_score_stride as i32,
+                                );
+                                hip::fk_qsa_idx_topk(
+                                    r.s,
+                                    r.idx_scores.ptr(),
+                                    r.idx_sel[qsa_idx].ptr(),
+                                    r.idx_sel_n[qsa_idx].ptr(),
+                                    pos0 as i32,
+                                    b as i32,
+                                    r.idx_score_stride as i32,
+                                );
+                            }
+                        }
+                    });
+                }
+                timed!("07d_qsa_attn", {
+                    for r in &self.ranks {
+                        hip::set_device(r.dev);
+                        let AttnWeights::Qsa(qsa) = &r.w.layers[l].attn else {
+                            unreachable!()
+                        };
+                        // SAFETY: attention and split-K scratch buffers are sized for MAX_BATCH and max_ctx on r.dev.
+                        unsafe {
+                            if pos0 + b > IDX_BUDGET {
+                                hip::fk_qsa_attn_sparse(
+                                    r.s,
+                                    r.q_rot.ptr(),
+                                    r.idx_sel[qsa_idx].ptr(),
+                                    r.idx_sel_n[qsa_idx].ptr(),
+                                    r.qsa_kc[qsa_idx].ptr(),
+                                    r.qsa_vc[qsa_idx].ptr(),
+                                    r.idx_pm.ptr(),
+                                    r.idx_pl.ptr(),
+                                    r.idx_pacc.ptr(),
+                                    qsa.hq_local as i32,
+                                    qsa.hkv_local as i32,
+                                    pos0 as i32,
+                                    b as i32,
+                                );
+                                hip::fk_qsa_attn_merge(
+                                    r.s,
+                                    r.idx_pm.ptr(),
+                                    r.idx_pl.ptr(),
+                                    r.idx_pacc.ptr(),
+                                    r.qkv_in.ptr(),
+                                    r.attn_core.ptr(),
+                                    qsa.hq_local as i32,
+                                    b as i32,
+                                );
+                            } else {
+                                hip::fk_qsa_attn(
+                                    r.s,
+                                    r.q_rot.ptr(),
+                                    r.qkv_in.ptr(),
+                                    r.qsa_kc[qsa_idx].ptr(),
+                                    r.qsa_vc[qsa_idx].ptr(),
+                                    r.attn_core.ptr(),
+                                    qsa.hq_local as i32,
+                                    qsa.hkv_local as i32,
+                                    pos0 as i32,
+                                    b as i32,
+                                );
+                            }
+                        }
+                    }
+                });
+                timed!("07e_qsa_oproj", {
+                    for r in &self.ranks {
+                        hip::set_device(r.dev);
+                        let AttnWeights::Qsa(qsa) = &r.w.layers[l].attn else {
+                            unreachable!()
+                        };
                         Self::run_plain8(
                             r,
                             &qsa.o_proj,
@@ -2358,6 +2645,430 @@ mod tests {
         assert_eq!(
             spec, base,
             "DFlash2 speculative output must match B=1 greedy token-for-token"
+        );
+    }
+
+    fn cos_sim(a: &[f32], b: &[f32]) -> f64 {
+        let (mut d, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+        for (&x, &y) in a.iter().zip(b) {
+            d += (x as f64) * (y as f64);
+            na += (x as f64) * (x as f64);
+            nb += (y as f64) * (y as f64);
+        }
+        d / (na.sqrt() * nb.sqrt() + 1e-12)
+    }
+
+    fn read_f32_le(path: &str) -> Vec<f32> {
+        let b = std::fs::read(path)
+            .unwrap_or_else(|e| panic!("read {path}: {e} — run /tmp/qwen4_qsa_oracle.py first"));
+        b.chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    }
+
+    fn read_i32_le(path: &str) -> Vec<i32> {
+        let b = std::fs::read(path)
+            .unwrap_or_else(|e| panic!("read {path}: {e} — run /tmp/qwen4_qsa_oracle.py first"));
+        b.chunks_exact(4)
+            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    }
+
+    fn read_u16_le(path: &str) -> Vec<u16> {
+        let b = std::fs::read(path)
+            .unwrap_or_else(|e| panic!("read {path}: {e} — run /tmp/qwen4_qsa_oracle.py first"));
+        b.chunks_exact(2)
+            .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    }
+
+    fn half_to_f32(h: u16) -> f32 {
+        let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+        let exp = (h >> 10) & 0x1f;
+        let frac = h & 0x3ff;
+        let v = if exp == 0 {
+            (frac as f32) / 1024.0 * 2f32.powi(-14)
+        } else if exp == 31 {
+            if frac == 0 { f32::INFINITY } else { f32::NAN }
+        } else {
+            (1.0 + (frac as f32) / 1024.0) * 2f32.powi(exp as i32 - 15)
+        };
+        sign * v
+    }
+
+    fn synthetic_ids(n: usize) -> Vec<u32> {
+        (0..n)
+            .map(|i| ((i as u64) * 2654435761 + 12345) % 200000 + 100)
+            .map(|v| v as u32)
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "requires 2x ROCm GPUs, Qwen4-35B-A3B-FITQ checkpoint, and /tmp/qsa_oracle dumps from tools/qwen4_qsa_oracle.py full 6000"]
+    fn qwen4_qsa_indexer_oracle_match() {
+        let dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
+        let meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string("/tmp/qsa_oracle/meta.json").unwrap())
+                .unwrap();
+        let ids: Vec<u32> = meta["ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap() as u32)
+            .collect();
+        let n = ids.len();
+        assert!(
+            n > IDX_BUDGET,
+            "oracle prompt must cross the indexer budget"
+        );
+
+        let mut eng = Qwen4Engine::load(dir, n + 8).unwrap();
+        let chunks: Vec<&[u32]> = ids.chunks(MAX_BATCH).collect();
+        let mut lg = Vec::new();
+        let mut dumps = BTreeMap::new();
+        for (i, c) in chunks.iter().enumerate() {
+            let last = i + 1 == chunks.len();
+            let d = if last { Some(&mut dumps) } else { None };
+            let (_, l) = eng.forward_chunk(c, last, d).unwrap();
+            lg = l;
+        }
+
+        let last_len = chunks.last().unwrap().len();
+        let n_groups = n.div_ceil(4);
+
+        // Every QSA layer is checked where the indexer acts: selected group set at the final
+        // position, compressed indexer keys, and the post-attention hidden. Layer 3 (the first QSA
+        // layer) is the sharp check. Later layers inherit the engine-vs-oracle hidden drift
+        // (~0.4 % rms after layer 3 from fp16 KV and quantised activations) and the model
+        // amplifies it: perturbing the oracle's own hidden by 0.4 % rms after layer 3 reproduces
+        // this profile (selection flips growing 2 -> 106 across the QSA layers, same argmax, final
+        // logits cos 0.951), so set equality is asserted at layer 3 and sanity bounds elsewhere.
+        let mut sel_mismatch_layers = Vec::new();
+        let mut layer3 = (false, 0.0f64, 0.0f64);
+        let mut min_hidden_cos = 1.0f64;
+        let mut min_kc_cos = 1.0f64;
+        for l in (0..N_LAYERS).filter(|&l| is_qsa_layer(l)) {
+            let (sel, nsel) = eng.qsa_sel_debug(l, last_len - 1);
+            let orow = read_i32_le(&format!("/tmp/qsa_oracle/layer{l}_topk_groups_last.i32"));
+            let mut eng_set: Vec<i32> = sel[..nsel as usize].to_vec();
+            eng_set.sort_unstable();
+            let mut or_set: Vec<i32> = orow.iter().copied().filter(|&g| g >= 0).collect();
+            or_set.sort_unstable();
+            let missing = or_set.iter().filter(|g| !eng_set.contains(g)).count();
+            let extra = eng_set.iter().filter(|g| !or_set.contains(g)).count();
+            let order_mm = sel[..nsel as usize]
+                .iter()
+                .zip(&orow[..nsel as usize])
+                .filter(|(a, b)| a != b)
+                .count();
+            eprintln!(
+                "qsa oracle: layer {l} selection nsel={nsel} oracle_n={} missing={missing} extra={extra} order_mm={order_mm}",
+                or_set.len()
+            );
+            if missing > 0 || extra > 0 {
+                sel_mismatch_layers.push(l);
+            }
+
+            let or_hidden = read_f32_le(&format!("/tmp/qsa_oracle/layer{l}_after_attn_last.f32"));
+            let eng_after = &dumps[&format!("layer_{l}_after_attn")];
+            let hidden_cos = cos_sim(&eng_after[(last_len - 1) * HC_DIM..], &or_hidden);
+            min_hidden_cos = min_hidden_cos.min(hidden_cos);
+            eprintln!("qsa oracle: layer {l} after-attn cos={hidden_cos:.7}");
+
+            let eng_kc = eng.qsa_idx_kc_debug(l, n_groups);
+            let or_kc: Vec<f32> = read_u16_le(&format!("/tmp/qsa_oracle/layer{l}_idx_kc.f16"))
+                .iter()
+                .map(|&h| half_to_f32(h))
+                .collect();
+            let eng_f32: Vec<f32> = eng_kc.iter().map(|&h| half_to_f32(h)).collect();
+            let kc_cos = cos_sim(&eng_f32, &or_kc);
+            min_kc_cos = min_kc_cos.min(kc_cos);
+            eprintln!("qsa oracle: layer {l} idx_kc cos={kc_cos:.7} ({n_groups} groups)");
+            if l == 3 {
+                layer3 = (missing == 0 && extra == 0, hidden_cos, kc_cos);
+            }
+        }
+
+        let oracle_logits = read_f32_le("/tmp/qsa_oracle/logits_last.f32");
+        let eng_last = &lg[(last_len - 1) * VOCAB..];
+        let logits_cos = cos_sim(eng_last, &oracle_logits);
+        let argmax = |v: &[f32]| {
+            v.iter()
+                .enumerate()
+                .fold((0usize, f32::NEG_INFINITY), |b, (i, &x)| {
+                    if x > b.1 { (i, x) } else { b }
+                })
+                .0
+        };
+        let eng_top1 = argmax(eng_last);
+        let oracle_top1 = argmax(&oracle_logits);
+        eprintln!(
+            "qsa oracle: top1 eng={eng_top1} oracle={oracle_top1} final-logits cos={logits_cos:.7}"
+        );
+
+        eprintln!("qsa oracle: selection mismatch layers={sel_mismatch_layers:?}");
+        assert!(
+            layer3.0,
+            "selected group set differs from the oracle at QSA layer 3"
+        );
+        assert!(
+            layer3.2 > 0.999,
+            "layer-3 idx_kc cosine vs oracle too low: {}",
+            layer3.2
+        );
+        assert!(
+            layer3.1 > 0.999,
+            "layer-3 post-attn hidden cosine vs oracle too low: {}",
+            layer3.1
+        );
+        assert!(
+            min_kc_cos > 0.9,
+            "idx_kc cosine vs oracle too low: {min_kc_cos}"
+        );
+        assert!(
+            min_hidden_cos > 0.85,
+            "post-attn hidden cosine vs oracle too low: {min_hidden_cos}"
+        );
+        assert_eq!(
+            eng_top1, oracle_top1,
+            "final argmax token differs from the oracle"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires 2x ROCm GPUs and Qwen4-35B-A3B-FITQ checkpoint on disk"]
+    fn qwen4_qsa_budget_boundary_parity() {
+        let dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
+        let split = IDX_BUDGET - 6; // non-multiple of 4, starts before budget
+        let step_n = 20usize; // crosses IDX_BUDGET mid-streaming
+        let total = split + step_n;
+        let ids = synthetic_ids(total);
+
+        let mut eng = Qwen4Engine::load(dir, total + 16).unwrap();
+
+        // Arm A: chunked prefill up to split, then one chunk covering the 20 tokens across budget.
+        eng.prefill(&ids[..split]).unwrap();
+        let mut dumps_a = BTreeMap::new();
+        let (_, lg_a) = eng
+            .forward_chunk(&ids[split..total], true, Some(&mut dumps_a))
+            .unwrap();
+        let (sel_a, nsel_a) = eng.qsa_sel_debug(3, 0);
+        let kc_a = eng.qsa_idx_kc_debug(3, total / IDX_GROUP);
+
+        // Arm B: same prefill up to split, then 1-token streaming across the budget boundary.
+        eng.reset();
+        eng.prefill(&ids[..split]).unwrap();
+        let mut lg_b = Vec::with_capacity(step_n * VOCAB);
+        let mut after_b: Vec<Vec<f32>> = Vec::new();
+        let mut dumps_b = BTreeMap::new();
+        for (i, &t) in ids[split..total].iter().enumerate() {
+            if i < 6 {
+                dumps_b.clear();
+                let (_, lg) = eng.forward_chunk(&[t], true, Some(&mut dumps_b)).unwrap();
+                lg_b.extend_from_slice(&lg);
+                after_b.push(dumps_b["layer_3_after_attn"].clone());
+            } else {
+                let (_, lg) = eng.forward_chunk(&[t], true, None).unwrap();
+                lg_b.extend_from_slice(&lg);
+            }
+        }
+        let mut sel_sorted = sel_a[..nsel_a as usize].to_vec();
+        sel_sorted.sort_unstable();
+        let want: Vec<i32> = (0..(split + 1) as i32 / 4).collect();
+        assert_eq!(
+            sel_sorted, want,
+            "arm A row 0 must select every complete group (nsel={nsel_a})"
+        );
+        let kc_b = eng.qsa_idx_kc_debug(3, total / IDX_GROUP);
+
+        let kc_a_f: Vec<f32> = kc_a.iter().map(|&h| half_to_f32(h)).collect();
+        let kc_b_f: Vec<f32> = kc_b.iter().map(|&h| half_to_f32(h)).collect();
+        let kc_cos = cos_sim(&kc_a_f, &kc_b_f);
+        eprintln!("qsa boundary parity idx_kc cos={kc_cos:.7}");
+        assert!(
+            kc_cos > 0.99999,
+            "boundary parity idx_kc cosine too low: {kc_cos}"
+        );
+
+        // Rows 0..5 (positions 2042..2047) are dense in arm B while arm A's chunk of 20 sends them
+        // down the sparse path with every complete group selected. The sparse split-K sum matches
+        // the dense output to fp32 rounding (<1e-7) at the first QSA layer; the MoE's int8
+        // activation quantisation turns that rounding into a ~1e-4 jump and routing flips grow it
+        // to ~1e-1 cosine loss by the logits, so parity is asserted on the QSA output and the
+        // logit cosines are reported only.
+        let after_a = &dumps_a["layer_3_after_attn"];
+        let mut worst = (0usize, 0.0f32);
+        for (r, vb) in after_b.iter().enumerate() {
+            let va = &after_a[r * HC_DIM..(r + 1) * HC_DIM];
+            let mx = va
+                .iter()
+                .zip(vb)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!(
+                "qsa boundary parity pos={} sparse-vs-dense layer-3 after-attn max_abs={mx:.3e}",
+                split + r
+            );
+            if mx > worst.1 {
+                worst = (r, mx);
+            }
+        }
+        assert!(
+            worst.1 < 1e-5,
+            "boundary row {} sparse QSA output differs from dense by {}",
+            worst.0,
+            worst.1
+        );
+
+        for r in 0..step_n {
+            let c = cos_sim(
+                &lg_a[r * VOCAB..(r + 1) * VOCAB],
+                &lg_b[r * VOCAB..(r + 1) * VOCAB],
+            );
+            eprintln!("qsa boundary logits row={r}: cos={c:.7}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires 2x ROCm GPUs, Qwen4-35B-A3B-FITQ and DFlash2-FITQ-t6 checkpoints on disk"]
+    fn qwen4_qsa_verify_rollback_parity() {
+        let dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
+        let dr_dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-DFlash2-FITQ-t6");
+        let ids = synthetic_ids(5024);
+        let cut = 4992;
+
+        let mut eng = Qwen4Engine::load(dir, 5120).unwrap();
+
+        // Part 1: verify_block + partial commit_verify(3) across a 4-token group boundary.
+        eng.prefill(&ids[..cut]).unwrap();
+        let (_, lg_a) = eng.forward_chunk(&ids[cut..cut + 8], true, None).unwrap();
+        let kc_a = eng.qsa_idx_kc_debug(3, (cut + 8) / IDX_GROUP);
+
+        eng.reset();
+        eng.prefill(&ids[..cut]).unwrap();
+        eng.verify_block(&ids[cut..cut + 8]).unwrap();
+        eng.commit_verify(&ids[cut..cut + 8], 3);
+        let (_, lg_b) = eng
+            .forward_chunk(&ids[cut + 3..cut + 8], true, None)
+            .unwrap();
+        let kc_b = eng.qsa_idx_kc_debug(3, (cut + 8) / IDX_GROUP);
+
+        let g = cut / IDX_GROUP;
+        let kc_a_g: Vec<f32> = kc_a[g * IDX_DIM..(g + 1) * IDX_DIM]
+            .iter()
+            .map(|&h| half_to_f32(h))
+            .collect();
+        let kc_b_g: Vec<f32> = kc_b[g * IDX_DIM..(g + 1) * IDX_DIM]
+            .iter()
+            .map(|&h| half_to_f32(h))
+            .collect();
+        let kc_cos = cos_sim(&kc_a_g, &kc_b_g);
+        eprintln!("qsa verify-rollback group {g} idx_kc cos={kc_cos:.7}");
+        assert!(
+            kc_cos > 0.99999,
+            "verify-rollback idx_kc group {g} corrupted: cos={kc_cos}"
+        );
+
+        for r in 0..5 {
+            let c = cos_sim(
+                &lg_a[(r + 3) * VOCAB..(r + 4) * VOCAB],
+                &lg_b[r * VOCAB..(r + 1) * VOCAB],
+            );
+            eprintln!("qsa verify-rollback row {r}: cos={c:.7}");
+            assert!(c > 0.99999, "verify-rollback row {r} cosine too low: {c}");
+        }
+
+        // Part 2: DFlash2 speculative decoding lossless greedy parity at pos = 5000.
+        let n_gen = 32usize;
+        eng.reset();
+        let mut cur = eng.prefill(&ids[..5000]).unwrap();
+        let mut greedy = Vec::with_capacity(n_gen);
+        for _ in 0..n_gen {
+            greedy.push(cur);
+            cur = eng.forward_chunk(&[cur], false, None).unwrap().0[0];
+        }
+
+        eng.load_drafter(dr_dir).unwrap();
+        eng.reset();
+        let mut last = eng.prefill(&ids[..5000]).unwrap();
+        let mut spec = Vec::with_capacity(n_gen);
+        let mut steps = 0usize;
+        while spec.len() < n_gen {
+            spec.push(last);
+            let (emitted, next_anchor) = eng.spec_step(last).unwrap();
+            steps += 1;
+            for &t in &emitted[..emitted.len() - 1] {
+                if spec.len() < n_gen {
+                    spec.push(t);
+                }
+            }
+            last = next_anchor;
+        }
+        eprintln!(
+            "qsa dflash2 @ pos=5000: {n_gen} tokens in {steps} steps ({:.2} tok/step)",
+            n_gen as f64 / steps as f64
+        );
+        assert_eq!(
+            spec, greedy,
+            "DFlash2 spec_step diverged from greedy at pos=5000"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires 2x ROCm GPUs and Qwen4-35B-A3B-FITQ checkpoint on disk"]
+    fn qwen4_qsa_decode_latency_flat() {
+        let dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
+        let max_ctx = 65536 + 512;
+        let ids = synthetic_ids(max_ctx);
+        let mut eng = Qwen4Engine::load(dir, max_ctx).unwrap();
+        let mut tps_at = Vec::new();
+        let mut attn_ms_at = Vec::new();
+        for &ctx in &[1024usize, 8192, 32768, 65536] {
+            let have = eng.pos;
+            if ctx > have {
+                eng.prefill(&ids[have..ctx]).unwrap();
+            }
+            // Profile 1 decode step to inspect QSA indexer + sparse-attn ms/layer.
+            let prof = eng.profile_chunk(&[ids[ctx]]).unwrap();
+            let qsa_idx_ms: f64 = prof
+                .iter()
+                .filter(|(k, _)| *k == "07b_qsa_idx_prep" || *k == "07c_qsa_idx_sel")
+                .map(|(_, v)| *v)
+                .sum();
+            let qsa_attn_ms = prof
+                .iter()
+                .find(|(k, _)| *k == "07d_qsa_attn")
+                .map(|(_, v)| *v)
+                .unwrap_or(0.0);
+            let t0 = Instant::now();
+            let mut next = ids[ctx + 1];
+            for _ in 0..32 {
+                next = eng.forward_chunk(&[next], false, None).unwrap().0[0];
+            }
+            let tps = 32.0 / t0.elapsed().as_secs_f64();
+            eprintln!(
+                "qsa latency ctx={ctx}: {tps:.1} tok/s (idx={:.3} ms/layer, attn={:.3} ms/layer)",
+                qsa_idx_ms / 10.0,
+                qsa_attn_ms / 10.0,
+            );
+            tps_at.push((ctx, tps));
+            attn_ms_at.push((ctx, qsa_attn_ms / 10.0));
+        }
+        // The sparse attention itself is flat past the budget (8K and 64K both attend 512 groups +
+        // tail). Whole-step throughput still drops with context because the indexer scores every
+        // complete group and top-k tile-sorts them: idx goes 0.079 -> 0.42 ms/layer from 8K to 64K,
+        // which is the entire 81.5 -> 63.2 tok/s difference. Gate the budget guarantee (attention
+        // cost) tightly and the end-to-end ratio loosely.
+        let (attn8, attn64) = (attn_ms_at[1].1, attn_ms_at[3].1);
+        assert!(
+            attn64 <= attn8 * 1.5 + 0.02,
+            "sparse attention cost grew with context: 8K={attn8:.3} 64K={attn64:.3} ms/layer"
+        );
+        let t8 = tps_at[1].1;
+        let t64 = tps_at[3].1;
+        assert!(
+            t64 > t8 / 1.4,
+            "decode throughput dropped too far past the budget: 8K={t8:.1} 64K={t64:.1} tok/s"
         );
     }
 }
