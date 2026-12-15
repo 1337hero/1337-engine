@@ -16,12 +16,14 @@ a general inference framework to solve a local problem.
 
 - `src/api/`: translate wire formats into `InternalRequest`; format JSON and SSE.
 - `src/server.rs`: HTTP handling, prompt rendering/tokenization, job submission.
-- `src/sched.rs`: slot admission, KV ownership, prefix reuse, generation termination.
-- `src/engine.rs`: tensor-parallel execution, GPU ordering, speculative verification.
+- `src/sched.rs`: `ServeBackend` trait, slot admission, prefix reuse, generation termination.
+- `src/qwen4/engine.rs`: TP=2 Qwen4 execution, GPU ordering, speculative verification & rollback.
+- `src/qwen4/weights.rs`: model geometry, TP=2 sharding, FITQ weight loading.
+- `src/qwen4/dflash.rs`: 5-layer DFlash2 parallel block drafter and candidate selector.
 - `src/hip.rs`: HIP bindings, allocations, transfer contracts, kernel declarations.
-- `src/model.rs`: model geometry, sharding, streamed weight loading.
-- `src/tokenizer.rs` and `src/gguf/`: checkpoint parsing and tokenization parity.
-- `kernels/kernels.cpp`: HIP kernels. Keep its ABI synchronized with `src/hip.rs`.
+- `src/fitq/`: FITQ v1 container reader, codec, and conformance tests.
+- `src/tokenizer.rs` and `src/chat.rs`: Qwen4 `tiktoken.model` BPE and segment chat protocol.
+- `kernels/fitq.cpp`: RDNA4 HIP kernels. Keep its ABI synchronized with `src/hip.rs`.
 
 Keep protocol code out of the engine and device management out of API adapters.
 The scheduler owns the engine; HTTP threads submit jobs through channels.
@@ -43,7 +45,7 @@ The scheduler owns the engine; HTTP threads submit jobs through channels.
 
 ## Errors and parsing
 
-- Malformed HTTP, model output, and GGUF input return errors, not panics.
+- Malformed HTTP, model output, and FITQ input return errors, not panics.
 - Reserve `assert!`, `expect`, and `unwrap` in production for proven internal
   invariants or startup assumptions with useful diagnostics. Release panics abort.
 - Check lengths, offsets, alignment, arithmetic overflow, and narrowing conversions
