@@ -17,13 +17,14 @@ a general inference framework to solve a local problem.
 - `src/api/`: translate wire formats into `InternalRequest`; format JSON and SSE.
 - `src/server.rs`: HTTP handling, prompt rendering/tokenization, job submission.
 - `src/sched.rs`: `ServeBackend` trait, slot admission, prefix reuse, generation termination.
-- `src/qwen4/engine.rs`: TP=2 Qwen4 execution, GPU ordering, speculative verification & rollback.
-- `src/qwen4/weights.rs`: model geometry, TP=2 sharding, FITQ weight loading.
-- `src/qwen4/dflash.rs`: 5-layer DFlash2 parallel block drafter and candidate selector.
-- `src/hip.rs`: HIP bindings, allocations, transfer contracts, kernel declarations.
+- `src/qwen/engine.rs`, `src/qwen/forward.rs`, `src/qwen/spec.rs`: TP=1/2/3 Qwen execution, GPU ordering, speculative verification & rollback.
+- `src/qwen/geom.rs`, `src/qwen/weights/`: runtime `QwenGeom` (`qwen4_moe`, `qwen4_exp`, `qwen3_5`), `ShardPlan`, FITQ weight loading (`plain8`, `t4`/`t6`, `OwnedExperts` MoE, host-mapped PLE).
+- `src/qwen/dflash.rs`: 5-layer DFlash2 parallel block drafter and candidate selector.
+- `src/oracle/`: CPU fp32 reference oracle parameterized by `QwenGeom`.
+- `src/hip/`: HIP bindings, allocations, BAR1 P2P allreduce, transfer contracts, kernel declarations.
 - `src/fitq/`: FITQ v1 container reader, codec, and conformance tests.
-- `src/tokenizer.rs` and `src/chat.rs`: Qwen4 `tiktoken.model` BPE and segment chat protocol.
-- `kernels/fitq.cpp`: RDNA4 HIP kernels. Keep its ABI synchronized with `src/hip.rs`.
+- `src/tokenizer.rs` and `src/chat.rs`: Qwen4 (`tiktoken.model` + segment chat) and Qwen3.8 (`tokenizer.json` BPE/NFC + ChatML) protocols.
+- `kernels/fitq.cpp`: RDNA4 HIP kernels. Keep its ABI synchronized with `src/hip/kernels.rs`.
 
 Keep protocol code out of the engine and device management out of API adapters.
 The scheduler owns the engine; HTTP threads submit jobs through channels.

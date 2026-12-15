@@ -4,22 +4,24 @@ FITQ-native inference server for hybrid Qwen models on AMD Radeon AI PRO R9700 (
 
 ## Guardrails
 
-- Keep a single Cargo crate, two dependencies (`serde_json`, `unicode-general-category`), and a ~20k LOC ceiling across Rust and HIP C++.
-- Replace hardcoded Qwen4 constants in place (`src/qwen4/` -> `src/qwen/`). Use runtime geometry and small block enums instead of `dyn` trait hierarchies or duplicate model crates.
+- Keep a single Cargo crate, three dependencies (`serde_json`, `unicode-general-category`, `unicode-normalization`), and a lean footprint (~25k LOC today across Rust runtime, CPU oracle, in-tree tests, and HIP C++; keep runtime growth tight).
+- Keep unified runtime geometry in `src/qwen/` using `QwenGeom` and small block enums instead of `dyn` trait hierarchies or duplicate model crates.
 - Stream and execute `.fitq` tensors directly on GPU (`plain8` + split-trellis `t4`/`t6`, universal `rot_in = 128` cut blocks). Do not repack weights on load.
 - Require greedy parity against reference oracles before measuring speed at every stage, plus clean `cargo fmt --check`, `cargo clippy -- -D warnings`, and `cargo test`.
 
 ## Target spectrum and R9700 scoreboard
 
-All benchmarks target ArchBox (3x R9700, 96 GB total VRAM, 64 GB DDR4) using local BF16 checkpoints converted with `fitq` (`--role-widths`, `rot_in = 128`).
+All benchmarks target ArchBox (3x R9700, 96 GB total VRAM, 128 GB DDR4) using local BF16 checkpoints converted with `fitq` (`--role-widths`, `rot_in = 128`).
 
 | Tier | Model | Arch (`3 GDN : 1 Attn`) | Target TP | Current `1337` | Radiance R9700 baseline | Goal |
 |---|---|---|---|---|---|---|
-| Dense | `Qwen3.8-27B` | 64L (`qwen3_5`), 1-stream RMS, dense GQA, SwiGLU | `TP=1, 2, 3` | Not supported | `59-74 tok/s` (TP=2) | Match or beat Radiance on TP=2; scale to TP=3 |
+| Dense | `Qwen3.8-27B` | 64L (`qwen3_5`), 1-stream RMS, dense GQA, SwiGLU | `TP=1, 2, 3` | Engine/oracle/tokenizer ready; FITQ conversion & live parity in flight (#10) | `59-74 tok/s` (TP=2) | Match or beat Radiance on TP=2; scale to TP=3 |
 | Mid MoE | `Qwen4-35B-A3B` | 40L (`qwen4_moe`), 4-stream HC, QSA, 256 exp, L1 PLE | `TP=2` | `81 tok/s` B=1, `164-277 tok/s` DFlash2, `709 tok/s` prefill | `111 tok/s` B=1, `319-381 tok/s` DFlash2, `9.9k tok/s` prefill | `110+ tok/s` B=1, `400+ tok/s` tree spec, `10k+ tok/s` prefill |
-| Big MoE | `Qwen3.8-Flash-Next` | 48L (`qwen4_exp`), 4-stream HC, QSA, 512 exp, L1 PLE | `TP=3` | Not supported | `203.8 tok/s` (TP=2, PCIe-bound) | 100% VRAM experts on TP=3 (`~21 GiB/card`), host-pinned L1 PLE, `250+ tok/s` |
+| Big MoE | `Qwen3.8-Flash-Next` | 48L (`qwen4_exp`), 4-stream HC, QSA, 512 exp, L1 PLE | `TP=3` | Engine/planner ready (`qwen4_exp`, `TP=3`, host PLE); no local checkpoint yet | `203.8 tok/s` (TP=2, PCIe-bound) | 100% VRAM experts on TP=3 (`~21 GiB/card`), host-pinned L1 PLE, `250+ tok/s` |
 
 ## Stage 1: unified Qwen geometry, `TP=1/2/3`, and BAR1 P2P
+
+> **Status:** Implementation landed on `main` (PRs #6–#11). Exit gate pending live `Qwen3.8-27B` FITQ conversion and GPU/oracle parity (#10); `Qwen3.8-Flash-Next` awaiting local checkpoint.
 
 Generalize the Qwen4 TP=2 engine to cover the `qwen4_moe`, `qwen4_exp`, and `qwen3_5` families across one, two, or three GPUs.
 
