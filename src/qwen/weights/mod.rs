@@ -1,0 +1,779 @@
+//! Geometry-driven tensor-parallel weight loader for Qwen-family FITQ containers.
+
+pub(super) mod moe;
+pub(super) mod plain8;
+pub(super) mod ple;
+
+use moe::load_moe;
+use plain8::{
+    load_plain8_cols, load_plain8_concat_rows, load_plain8_full, load_plain8_rows,
+    upload_bf16_concat_rows,
+};
+use ple::{load_ple, load_ple_host_table};
+
+use std::sync::Arc;
+
+use crate::fitq::{Fitq, RecordKind, Span, TensorRec};
+use crate::hip::{self, DevBuf, HostMappedBuf, Stream};
+use crate::qwen::geom::{AttnKind, FfnKind, PlePlacement, QwenGeom, ResidualKind, ShardPlan};
+use crate::qwen::{PLE_HEADS, PLE_LAYER};
+
+pub struct Plain8Dev {
+    pub u8_w: DevBuf<u8>,
+    pub s_row: DevBuf<u16>,
+    pub sign_in: Option<DevBuf<u32>>,
+    pub out_signs: Option<DevBuf<u32>>,
+    pub rows: usize,
+    pub cols: usize,
+    pub rot_in: usize,
+    pub rot_out: usize,
+}
+
+pub struct HcWeights {
+    pub hc_norm: DevBuf<u16>,
+    pub w_down: Plain8Dev,
+    pub w_up: Plain8Dev,
+    pub w_inject: DevBuf<u16>,
+}
+
+pub enum ResidualWeights {
+    HyperConn(Box<HcWeights>),
+    RmsNorm(DevBuf<u16>),
+}
+
+pub struct FinalHcWeights {
+    pub hc_norm: DevBuf<u16>,
+    pub w_down: DevBuf<u16>,
+    pub w_up: DevBuf<u16>,
+}
+
+pub enum FinalNormWeights {
+    HyperConn(FinalHcWeights),
+    RmsNorm(DevBuf<u16>),
+}
+
+pub struct PleHostTable {
+    pub unit: f32,
+    pub streams: Vec<HostMappedBuf<u32>>,
+    pub scales: Vec<HostMappedBuf<u16>>,
+}
+
+pub enum PleStorage {
+    Vram {
+        _streams: Vec<DevBuf<u32>>,
+        _scales: Vec<DevBuf<u16>>,
+    },
+    HostMapped {
+        _table: Arc<PleHostTable>,
+    },
+}
+
+pub struct PleWeights {
+    pub shard_base: usize,
+    pub n_local_shards: usize,
+    pub needs_allreduce: bool,
+    pub unit: f32,
+    pub _storage: PleStorage,
+    pub shard_streams_ptrs: DevBuf<u64>,
+    pub shard_scales_ptrs: DevBuf<u64>,
+    pub key_proj: Plain8Dev,
+    pub value_proj: Plain8Dev,
+    pub norm_key: DevBuf<u16>,
+    pub norm_query: DevBuf<u16>,
+    pub norm_conv: DevBuf<u16>,
+    pub conv1d: DevBuf<u16>,
+}
+
+pub struct GdnWeights {
+    pub hk_local: usize,
+    pub hv_local: usize,
+    pub in_proj_qkvz: Plain8Dev,
+    pub in_proj_ab: DevBuf<u16>,
+    pub conv1d: DevBuf<u16>,
+    pub a_log: DevBuf<u16>,
+    pub dt_bias: DevBuf<u16>,
+    pub norm_w: DevBuf<u16>,
+    pub out_proj: Plain8Dev,
+}
+
+pub struct QsaIndexerWeights {
+    pub qk_proj: DevBuf<u16>,
+    pub q_norm: DevBuf<u16>,
+    pub k_norm: DevBuf<u16>,
+}
+
+pub struct FullAttnWeights {
+    pub hq_local: usize,
+    pub hkv_local: usize,
+    pub q_head_start: usize,
+    pub kv_head_start: usize,
+    pub kv_group_size: usize,
+    pub q_proj: Plain8Dev,
+    pub kv_proj: DevBuf<u16>,
+    pub q_norm: DevBuf<u16>,
+    pub k_norm: DevBuf<u16>,
+    pub o_proj: Plain8Dev,
+    pub indexer: Option<QsaIndexerWeights>,
+}
+
+pub enum AttnWeights {
+    Gdn(GdnWeights),
+    Full(FullAttnWeights),
+}
+
+pub struct SharedExpertWeights {
+    pub inter_local: usize,
+    pub gate: DevBuf<u16>,
+    pub up: DevBuf<u16>,
+    pub down: DevBuf<u16>,
+    pub gate_proj: DevBuf<u16>,
+}
+
+pub struct MoeWeights {
+    pub router: DevBuf<u16>,
+    pub expert_offset: usize,
+    pub n_local_experts: usize,
+    pub inter_local: usize,
+    pub gu_rot_in: usize,
+    pub down_rot_in: usize,
+    pub gu_sign_in: DevBuf<u32>,
+    pub gu_streams: DevBuf<u32>,
+    pub gu_word_off: DevBuf<i64>,
+    pub gu_is_t6: DevBuf<u8>,
+    pub gu_srow: DevBuf<u16>,
+    pub gu_units: DevBuf<f32>,
+    pub gu_out_signs: DevBuf<u32>,
+    pub down_in_signs: DevBuf<u32>,
+    pub down_streams: DevBuf<u32>,
+    pub down_word_off: DevBuf<i64>,
+    pub down_is_t6: DevBuf<u8>,
+    pub down_srow: DevBuf<u16>,
+    pub down_units: DevBuf<f32>,
+    pub down_out_signs: DevBuf<u32>,
+    pub shared: Option<SharedExpertWeights>,
+}
+
+pub struct DenseSwiGluWeights {
+    pub inter_local: usize,
+    pub gate_up: Plain8Dev,
+    pub down: Plain8Dev,
+}
+
+pub enum FfnWeights {
+    Moe(MoeWeights),
+    DenseSwiGlu(DenseSwiGluWeights),
+}
+
+pub struct LayerWeights {
+    pub ple: Option<PleWeights>,
+    pub attn_res: ResidualWeights,
+    pub attn: AttnWeights,
+    pub mlp_res: ResidualWeights,
+    pub ffn: FfnWeights,
+}
+
+pub struct QwenRankWeights {
+    pub vocab0: usize,
+    pub vocab_n: usize,
+    pub embed_u8: DevBuf<u8>,
+    pub embed_scale: DevBuf<u16>,
+    pub layers: Vec<LayerWeights>,
+    pub final_norm: FinalNormWeights,
+    pub lm_head: Plain8Dev,
+}
+
+pub struct PleHashMeta {
+    pub mult: [i64; 3],
+    pub sizes: [i64; PLE_HEADS],
+    pub offs: [i64; PLE_HEADS],
+}
+
+pub fn load_ple_hash_meta(fq: &Fitq) -> Result<PleHashMeta, String> {
+    load_ple_hash_meta_at(fq, "model.language_model.", PLE_LAYER)
+}
+
+pub fn load_ple_hash_meta_at(
+    fq: &Fitq,
+    prefix: &str,
+    ple_layer: usize,
+) -> Result<PleHashMeta, String> {
+    let base = format!("{prefix}layers.{ple_layer}.ple.ple_embedding.");
+    let mult_v = fq.decode_i64(&format!("{base}layer_multipliers"))?;
+    let sizes_v = fq.decode_i64(&format!("{base}ngram_heads_vocab_sizes"))?;
+    let offs_v = fq.decode_i64(&format!("{base}ngram_heads_offsets"))?;
+    Ok(PleHashMeta {
+        mult: mult_v
+            .try_into()
+            .map_err(|_| "layer_multipliers len != 3")?,
+        sizes: sizes_v
+            .try_into()
+            .map_err(|_| "ngram_heads_vocab_sizes len != 16")?,
+        offs: offs_v
+            .try_into()
+            .map_err(|_| "ngram_heads_offsets len != 16")?,
+    })
+}
+
+fn bytes_to_u16(raw: &[u8]) -> Vec<u16> {
+    raw.chunks_exact(2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .collect()
+}
+
+fn bytes_to_u32(raw: &[u8]) -> Vec<u32> {
+    raw.chunks_exact(4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect()
+}
+
+/// 2-D shape of a record, or an error when the container disagrees with the geometry.
+pub(super) fn shape2(rec: &TensorRec, name: &str) -> Result<(usize, usize), String> {
+    match rec.shape.as_slice() {
+        [r, c] => Ok((*r, *c)),
+        shape => Err(format!("{name}: expected a 2-D shape, got {shape:?}")),
+    }
+}
+
+/// Reject a record whose declared shape cannot supply the rows/cols a shard plan slices.
+pub(super) fn check_2d(
+    rec: &TensorRec,
+    name: &str,
+    need_rows: usize,
+    cols: usize,
+) -> Result<(), String> {
+    match rec.shape.as_slice() {
+        [r, c] if *c == cols && *r >= need_rows => Ok(()),
+        shape => Err(format!(
+            "{name}: shape {shape:?} cannot supply [{need_rows}, {cols}]"
+        )),
+    }
+}
+
+/// Bounds-checked slice so a malformed container returns an error, not a panic.
+pub(super) fn slice<'a, T>(
+    v: &'a [T],
+    r: std::ops::Range<usize>,
+    name: &str,
+    what: &str,
+) -> Result<&'a [T], String> {
+    v.get(r.clone()).ok_or_else(|| {
+        format!(
+            "{name}: {what} needs [{}, {}), record holds {}",
+            r.start,
+            r.end,
+            v.len()
+        )
+    })
+}
+
+pub(super) fn expect_len(span: &Span, want: usize, name: &str, what: &str) -> Result<(), String> {
+    if span.len != want {
+        return Err(format!(
+            "{name}: {what} holds {} bytes, geometry needs {want}",
+            span.len
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn read_exact_bf16(fq: &Fitq, name: &str) -> Result<Vec<u16>, String> {
+    let rec = fq.get(name)?;
+    let RecordKind::Exact { dtype, data } = &rec.kind else {
+        return Err(format!("{name}: expected exact BF16"));
+    };
+    if dtype != "BF16" {
+        return Err(format!("{name}: expected BF16, got {dtype}"));
+    }
+    let raw = fq.read_span(*data).map_err(|e| format!("{name}: {e}"))?;
+    let elems: usize = rec.shape.iter().product::<usize>().max(1);
+    if raw.len() != elems * 2 {
+        return Err(format!(
+            "{name}: {} BF16 bytes for shape {:?}",
+            raw.len(),
+            rec.shape
+        ));
+    }
+    Ok(bytes_to_u16(&raw))
+}
+
+pub(super) fn upload_bf16(fq: &Fitq, name: &str, s: Stream) -> Result<DevBuf<u16>, String> {
+    Ok(DevBuf::from_slice(&read_exact_bf16(fq, name)?, s))
+}
+
+pub(super) fn upload_bf16_rows(
+    fq: &Fitq,
+    name: &str,
+    row_ranges: &[(usize, usize)],
+    cols: usize,
+    s: Stream,
+) -> Result<DevBuf<u16>, String> {
+    let need_rows = row_ranges.iter().map(|&(_, b)| b).max().unwrap_or(0);
+    check_2d(fq.get(name)?, name, need_rows, cols)?;
+    let full = read_exact_bf16(fq, name)?;
+    let total_rows: usize = row_ranges.iter().map(|(a, b)| b - a).sum();
+    let mut out = Vec::with_capacity(total_rows * cols);
+    for &(r0, r1) in row_ranges {
+        out.extend_from_slice(slice(&full, r0 * cols..r1 * cols, name, "row range")?);
+    }
+    Ok(DevBuf::from_slice(&out, s))
+}
+
+pub(super) fn upload_bf16_cols(
+    fq: &Fitq,
+    name: &str,
+    rows: usize,
+    cols: usize,
+    c0: usize,
+    c1: usize,
+    s: Stream,
+) -> Result<DevBuf<u16>, String> {
+    check_2d(fq.get(name)?, name, rows, cols)?;
+    if c1 < c0 || c1 > cols {
+        return Err(format!("{name}: column cut [{c0}..{c1}] outside {cols}"));
+    }
+    let full = read_exact_bf16(fq, name)?;
+    let sub_c = c1 - c0;
+    let mut out = Vec::with_capacity(rows * sub_c);
+    for r in 0..rows {
+        out.extend_from_slice(slice(
+            &full,
+            r * cols + c0..r * cols + c1,
+            name,
+            "column cut",
+        )?);
+    }
+    Ok(DevBuf::from_slice(&out, s))
+}
+
+pub(super) fn read_signs_u32(fq: &Fitq, name: &str) -> Result<Vec<u32>, String> {
+    let rec = fq.get(name)?;
+    let RecordKind::Signs { bits, .. } = &rec.kind else {
+        return Err(format!("{name}: expected signs"));
+    };
+    let raw = fq.read_span(*bits).map_err(|e| format!("{name}: {e}"))?;
+    Ok(bytes_to_u32(&raw))
+}
+
+pub(super) fn read_span_u32(fq: &Fitq, span: Span, ctx: &str) -> Result<Vec<u32>, String> {
+    let raw = fq.read_span(span).map_err(|e| format!("{ctx}: {e}"))?;
+    Ok(bytes_to_u32(&raw))
+}
+
+pub(super) fn read_span_u16(fq: &Fitq, span: Span, ctx: &str) -> Result<Vec<u16>, String> {
+    let raw = fq.read_span(span).map_err(|e| format!("{ctx}: {e}"))?;
+    Ok(bytes_to_u16(&raw))
+}
+
+fn pack_plain8_tiled(u8_rm: &[u8], rows: usize, cols: usize) -> Result<Vec<u8>, String> {
+    if !rows.is_multiple_of(16) || !cols.is_multiple_of(32) {
+        return Err(format!(
+            "plain8 tile needs 16-aligned rows and 32-aligned cols, got [{rows}, {cols}]"
+        ));
+    }
+    if u8_rm.len() != rows * cols {
+        return Err(format!(
+            "plain8 body holds {} bytes for [{rows}, {cols}]",
+            u8_rm.len()
+        ));
+    }
+    let ntr = rows / 16;
+    let nb = cols / 32;
+    let mut out = vec![0u8; rows * cols];
+    for tile in 0..ntr {
+        for blk in 0..nb {
+            let dst_base = (tile * nb + blk) * 512;
+            for lane in 0..32 {
+                let lo = lane & 15;
+                let hi = lane >> 4;
+                let src = (tile * 16 + lo) * cols + blk * 32 + hi * 8;
+                let dst = dst_base + lane * 16;
+                for i in 0..8 {
+                    out[dst + i] = u8_rm[src + i] ^ 0x80;
+                    out[dst + 8 + i] = u8_rm[src + 16 + i] ^ 0x80;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn load_hc(fq: &Fitq, prefix: &str, s: Stream) -> Result<HcWeights, String> {
+    Ok(HcWeights {
+        hc_norm: upload_bf16(fq, &format!("{prefix}hc_norm.weight"), s)?,
+        w_down: load_plain8_full(
+            fq,
+            &format!("{prefix}input_mix_weight_down.weight"),
+            true,
+            false,
+            s,
+        )?,
+        w_up: load_plain8_full(
+            fq,
+            &format!("{prefix}input_mix_weight_up.weight"),
+            true,
+            false,
+            s,
+        )?,
+        w_inject: upload_bf16(fq, &format!("{prefix}block_inject_weight.weight"), s)?,
+    })
+}
+
+fn load_gdn(
+    fq: &Fitq,
+    l: usize,
+    geom: &QwenGeom,
+    plan: &ShardPlan,
+    s: Stream,
+) -> Result<GdnWeights, String> {
+    let p = format!("{}layers.{l}.linear_attn.", geom.tensor_prefix);
+    let hk = geom.gdn_hk;
+    let hd = geom.gdn_d;
+    let hk_local = plan.gdn_hk_local;
+    let hv_local = plan.gdn_hv_local;
+    let k0 = plan.gdn_hk_start * hd;
+    let k1 = k0 + hk_local * hd;
+    let v0 = plan.gdn_hv_start * hd;
+    let v1 = v0 + hv_local * hd;
+
+    let qkv_ranges = [
+        (k0, k1),
+        (hk * hd + k0, hk * hd + k1),
+        (2 * hk * hd + v0, 2 * hk * hd + v1),
+    ];
+    let z_ranges = [(v0, v1)];
+    let vh0 = plan.gdn_hv_start;
+    let vh1 = vh0 + hv_local;
+
+    let qkv_name = format!("{p}in_proj_qkv.weight");
+    let z_name = format!("{p}in_proj_z.weight");
+    let a_name = format!("{p}in_proj_a.weight");
+    let b_name = format!("{p}in_proj_b.weight");
+
+    Ok(GdnWeights {
+        hk_local,
+        hv_local,
+        in_proj_qkvz: load_plain8_concat_rows(
+            fq,
+            &[(&qkv_name, &qkv_ranges), (&z_name, &z_ranges)],
+            geom.hidden,
+            s,
+        )?,
+        in_proj_ab: upload_bf16_concat_rows(
+            fq,
+            &[(&a_name, vh0, vh1), (&b_name, vh0, vh1)],
+            geom.hidden,
+            s,
+        )?,
+        conv1d: upload_bf16_rows(
+            fq,
+            &format!("{p}conv1d.weight"),
+            &qkv_ranges,
+            geom.gdn_conv_k,
+            s,
+        )?,
+        a_log: upload_bf16_rows(fq, &format!("{p}A_log"), &[(vh0, vh1)], 1, s)?,
+        dt_bias: upload_bf16_rows(fq, &format!("{p}dt_bias"), &[(vh0, vh1)], 1, s)?,
+        norm_w: upload_bf16(fq, &format!("{p}norm.weight"), s)?,
+        out_proj: load_plain8_cols(fq, &format!("{p}out_proj.weight"), v0, v1, true, s)?,
+    })
+}
+
+fn load_full_attn(
+    fq: &Fitq,
+    l: usize,
+    geom: &QwenGeom,
+    plan: &ShardPlan,
+    s: Stream,
+) -> Result<FullAttnWeights, String> {
+    let p = format!("{}layers.{l}.self_attn.", geom.tensor_prefix);
+    let d = geom.head_dim;
+    let hq_local = plan.hq_local;
+    let hkv_local = plan.hkv_local;
+    let qg0 = plan.hq_start * (2 * d);
+    let qg1 = qg0 + hq_local * (2 * d);
+    let kv0 = plan.hkv_start * d;
+    let kv1 = kv0 + hkv_local * d;
+    let o0 = plan.hq_start * d;
+    let o1 = o0 + hq_local * d;
+
+    let k_name = format!("{p}k_proj.weight");
+    let v_name = format!("{p}v_proj.weight");
+
+    let indexer = match geom.attn {
+        AttnKind::Qsa { .. } => Some(QsaIndexerWeights {
+            qk_proj: upload_bf16(fq, &format!("{p}indexer.index_qk_proj.weight"), s)?,
+            q_norm: upload_bf16(fq, &format!("{p}indexer.q_layernorm.weight"), s)?,
+            k_norm: upload_bf16(fq, &format!("{p}indexer.k_layernorm.weight"), s)?,
+        }),
+        AttnKind::DenseGqa => None,
+    };
+
+    Ok(FullAttnWeights {
+        hq_local,
+        hkv_local,
+        q_head_start: plan.hq_start,
+        kv_head_start: plan.hkv_start,
+        kv_group_size: plan.kv_group_size,
+        q_proj: load_plain8_rows(
+            fq,
+            &format!("{p}q_proj.weight"),
+            &[(qg0, qg1)],
+            geom.hidden,
+            true,
+            true,
+            s,
+        )?,
+        kv_proj: upload_bf16_concat_rows(
+            fq,
+            &[(&k_name, kv0, kv1), (&v_name, kv0, kv1)],
+            geom.hidden,
+            s,
+        )?,
+        q_norm: upload_bf16(fq, &format!("{p}q_norm.weight"), s)?,
+        k_norm: upload_bf16(fq, &format!("{p}k_norm.weight"), s)?,
+        o_proj: load_plain8_cols(fq, &format!("{p}o_proj.weight"), o0, o1, true, s)?,
+        indexer,
+    })
+}
+
+fn load_dense_swiglu(
+    fq: &Fitq,
+    l: usize,
+    geom: &QwenGeom,
+    plan: &ShardPlan,
+    s: Stream,
+) -> Result<DenseSwiGluWeights, String> {
+    let p = format!("{}layers.{l}.mlp.", geom.tensor_prefix);
+    let i0 = plan.dense_inter_start;
+    let i1 = plan.dense_inter_end;
+    let gate_name = format!("{p}gate_proj.weight");
+    let up_name = format!("{p}up_proj.weight");
+    let ranges = [(i0, i1)];
+    Ok(DenseSwiGluWeights {
+        inter_local: i1 - i0,
+        gate_up: load_plain8_concat_rows(
+            fq,
+            &[(&gate_name, &ranges), (&up_name, &ranges)],
+            geom.hidden,
+            s,
+        )?,
+        down: load_plain8_cols(fq, &format!("{p}down_proj.weight"), i0, i1, true, s)?,
+    })
+}
+
+pub fn load_all_ranks(
+    fq: &Fitq,
+    geom: &QwenGeom,
+    plans: &[ShardPlan],
+    devs: &[usize],
+) -> Result<Vec<(usize, Stream, QwenRankWeights)>, String> {
+    if devs.is_empty() || devs.len() != plans.len() {
+        return Err("device/plan count mismatch".into());
+    }
+    geom.validate_tp(fq, devs.len(), plans)?;
+
+    let host_ple = match geom.ple {
+        Some(ple) if ple.placement == PlePlacement::HostMapped => {
+            Some(load_ple_host_table(fq, &geom.tensor_prefix, ple)?)
+        }
+        _ => None,
+    };
+
+    let loaded: Vec<Result<(usize, Stream, QwenRankWeights), String>> =
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = devs
+                .iter()
+                .enumerate()
+                .map(|(rank, &dev)| {
+                    let host_ple = host_ple.as_ref();
+                    let plan = &plans[rank];
+                    scope.spawn(
+                        move || -> Result<(usize, SendStream, QwenRankWeights), String> {
+                            hip::set_device(dev);
+                            let s = hip::stream_create();
+                            let w = match load_one_rank(fq, geom, plan, host_ple, s) {
+                                Ok(w) => w,
+                                Err(e) => {
+                                    // SAFETY: `s` was created above on this thread and nothing has
+                                    // been queued on it since the failing load did not complete.
+                                    unsafe { hip::stream_destroy(s) };
+                                    return Err(e);
+                                }
+                            };
+                            hip::sync(s);
+                            Ok((dev, SendStream(s), w))
+                        },
+                    )
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| match h.join() {
+                    Ok(Ok((dev, s, w))) => Ok((dev, s.0, w)),
+                    Ok(Err(e)) => Err(e),
+                    Err(_) => Err("rank loader panicked".to_string()),
+                })
+                .collect()
+        });
+
+    loaded.into_iter().collect()
+}
+
+/// HIP stream handles belong to a device's primary context, so a stream created on
+/// one host thread is valid on another once `hip::set_device` selects that device.
+struct SendStream(Stream);
+
+// SAFETY: a Stream is a HIP context handle, not a pointer to thread-local state;
+// moving it between host threads that each select the owning device is sound.
+unsafe impl Send for SendStream {}
+
+fn load_one_rank(
+    fq: &Fitq,
+    geom: &QwenGeom,
+    plan: &ShardPlan,
+    host_ple: Option<&Arc<PleHostTable>>,
+    s: Stream,
+) -> Result<QwenRankWeights, String> {
+    let p = &geom.tensor_prefix;
+    let emb_rec = fq.get(&format!("{p}embed_tokens.weight"))?;
+    let RecordKind::Int8Row { scale, u8_part } = &emb_rec.kind else {
+        return Err("embed_tokens: expected int8row".into());
+    };
+    let embed_u8 = DevBuf::from_slice(
+        &fq.read_span(*u8_part)
+            .map_err(|e| format!("embed u8: {e}"))?,
+        s,
+    );
+    let embed_scale = DevBuf::from_slice(&read_span_u16(fq, *scale, "embed scale")?, s);
+
+    let mut layers = Vec::with_capacity(geom.n_layers);
+    for l in 0..geom.n_layers {
+        let lp = format!("{p}layers.{l}.");
+        let ple = match geom.ple {
+            Some(pc) if pc.layer == l => Some(load_ple(fq, geom, pc, plan, host_ple, s)?),
+            _ => None,
+        };
+        let attn_res = match geom.residual {
+            ResidualKind::HyperConn4 { .. } => ResidualWeights::HyperConn(Box::new(load_hc(
+                fq,
+                &format!("{lp}attn_hyper_connection."),
+                s,
+            )?)),
+            ResidualKind::RmsNorm => ResidualWeights::RmsNorm(upload_bf16(
+                fq,
+                &format!("{lp}input_layernorm.weight"),
+                s,
+            )?),
+        };
+        let attn = if geom.is_full_attn(l) {
+            AttnWeights::Full(load_full_attn(fq, l, geom, plan, s)?)
+        } else {
+            AttnWeights::Gdn(load_gdn(fq, l, geom, plan, s)?)
+        };
+        let mlp_res = match geom.residual {
+            ResidualKind::HyperConn4 { .. } => ResidualWeights::HyperConn(Box::new(load_hc(
+                fq,
+                &format!("{lp}mlp_hyper_connection."),
+                s,
+            )?)),
+            ResidualKind::RmsNorm => ResidualWeights::RmsNorm(upload_bf16(
+                fq,
+                &format!("{lp}post_attention_layernorm.weight"),
+                s,
+            )?),
+        };
+        let ffn = match geom.ffn {
+            FfnKind::Moe { .. } => FfnWeights::Moe(load_moe(fq, l, geom, plan, s)?),
+            FfnKind::DenseSwiGlu { .. } => {
+                FfnWeights::DenseSwiGlu(load_dense_swiglu(fq, l, geom, plan, s)?)
+            }
+        };
+        layers.push(LayerWeights {
+            ple,
+            attn_res,
+            attn,
+            mlp_res,
+            ffn,
+        });
+    }
+
+    let final_norm = match geom.residual {
+        ResidualKind::HyperConn4 { .. } => {
+            let fhc = format!("{p}hyper_connection_mixer.");
+            FinalNormWeights::HyperConn(FinalHcWeights {
+                hc_norm: upload_bf16(fq, &format!("{fhc}hc_norm.weight"), s)?,
+                w_down: upload_bf16(fq, &format!("{fhc}input_mix_weight_down.weight"), s)?,
+                w_up: upload_bf16(fq, &format!("{fhc}input_mix_weight_up.weight"), s)?,
+            })
+        }
+        ResidualKind::RmsNorm => {
+            FinalNormWeights::RmsNorm(upload_bf16(fq, &format!("{p}norm.weight"), s)?)
+        }
+    };
+
+    let vocab0 = plan.vocab_start;
+    let vocab_n = plan.vocab_len();
+    let lm_head = load_plain8_rows(
+        fq,
+        "lm_head.weight",
+        &[(vocab0, vocab0 + vocab_n)],
+        geom.hidden,
+        true,
+        true,
+        s,
+    )?;
+
+    Ok(QwenRankWeights {
+        vocab0,
+        vocab_n,
+        embed_u8,
+        embed_scale,
+        layers,
+        final_norm,
+        lm_head,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec_with_shape(shape: &[usize]) -> TensorRec {
+        TensorRec {
+            name: "t".into(),
+            layer: 0,
+            role: "weight".into(),
+            shape: shape.to_vec(),
+            kind: RecordKind::Exact {
+                dtype: "BF16".into(),
+                data: Span { offset: 0, len: 0 },
+            },
+        }
+    }
+
+    #[test]
+    fn tiled_pack_rejects_unaligned_shapes() {
+        assert!(pack_plain8_tiled(&[0u8; 15 * 32], 15, 32).is_err());
+        assert!(pack_plain8_tiled(&[0u8; 16 * 30], 16, 30).is_err());
+        let ok = pack_plain8_tiled(&[0u8; 16 * 32], 16, 32).unwrap();
+        assert_eq!(ok.len(), 16 * 32);
+    }
+
+    #[test]
+    fn shape_guards_reject_short_records() {
+        let rec = rec_with_shape(&[128, 2048]);
+        check_2d(&rec, "t", 128, 2048).unwrap();
+        assert!(check_2d(&rec, "t", 129, 2048).is_err());
+        assert!(check_2d(&rec, "t", 128, 1024).is_err());
+        assert!(shape2(&rec_with_shape(&[2048, 0]), "t").is_ok());
+        assert!(shape2(&rec_with_shape(&[]), "t").is_err());
+    }
+
+    #[test]
+    fn slices_report_instead_of_panicking() {
+        let v = vec![1u16, 2, 3];
+        assert!(slice(&v, 0..3, "t", "rows").is_ok());
+        let err = slice(&v, 1..4, "t", "rows").unwrap_err();
+        assert!(err.contains("record holds 3"), "{err}");
+    }
+}
