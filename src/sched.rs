@@ -481,7 +481,7 @@ impl<E: ServeBackend> Driver<E> {
         }
         let t_first = a.t_first.unwrap_or_else(Instant::now);
         let decode_s = t_first.elapsed().as_secs_f64();
-        if std::env::var_os("FCL_STEP_STATS").is_some() {
+        if std::env::var_os("LEET_STEP_STATS").is_some() {
             a.timing.report(a.drafted, a.accepted, a.n_gen, decode_s);
         }
         let _ = a.job.tx.send(Event::Done(Done {

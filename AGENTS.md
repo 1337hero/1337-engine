@@ -1,4 +1,4 @@
-# Working on faster-chat-llm
+# Working on 1337 Engine
 
 This is a Rust 2024 application for Qwen inference on AMD gfx1201 GPUs, with HIP
 kernels in C++. Keep the runtime small, typed, and measurable. Do not turn it into

@@ -6,7 +6,7 @@ static NEXT_PROBE: AtomicUsize = AtomicUsize::new(0);
 
 fn compile_probe(body: &str) -> std::process::Output {
     let dir = std::env::temp_dir().join(format!(
-        "fcl-hip-contract-{}-{}",
+        "leet-hip-contract-{}-{}",
         std::process::id(),
         NEXT_PROBE.fetch_add(1, Ordering::Relaxed)
     ));

@@ -1,4 +1,4 @@
-# faster-chat-llm
+# 1337 Engine
 
 FITQ-native Rust + HIP inference engine for **Qwen4-35B-A3B** (with **DFlash2-FITQ-t6** lossless speculative decoding) targeting dual AMD Radeon AI PRO R9700 GPUs (RDNA4 / `gfx1201`, ROCm 7.2).
 
@@ -38,24 +38,24 @@ cargo build --release
 MODEL=/path/to/Qwen4-35B-A3B-FITQ
 
 # Inspect FITQ container
-./target/release/faster-chat-llm inspect "$MODEL"
+./target/release/1337-engine inspect "$MODEL"
 
 # Tokenize / render Qwen4 chat prompt
-./target/release/faster-chat-llm encode "$MODEL" "Hello, world!"
-./target/release/faster-chat-llm render "$MODEL" "What is 2 + 2?" --no-think
+./target/release/1337-engine encode "$MODEL" "Hello, world!"
+./target/release/1337-engine render "$MODEL" "What is 2 + 2?" --no-think
 
 # Exact prompt NLL and perplexity
-./target/release/faster-chat-llm score "$MODEL" "The capital of France is Paris."
+./target/release/1337-engine score "$MODEL" "The capital of France is Paris."
 
 # Greedy generation (auto-loads sibling Qwen4-35B-A3B-DFlash2-FITQ-t6 if present)
-./target/release/faster-chat-llm gen "$MODEL" "Write a Rust binary search." --no-think --n 200
-./target/release/faster-chat-llm gen "$MODEL" "What is 17 * 23?" --n 256 --no-draft
+./target/release/1337-engine gen "$MODEL" "Write a Rust binary search." --no-think --n 200
+./target/release/1337-engine gen "$MODEL" "What is 17 * 23?" --n 256 --no-draft
 
 # B=1 / B=8 decode benchmark + per-phase and Layer-0 kernel microbench
-./target/release/faster-chat-llm bench "$MODEL"
+./target/release/1337-engine bench "$MODEL"
 
 # Multi-protocol HTTP server (OpenAI Chat/Completions/Responses, Anthropic Messages, llama-native)
-./target/release/faster-chat-llm serve "$MODEL" --host 127.0.0.1 --port 8996 --ctx 65536
+./target/release/1337-engine serve "$MODEL" --host 127.0.0.1 --port 8996 --ctx 65536
 ```
 
 ## HTTP Endpoints
@@ -74,12 +74,12 @@ cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 
 # GPU end-to-end parity tests (requires 2× R9700 + Qwen4 FITQ checkpoints on disk)
-cargo test --release --bin faster-chat-llm qwen4_prefill_vs_decode_state_parity -- --ignored --nocapture
-cargo test --release --bin faster-chat-llm qwen4_dflash2_lossless_greedy_parity -- --ignored --nocapture
+cargo test --release --bin 1337-engine qwen4_prefill_vs_decode_state_parity -- --ignored --nocapture
+cargo test --release --bin 1337-engine qwen4_dflash2_lossless_greedy_parity -- --ignored --nocapture
 
 # QSA indexer: oracle match, budget-boundary parity, verify/rollback, decode latency.
 # The engine uses the first two visible HIP devices.
-cargo test --release --bin faster-chat-llm qwen4_qsa -- --ignored --nocapture
+cargo test --release --bin 1337-engine qwen4_qsa -- --ignored --nocapture
 ```
 
 The QSA oracle test reads dumps from `/tmp/qsa_oracle`, regenerated with `tools/qwen4_qsa_oracle.py full 6000` (see its docstring for the fitq venv, `QSA_OUT` and `QSA_PERTURB`).
