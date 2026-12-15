@@ -3,16 +3,9 @@ target/
 *.o
 *.a
 
-# compiled harness binaries (sources stay)
-/bench/bench_hw
-/bench/bench_rccl
-/quality/prestlo-v0
-
-# experiment outputs and scaffolding
+# experiment outputs and logs
 /runs/
 runs-*.log
-/quality/
-/configs/
 *.log
 *.pid
 
@@ -24,7 +17,8 @@ __pycache__/
 .claude/settings.local.json
 
 # weights
-*.gguf
+*.fitq
+*.safetensors
 
 # research notes, not product
 PROMPT.md
