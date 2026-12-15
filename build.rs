@@ -5,24 +5,28 @@ use std::process::Command;
 fn main() {
     let rocm = std::env::var("ROCM_PATH").unwrap_or_else(|_| "/opt/rocm".into());
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let src = "kernels/kernels.cpp";
-    println!("cargo:rerun-if-changed={src}");
+    println!("cargo:rerun-if-changed=kernels/kernels.cpp");
+    println!("cargo:rerun-if-changed=kernels/fitq.cpp");
     println!("cargo:rerun-if-env-changed=ROCM_PATH");
     println!("cargo:rerun-if-env-changed=FCL_KERNEL_FLAGS");
 
+    let extra: Vec<String> = std::env::var("FCL_KERNEL_FLAGS")
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(String::from)
+        .collect();
     let obj = out.join("kernels.o");
-    let status = Command::new(format!("{rocm}/bin/hipcc"))
-        .args(["-O3", "-std=c++17", "--offload-arch=gfx1201", "-fPIC"])
-        .args(
-            std::env::var("FCL_KERNEL_FLAGS")
-                .unwrap_or_default()
-                .split_whitespace(),
-        )
-        .args(["-c", src, "-o"])
-        .arg(&obj)
-        .status()
-        .expect("run hipcc");
-    assert!(status.success(), "hipcc failed");
+    let fitq_obj = out.join("fitq.o");
+    for (src, o) in [("kernels/kernels.cpp", &obj), ("kernels/fitq.cpp", &fitq_obj)] {
+        let status = Command::new(format!("{rocm}/bin/hipcc"))
+            .args(["-O3", "-std=c++17", "--offload-arch=gfx1201", "-fPIC"])
+            .args(&extra)
+            .args(["-c", src, "-o"])
+            .arg(o)
+            .status()
+            .expect("run hipcc");
+        assert!(status.success(), "hipcc failed on {src}");
+    }
 
     let lib = out.join("libfcl_kernels.a");
     let _ = std::fs::remove_file(&lib);
@@ -30,6 +34,7 @@ fn main() {
         .arg("rcs")
         .arg(&lib)
         .arg(&obj)
+        .arg(&fitq_obj)
         .status()
         .expect("run ar");
     assert!(status.success(), "ar failed");
