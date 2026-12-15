@@ -212,6 +212,90 @@ impl Fitq {
         }
     }
 
+    /// An exact `I64` tensor as shipped.
+    pub fn decode_i64(&self, name: &str) -> Result<Vec<i64>, String> {
+        let rec = self.get(name)?;
+        let RecordKind::Exact { dtype, data } = &rec.kind else {
+            return Err(format!("{name}: expected exact"));
+        };
+        if dtype != "I64" {
+            return Err(format!("{name}: expected I64, got {dtype}"));
+        }
+        let raw = self.read_span(*data).map_err(|e| format!("{name}: {e}"))?;
+        if !raw.len().is_multiple_of(8) {
+            return Err(format!(
+                "{name}: byte length {} not a multiple of 8",
+                raw.len()
+            ));
+        }
+        Ok(raw
+            .chunks_exact(8)
+            .map(|b| i64::from_le_bytes(b.try_into().expect("8-byte chunk")))
+            .collect())
+    }
+
+    /// Reference CPU decode of selected rows of an `int8row` / `packedrow` table, equal to
+    /// indexing the fully decoded table. Reads only the selected rows; repeats are allowed.
+    pub fn decode_table_rows(&self, name: &str, rows: &[usize]) -> Result<Vec<f32>, String> {
+        let rec = self.get(name)?;
+        let &[n_rows, d] = rec.shape.as_slice() else {
+            return Err(format!("{name}: table shape {:?} is not 2-D", rec.shape));
+        };
+        if let Some(&bad) = rows.iter().find(|&&r| r >= n_rows) {
+            return Err(format!("{name}: row {bad} out of range [0, {n_rows})"));
+        }
+        let row_span = |part: Span, r: usize, len: usize| -> Result<Span, String> {
+            let start = r * len;
+            if start + len > part.len {
+                return Err(format!(
+                    "{name}: row {r} runs past its {}-byte part",
+                    part.len
+                ));
+            }
+            Ok(Span {
+                offset: part.offset + start as u64,
+                len,
+            })
+        };
+        let row_scale = |scale: Span, r: usize| -> Result<f32, String> {
+            let raw = self
+                .read_span(row_span(scale, r, 2)?)
+                .map_err(|e| format!("{name}: {e}"))?;
+            Ok(codec::f16_bits_to_f32(u16::from_le_bytes([raw[0], raw[1]])))
+        };
+        let mut out = Vec::with_capacity(rows.len() * d);
+        match &rec.kind {
+            RecordKind::Int8Row { scale, u8_part } => {
+                for &r in rows {
+                    let s = row_scale(*scale, r)?;
+                    let q = self
+                        .read_span(row_span(*u8_part, r, d)?)
+                        .map_err(|e| format!("{name}: {e}"))?;
+                    out.extend(q.iter().map(|&v| s * (v as f32 - 128.0)));
+                }
+            }
+            RecordKind::PackedRow {
+                code,
+                unit,
+                scale,
+                streams,
+            } => {
+                let row_bytes = 4 * code.row_words(d);
+                let centre = code.centre();
+                for &r in rows {
+                    let s = row_scale(*scale, r)?;
+                    let raw = self
+                        .read_span(row_span(*streams, r, row_bytes)?)
+                        .map_err(|e| format!("{name}: {e}"))?;
+                    let q = codec::decode_packed_rows_q(&raw, 1, d, *code);
+                    out.extend(q.iter().map(|&v| ((v as f32 - centre) * *unit) * s));
+                }
+            }
+            _ => return Err(format!("{name:?} is not an int8row / packedrow table")),
+        }
+        Ok(out)
+    }
+
     /// Reference CPU decode: returns `(rotated_or_table_f32, unrotated_f32)`.
     pub fn decode_f32(&self, name: &str) -> Result<(Vec<f32>, Vec<f32>), String> {
         let rec = self.get(name)?;
