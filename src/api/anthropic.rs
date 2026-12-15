@@ -25,13 +25,8 @@ pub fn parse_request(
     default_kwargs: &Map<String, Value>,
     defaults: &SampleParams,
 ) -> Result<GenRequest, String> {
-    // Convert messages to OpenAI format for the template
     let messages = convert_messages_to_openai(req)?;
-
-    // Convert tools to OpenAI format
     let tools = convert_tools(req.get("tools"));
-
-    // Handle tool_choice
     let tools = match req.get("tool_choice") {
         Some(obj) if obj.get("type").and_then(Value::as_str) == Some("none") => None,
         _ => tools,
@@ -48,7 +43,6 @@ pub fn parse_request(
     let prompt_ids = Some(template.encode(tok, &messages, tools.as_ref(), &kwargs)?);
     let thinking_enabled = template.thinking_enabled(&kwargs);
 
-    // Extract sampling params (Anthropic names)
     let f = |k: &str| req.get(k).and_then(Value::as_f64);
     let u = |k: &str| req.get(k).and_then(Value::as_u64);
     let sampling = SampleParams {
@@ -61,7 +55,6 @@ pub fn parse_request(
             .map_or(0, |d| d.as_nanos() as u64),
     };
 
-    // Extract stop sequences
     let stop = match req.get("stop_sequences") {
         Some(Value::Array(a)) => a
             .iter()
@@ -97,13 +90,11 @@ pub fn parse_request(
 fn convert_messages_to_openai(req: &Value) -> Result<Value, String> {
     let mut messages = Vec::new();
 
-    // Add system message if present
     match req.get("system") {
         Some(Value::String(s)) => {
             messages.push(json!({"role": "system", "content": s}));
         }
         Some(Value::Array(blocks)) => {
-            // System as array of blocks
             let text: String = blocks
                 .iter()
                 .filter_map(|b| {
@@ -122,7 +113,6 @@ fn convert_messages_to_openai(req: &Value) -> Result<Value, String> {
         _ => {}
     }
 
-    // Convert each message
     let msgs = req
         .get("messages")
         .and_then(Value::as_array)
@@ -135,7 +125,6 @@ fn convert_messages_to_openai(req: &Value) -> Result<Value, String> {
                 messages.push(json!({"role": role, "content": s}));
             }
             Some(Value::Array(blocks)) => {
-                // Convert content blocks
                 let ContentBlocks {
                     text,
                     tool_calls,
@@ -144,7 +133,6 @@ fn convert_messages_to_openai(req: &Value) -> Result<Value, String> {
 
                 if role == "assistant" {
                     if !tool_calls.is_empty() {
-                        // Assistant with tool calls
                         let tc: Vec<Value> = tool_calls
                             .iter()
                             .map(|(id, name, input)| {
@@ -167,7 +155,6 @@ fn convert_messages_to_openai(req: &Value) -> Result<Value, String> {
                         messages.push(json!({"role": "assistant", "content": text}));
                     }
                 } else if role == "user" {
-                    // Add tool results as separate tool messages first
                     for (id, content) in &tool_results {
                         messages.push(json!({
                             "role": "tool",
@@ -210,10 +197,7 @@ fn parse_content_blocks(blocks: &[Value]) -> Result<ContentBlocks, String> {
                 }
             }
             Some("thinking") => {
-                // Thinking blocks are passed through as text with markers
-                if let Some(_t) = block.get("thinking").and_then(Value::as_str) {
-                    // The template handles thinking, so we don't add markers here
-                }
+                // The template renders thinking, so request thinking blocks carry nothing.
             }
             Some("tool_use") => {
                 let id = block
@@ -266,7 +250,7 @@ fn parse_content_blocks(blocks: &[Value]) -> Result<ContentBlocks, String> {
     })
 }
 
-/// Convert Anthropic tools to OpenAI format for the template.
+/// Anthropic tool definitions in the shape the chat template expects.
 fn convert_tools(tools: Option<&Value>) -> Option<Value> {
     let arr = tools?.as_array()?;
     let converted: Vec<Value> = arr
@@ -295,7 +279,6 @@ fn convert_tools(tools: Option<&Value>) -> Option<Value> {
     }
 }
 
-/// Generate message ID.
 fn gen_id() -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -303,7 +286,6 @@ fn gen_id() -> String {
     format!("msg_{:x}", now)
 }
 
-/// Build usage object.
 fn usage(d: &Done) -> Value {
     json!({
         "input_tokens": d.prompt_tokens,
@@ -313,7 +295,6 @@ fn usage(d: &Done) -> Value {
     })
 }
 
-/// Determine stop reason from Done.
 fn stop_reason(d: &Done, has_tool_calls: bool) -> &'static str {
     if has_tool_calls {
         return "tool_use";
@@ -364,7 +345,6 @@ pub fn handle_sync(
         return anthropic_error("api_error", "engine stopped");
     };
 
-    // Build content blocks
     let mut blocks = Vec::new();
 
     if !reasoning.is_empty() && thinking_enabled {
@@ -382,7 +362,6 @@ pub fn handle_sync(
         }));
     }
 
-    // Add tool_use blocks
     for block in tool_calls_to_anthropic(&calls) {
         blocks.push(block);
     }
@@ -419,7 +398,6 @@ pub fn handle_stream(
         conn.flush()
     };
 
-    // message_start
     send(
         &mut conn,
         "message_start",
@@ -451,7 +429,6 @@ pub fn handle_stream(
             Event::Text(t) => {
                 let (r, c) = split.push(&t, false);
 
-                // Emit thinking deltas
                 if !r.is_empty() && thinking_enabled {
                     if !thinking_started {
                         send(
@@ -476,10 +453,8 @@ pub fn handle_stream(
                     )?;
                 }
 
-                // Parse tool calls
                 let (safe, calls) = tool_parser.push(&c, false);
 
-                // Emit text deltas
                 if !safe.is_empty() {
                     if !text_started {
                         if thinking_started {
@@ -519,7 +494,6 @@ pub fn handle_stream(
             }
             Event::Logprobs(_) => {}
             Event::Done(d) => {
-                // Flush
                 let (r, c) = split.push("", true);
                 if !r.is_empty() && thinking_enabled && !thinking_started {
                     send(
@@ -583,7 +557,6 @@ pub fn handle_stream(
                     )?;
                 }
 
-                // Close text block if open
                 if text_started || thinking_started {
                     send(
                         &mut conn,
@@ -596,7 +569,6 @@ pub fn handle_stream(
                     block_idx += 1;
                 }
 
-                // Emit tool_use blocks
                 for call in &all_calls {
                     send(
                         &mut conn,
@@ -635,7 +607,6 @@ pub fn handle_stream(
                     block_idx += 1;
                 }
 
-                // message_delta with stop_reason and usage
                 send(
                     &mut conn,
                     "message_delta",
@@ -649,7 +620,6 @@ pub fn handle_stream(
                     }),
                 )?;
 
-                // message_stop
                 send(
                     &mut conn,
                     "message_stop",

@@ -81,7 +81,6 @@ pub fn parse_request(
     default_kwargs: &Map<String, Value>,
     defaults: &SampleParams,
 ) -> Result<GenRequest, String> {
-    // Validate n parameter
     if let Some(n) = req.get("n").and_then(Value::as_u64)
         && n > 1
     {
@@ -90,7 +89,6 @@ pub fn parse_request(
 
     let messages = req.get("messages").ok_or("missing messages")?;
 
-    // Handle tool_choice
     let tools = match req.get("tool_choice") {
         Some(Value::String(s)) if s == "none" => None,
         _ => req.get("tools"),
@@ -223,7 +221,6 @@ pub fn handle_sync(
         }
     }
 
-    // Flush
     let (r, c) = split.push("", true);
     reasoning.push_str(&r);
     let (safe_text, found) = tool_parser.push(&c, true);
@@ -234,12 +231,10 @@ pub fn handle_sync(
         return openai_error("engine stopped", "server_error", None);
     };
 
-    // Build message
     let mut msg = json!({"role": "assistant"});
 
     if !calls.is_empty() {
         msg["tool_calls"] = tool_calls_to_openai(&calls);
-        // Content may be empty when only tool calls
         if !content.is_empty() {
             msg["content"] = Value::String(content);
         } else {
@@ -253,7 +248,6 @@ pub fn handle_sync(
         msg["reasoning_content"] = Value::String(reasoning);
     }
 
-    // Determine finish reason
     let finish_reason = if !calls.is_empty() && has_tools {
         "tool_calls"
     } else {
@@ -324,7 +318,6 @@ pub fn handle_stream(
     // Tokens scored but not yet attached to a chunk.
     let mut scored: Vec<Value> = Vec::new();
 
-    // Initial chunk with role
     send(
         &mut conn,
         &chunk(
@@ -348,7 +341,6 @@ pub fn handle_stream(
                         &chunk(json!({"reasoning_content": r}), Value::Null, &mut scored),
                     )?;
                 }
-                // Parse tool calls; only emit safe text
                 let (safe_text, calls) = tool_parser.push(&c, false);
                 if !safe_text.is_empty() {
                     send(
@@ -364,7 +356,6 @@ pub fn handle_stream(
                 }
             }
             Event::Done(d) => {
-                // Flush remaining
                 let (r, c) = split.push("", true);
                 if !r.is_empty() {
                     send(
@@ -381,7 +372,6 @@ pub fn handle_stream(
                 }
                 all_calls.extend(calls);
 
-                // Emit tool calls if any
                 if !all_calls.is_empty() {
                     let mut tc = tool_calls_to_openai(&all_calls);
                     if let Some(calls) = tc.as_array_mut() {
@@ -395,7 +385,6 @@ pub fn handle_stream(
                     )?;
                 }
 
-                // Finish reason
                 let finish_reason = if !all_calls.is_empty() && has_tools {
                     "tool_calls"
                 } else {

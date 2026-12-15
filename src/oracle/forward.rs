@@ -1325,7 +1325,6 @@ mod tests {
         add_bf16(format!("{l1}mlp.up_proj.weight"), vec![inter, h], 0.05);
         add_bf16(format!("{l1}mlp.down_proj.weight"), vec![h, inter], 0.05);
 
-        // Final norm
         add_bf16(format!("{prefix}norm.weight"), vec![h], 0.0);
 
         let hdr = serde_json::json!({

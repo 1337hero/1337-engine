@@ -198,9 +198,9 @@ __global__ void k_fitq_had_out128(float * __restrict__ y, const uint32_t * __res
     }
 }
 
-// FITQ plain8 GEMM in rotated basis: u8 weights (centre = 128 -> flip MSB to int8, zero offset term!).
-// Wait: u8 - 128 is exact int8 in [-128, 127], and (q ^ 0x80808080) turns u8 in [0,255] into int8(q - 128)!
-// Check: q=0 -> 0x80 = -128; q=128 -> 0x00 = 0; q=255 -> 0x7f = +127! ZERO xtot offset needed!
+// FITQ plain8 GEMM in rotated basis: u8 weights (centre = 128). Flipping the MSB turns
+// u8 q into int8(q - 128) exactly -- q=0 -> 0x80 = -128, q=128 -> 0x00 = 0,
+// q=255 -> 0x7f = +127 -- so no xtot centre-offset term is needed.
 template <int NW>
 __global__ void k_fitq_plain8(const uint8_t * __restrict__ U8, const _Float16 * __restrict__ s_row,
                               const int8_t * __restrict__ xq, const float * __restrict__ xd,
