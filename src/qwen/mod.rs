@@ -2,7 +2,14 @@
 
 pub mod dflash;
 pub mod engine;
+mod forward;
 pub mod geom;
+#[cfg(test)]
+mod geom_tests;
+mod profile;
+mod spec;
+#[cfg(test)]
+mod tests;
 pub mod weights;
 
 pub const N_LAYERS: usize = 40;

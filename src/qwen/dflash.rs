@@ -6,7 +6,8 @@ use std::time::Instant;
 use crate::fitq::codec::CodeName;
 use crate::fitq::{Fitq, RecordKind};
 use crate::hip::{self, DevBuf, Stream};
-use crate::qwen::{EPS, HIDDEN};
+use crate::qwen::geom::QwenGeom;
+use crate::qwen::{EPS, HIDDEN, VOCAB};
 
 pub const DF2_LAYERS: usize = 5;
 pub const DF2_BLOCK: usize = 8;
@@ -158,7 +159,23 @@ fn load_packed(fq: &Fitq, name: &str, s: Stream) -> Result<PackedDev, String> {
 }
 
 impl DFlash2Drafter {
-    pub fn load(path: &Path, dev: usize, s: Stream) -> Result<Self, String> {
+    /// Load the DFlash2 block drafter. Its buffers and kernels are fixed to the
+    /// Qwen4 geometry (`HIDDEN`, `EPS`, `VOCAB`), so reject any other model instead
+    /// of drafting with wrong strides.
+    pub fn load(path: &Path, dev: usize, s: Stream, geom: &QwenGeom) -> Result<Self, String> {
+        if geom.hidden != HIDDEN || geom.vocab != VOCAB || geom.rms_norm_eps != EPS {
+            return Err(format!(
+                "DFlash2 drafter is built for hidden={HIDDEN} vocab={VOCAB} eps={EPS}, \
+                 model has hidden={} vocab={} eps={}",
+                geom.hidden, geom.vocab, geom.rms_norm_eps
+            ));
+        }
+        if geom.hc_streams() != 4 {
+            return Err(format!(
+                "DFlash2 drafter needs 4 hyper-connection streams, model has {}",
+                geom.hc_streams()
+            ));
+        }
         let t0 = Instant::now();
         hip::set_device(dev);
         let fq_path = if path.is_dir() {

@@ -4,6 +4,29 @@ use serde_json::Value;
 
 use crate::fitq::{Fitq, RecordKind};
 
+/// Shape contract of the HIP kernels. The kernels trade generality for fixed
+/// shared-memory tiles and warp-wide reductions, so a geometry outside these
+/// limits cannot execute correctly; `validate_kernel_contract` rejects it up front.
+pub const QSA_HEAD_DIM: usize = 256;
+pub const QSA_MAX_ROTARY: usize = 128;
+pub const GDN_HEAD_DIM: usize = 128;
+pub const IDX_HEADS: usize = 4;
+pub const IDX_DIM: usize = 128;
+pub const IDX_GROUP: usize = 4;
+/// `k_fitq_qsa_idx_topk` and `k_fitq_qsa_attn_sparse` address `sel[b * IDX_SEL_STRIDE + i]`.
+pub const IDX_SEL_STRIDE: usize = 512;
+pub const IDX_ROPE_THETA: f32 = 1e7;
+/// `k_fitq_moe_route` holds one partial per 32-thread wave: 16 waves per block.
+pub const MOE_MAX_EXPERTS: usize = 512;
+/// `k_fitq_moe_route` selects into 16-slot shared arrays.
+pub const MOE_MAX_TOP_K: usize = 16;
+/// `k_fitq_moe_swiglu_had_quant` stages `2 * inter_local` floats in `sh[2048]`.
+pub const MOE_MAX_INTER_LOCAL: usize = 1024;
+/// `k_fitq_hc_lora_act_quant` and `k_fitq_hc_up_combine` stage `hc_rank` in `sh[512]`.
+pub const HC_MAX_RANK: usize = 512;
+/// Every kernel reduces along 128-aligned hidden rows (`k_fitq_moe_down_unrot_reduce` grid).
+pub const HIDDEN_ALIGN: usize = 128;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResidualKind {
     HyperConn4 { rank: usize },
@@ -445,7 +468,106 @@ impl QwenGeom {
         }
     }
 
+    /// Reject geometries the HIP kernels cannot execute: their shape limits are
+    /// compile-time constants, not runtime parameters.
+    pub fn validate_kernel_contract(&self) -> Result<(), String> {
+        if self.head_dim != QSA_HEAD_DIM {
+            return Err(format!(
+                "head_dim {} != {}: QSA kernels stride heads by {}",
+                self.head_dim, QSA_HEAD_DIM, QSA_HEAD_DIM
+            ));
+        }
+        if self.rotary_dim == 0
+            || self.rotary_dim > QSA_MAX_ROTARY
+            || !self.rotary_dim.is_multiple_of(2)
+        {
+            return Err(format!(
+                "rotary_dim {} must be even and in 2..={}",
+                self.rotary_dim, QSA_MAX_ROTARY
+            ));
+        }
+        if !self.hidden.is_multiple_of(HIDDEN_ALIGN) {
+            return Err(format!(
+                "hidden {} must be a multiple of {HIDDEN_ALIGN}",
+                self.hidden
+            ));
+        }
+        if self.gdn_d != GDN_HEAD_DIM {
+            return Err(format!(
+                "linear_value_head_dim {} != {GDN_HEAD_DIM}: GDN kernels reduce over {GDN_HEAD_DIM}",
+                self.gdn_d
+            ));
+        }
+        if let ResidualKind::HyperConn4 { rank } = self.residual
+            && rank > HC_MAX_RANK
+        {
+            return Err(format!(
+                "hc_lowrank {rank} > {HC_MAX_RANK} (shared-memory tile)"
+            ));
+        }
+        match self.attn {
+            AttnKind::Qsa {
+                budget,
+                idx_hq,
+                idx_dim,
+                idx_group,
+            } => {
+                if idx_hq != IDX_HEADS || idx_dim != IDX_DIM || idx_group != IDX_GROUP {
+                    return Err(format!(
+                        "indexer {idx_hq}x{idx_dim} over {idx_group}-token groups: kernels require {IDX_HEADS}x{IDX_DIM} over {IDX_GROUP}"
+                    ));
+                }
+                if self.rope_theta != IDX_ROPE_THETA {
+                    return Err(format!(
+                        "rope_theta {} != {IDX_ROPE_THETA}: the indexer rotation is hardcoded",
+                        self.rope_theta
+                    ));
+                }
+                let groups = budget.div_ceil(idx_group);
+                if groups > IDX_SEL_STRIDE {
+                    return Err(format!(
+                        "indexer budget {budget} gives {groups} groups > {IDX_SEL_STRIDE} selection slots"
+                    ));
+                }
+            }
+            AttnKind::DenseGqa => {}
+        }
+        if let FfnKind::Moe {
+            n_experts,
+            top_k,
+            moe_inter,
+            shared_inter,
+        } = self.ffn
+        {
+            if n_experts > MOE_MAX_EXPERTS {
+                return Err(format!(
+                    "num_experts {n_experts} > {MOE_MAX_EXPERTS} (routing block wave bound)"
+                ));
+            }
+            if top_k > MOE_MAX_TOP_K {
+                return Err(format!("num_experts_per_tok {top_k} > {MOE_MAX_TOP_K}"));
+            }
+            if moe_inter > MOE_MAX_INTER_LOCAL {
+                return Err(format!(
+                    "moe_intermediate_size {moe_inter} > {MOE_MAX_INTER_LOCAL} (shared-memory tile)"
+                ));
+            }
+            if !moe_inter.is_multiple_of(HIDDEN_ALIGN) {
+                return Err(format!(
+                    "moe_intermediate_size {moe_inter} must be a multiple of {HIDDEN_ALIGN}"
+                ));
+            }
+            if !shared_inter.is_multiple_of(HIDDEN_ALIGN) {
+                return Err(format!(
+                    "shared_expert_intermediate_size {shared_inter} must be a multiple of {HIDDEN_ALIGN}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self, fitq: &Fitq) -> Result<(), String> {
+        self.validate_kernel_contract()?;
         let p = &self.tensor_prefix;
         let emb = fitq.get(&format!("{p}embed_tokens.weight"))?;
         if emb.shape != [self.vocab, self.hidden] {
@@ -649,216 +771,5 @@ impl ShardPlan {
 
     pub fn gdn_qkvz_dim(&self, geom: &QwenGeom) -> usize {
         self.gdn_conv_dim(geom) + self.gdn_hv_local * geom.gdn_d
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn qwen4_cfg() -> Value {
-        serde_json::json!({
-            "model_type": "qwen4_moe",
-            "text_config": {
-                "model_type": "qwen4_moe_text",
-                "hidden_size": 2048, "num_hidden_layers": 40, "vocab_size": 248320,
-                "hc_lowrank": 256,
-                "linear_num_key_heads": 16, "linear_num_value_heads": 32,
-                "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4,
-                "output_gate_type": "sigmoid",
-                "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256,
-                "indexer_n_heads": 4, "indexer_head_dim": 128, "indexer_budget": 2048,
-                "indexer_compress_ratio": 4,
-                "num_experts": 256, "num_experts_per_tok": 8,
-                "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512,
-                "ple_layer_ids": [2], "ple_embed_dim": 2048, "heads_per_ngram": 8,
-                "ngram_size": 3, "split_ngram_parts": 128,
-                "full_attention_interval": 4, "partial_rotary_factor": 0.25,
-                "rope_parameters": {"rope_theta": 10000000.0}
-            }
-        })
-    }
-
-    fn flash_cfg() -> Value {
-        serde_json::json!({
-            "text_config": {
-                "model_type": "qwen4_exp_text",
-                "hidden_size": 2560, "num_hidden_layers": 48, "vocab_size": 262144,
-                "hc_lowrank": 320,
-                "linear_num_key_heads": 16, "linear_num_value_heads": 48,
-                "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4,
-                "output_gate_type": "sigmoid",
-                "num_attention_heads": 24, "num_key_value_heads": 2, "head_dim": 256,
-                "indexer_n_heads": 4, "indexer_head_dim": 128, "indexer_budget": 2048,
-                "indexer_compress_ratio": 4,
-                "num_experts": 512, "num_experts_per_tok": 10,
-                "moe_intermediate_size": 640, "shared_expert_intermediate_size": 640,
-                "full_attention_interval": 4, "partial_rotary_factor": 0.25,
-                "rope_parameters": {"rope_theta": 10000000.0}
-            }
-        })
-    }
-
-    fn qwen35_cfg() -> Value {
-        serde_json::json!({
-            "model_type": "qwen3_5",
-            "text_config": {
-                "model_type": "qwen3_5_text",
-                "hidden_size": 5120, "num_hidden_layers": 64, "vocab_size": 248320,
-                "linear_num_key_heads": 16, "linear_num_value_heads": 48,
-                "linear_value_head_dim": 128, "linear_conv_kernel_dim": 4,
-                "num_attention_heads": 24, "num_key_value_heads": 4, "head_dim": 256,
-                "intermediate_size": 17408,
-                "full_attention_interval": 4,
-                "rope_parameters": {"rope_theta": 10000000.0, "partial_rotary_factor": 0.25}
-            }
-        })
-    }
-
-    #[test]
-    fn parses_all_three_families() {
-        let q4 = QwenGeom::from_config(&qwen4_cfg(), PlePlacement::Vram).unwrap();
-        assert_eq!(q4.residual, ResidualKind::HyperConn4 { rank: 256 });
-        assert_eq!(q4.hc_dim(), 8192);
-        assert_eq!(q4.gdn_gate_act, GdnGateAct::Sigmoid);
-        assert_eq!(q4.ple.unwrap().layer, 1);
-        assert_eq!(q4.rotary_dim, 64);
-        assert!(matches!(
-            q4.ffn,
-            FfnKind::Moe {
-                n_experts: 256,
-                top_k: 8,
-                ..
-            }
-        ));
-
-        let fl = QwenGeom::from_config(&flash_cfg(), PlePlacement::HostMapped).unwrap();
-        assert_eq!(fl.residual, ResidualKind::HyperConn4 { rank: 320 });
-        assert_eq!(fl.hc_dim(), 10240);
-        assert_eq!(fl.gdn_v_per_k(), 3);
-        assert_eq!(fl.ple.unwrap().placement, PlePlacement::HostMapped);
-
-        let q35 = QwenGeom::from_config(&qwen35_cfg(), PlePlacement::Vram).unwrap();
-        assert_eq!(q35.residual, ResidualKind::RmsNorm);
-        assert_eq!(q35.hc_dim(), 5120);
-        assert_eq!(q35.attn, AttnKind::DenseGqa);
-        assert_eq!(q35.gdn_gate_act, GdnGateAct::Silu);
-        assert_eq!(q35.ffn, FfnKind::DenseSwiGlu { inter: 17408 });
-        assert!(q35.ple.is_none());
-    }
-
-    #[test]
-    fn rejects_unknown_family_and_non_divisible_hq() {
-        let bad = serde_json::json!({"text_config": {"model_type": "llama"}});
-        assert!(QwenGeom::from_config(&bad, PlePlacement::Vram).is_err());
-
-        let q4 = QwenGeom::from_config(&qwen4_cfg(), PlePlacement::Vram).unwrap();
-        assert!(ShardPlan::new(&q4, 1, 0).is_ok());
-        assert!(ShardPlan::new(&q4, 2, 1).is_ok());
-        assert!(ShardPlan::new(&q4, 3, 0).is_err());
-        assert!(ShardPlan::new(&q4, 4, 0).is_err());
-    }
-
-    #[test]
-    fn vocab_and_dense_inter_splits_align_on_128() {
-        for vocab in [248_320usize, 262_144] {
-            for tp in [1, 2, 3] {
-                let mut prev = 0;
-                for r in 0..tp {
-                    let (s, e) = block_range(vocab, 128, tp, r);
-                    assert_eq!(s, prev);
-                    assert!((e - s).is_multiple_of(128));
-                    prev = e;
-                }
-                assert_eq!(prev, vocab);
-            }
-        }
-        assert_eq!(block_range(248_320, 128, 3, 0), (0, 647 * 128));
-        assert_eq!(block_range(248_320, 128, 3, 1), (647 * 128, 1294 * 128));
-        assert_eq!(block_range(248_320, 128, 3, 2), (1294 * 128, 248_320));
-
-        let q35 = QwenGeom::from_config(&qwen35_cfg(), PlePlacement::Vram).unwrap();
-        let lens: Vec<usize> = (0..3)
-            .map(|r| ShardPlan::new(&q35, 3, r).unwrap().dense_inter_len())
-            .collect();
-        assert_eq!(lens, [46 * 128, 45 * 128, 45 * 128]);
-    }
-
-    #[test]
-    fn flash_and_27b_tp3_sharding_matches_spec() {
-        let fl = QwenGeom::from_config(&flash_cfg(), PlePlacement::Vram).unwrap();
-        let plans: Vec<_> = (0..3).map(|r| ShardPlan::new(&fl, 3, r).unwrap()).collect();
-        assert_eq!(
-            plans.iter().map(|p| p.gdn_hk_local).collect::<Vec<_>>(),
-            [6, 5, 5]
-        );
-        assert_eq!(
-            plans.iter().map(|p| p.gdn_hv_local).collect::<Vec<_>>(),
-            [18, 15, 15]
-        );
-        assert_eq!(
-            plans
-                .iter()
-                .map(|p| p.gdn_hv_local * fl.gdn_d)
-                .collect::<Vec<_>>(),
-            [2304, 1920, 1920]
-        );
-        assert_eq!(
-            plans.iter().map(|p| p.hkv_local).collect::<Vec<_>>(),
-            [2, 2, 2]
-        );
-        assert_eq!(
-            plans
-                .iter()
-                .map(|p| p.expert_end - p.expert_start)
-                .collect::<Vec<_>>(),
-            [171, 171, 170]
-        );
-        assert!(
-            plans
-                .iter()
-                .all(|p| p.moe_mode == MoeShardMode::OwnedExperts)
-        );
-
-        let q35 = QwenGeom::from_config(&qwen35_cfg(), PlePlacement::Vram).unwrap();
-        let p35: Vec<_> = (0..3)
-            .map(|r| ShardPlan::new(&q35, 3, r).unwrap())
-            .collect();
-        assert_eq!(
-            p35.iter().map(|p| p.hq_local).collect::<Vec<_>>(),
-            [8, 8, 8]
-        );
-        assert_eq!(
-            p35.iter().map(|p| p.hkv_local).collect::<Vec<_>>(),
-            [4, 4, 4]
-        );
-        assert_eq!(p35[0].kv_group_size, 6);
-        assert_eq!(p35[1].hq_start / p35[1].kv_group_size - p35[1].hkv_start, 1);
-        assert_eq!(
-            (p35[1].hq_start + 4) / p35[1].kv_group_size - p35[1].hkv_start,
-            2
-        );
-    }
-
-    #[test]
-    fn moe_mode_and_ple_host_placement() {
-        let q4 = QwenGeom::from_config(&qwen4_cfg(), PlePlacement::HostMapped).unwrap();
-        assert_eq!(q4.moe_mode(1), MoeShardMode::IntraExpert);
-        assert_eq!(q4.moe_mode(2), MoeShardMode::IntraExpert);
-        assert_eq!(q4.moe_mode(3), MoeShardMode::OwnedExperts);
-        let p = ShardPlan::new(&q4, 2, 1).unwrap();
-        assert_eq!((p.ple_shard_start, p.ple_shard_end), (0, 128));
-
-        let fl = QwenGeom::from_config(&flash_cfg(), PlePlacement::Vram).unwrap();
-        assert_eq!(fl.moe_mode(1), MoeShardMode::IntraExpert);
-        assert_eq!(fl.moe_mode(2), MoeShardMode::OwnedExperts);
-        assert_eq!(fl.moe_mode(3), MoeShardMode::OwnedExperts);
-        let pv: Vec<_> = (0..3)
-            .map(|r| {
-                let p = ShardPlan::new(&fl, 3, r).unwrap();
-                p.ple_shard_end - p.ple_shard_start
-            })
-            .collect();
-        assert_eq!(pv, [43, 43, 42]);
     }
 }
