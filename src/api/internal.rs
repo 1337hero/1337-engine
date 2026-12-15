@@ -33,19 +33,13 @@ pub struct GenRequest {
     pub prompt_text: String,
     /// OR: raw token IDs (for /v1/completions or /completion with token array).
     pub prompt_ids: Option<Vec<u32>>,
-    /// Maximum tokens to generate.
     pub max_tokens: usize,
-    /// Sampling parameters.
     pub sampling: SampleParams,
-    /// Stop sequences (strings).
     pub stop: Vec<String>,
-    /// Whether thinking/reasoning is enabled.
     pub thinking: Thinking,
-    /// Stream the response?
     pub stream: bool,
     /// Include usage in streaming response (OpenAI stream_options).
     pub stream_include_usage: bool,
-    /// Echo the prompt (for /v1/completions).
     pub echo: bool,
     /// Return raw token IDs (llama-native return_tokens).
     pub return_tokens: bool,
@@ -80,7 +74,6 @@ impl Default for GenRequest {
     }
 }
 
-/// Helper to extract sampling params from a JSON request.
 pub fn extract_sampling(req: &Value, defaults: &SampleParams) -> SampleParams {
     let f = |k: &str| req.get(k).and_then(Value::as_f64);
     let u = |k: &str| req.get(k).and_then(Value::as_u64);
@@ -109,7 +102,6 @@ pub fn extract_stop(req: &Value) -> Vec<String> {
     }
 }
 
-/// Merge extra kwargs into a base map.
 pub fn merge_kwargs(base: &Map<String, Value>, extra: Option<&Value>) -> Map<String, Value> {
     let mut m = base.clone();
     if let Some(Value::Object(e)) = extra {
@@ -118,7 +110,6 @@ pub fn merge_kwargs(base: &Map<String, Value>, extra: Option<&Value>) -> Map<Str
     m
 }
 
-/// OpenAI-style error response.
 pub fn openai_error(message: &str, error_type: &str, code: Option<&str>) -> Value {
     let mut err = serde_json::json!({
         "error": {
@@ -132,7 +123,6 @@ pub fn openai_error(message: &str, error_type: &str, code: Option<&str>) -> Valu
     err
 }
 
-/// Anthropic-style error response.
 pub fn anthropic_error(error_type: &str, message: &str) -> Value {
     serde_json::json!({
         "type": "error",

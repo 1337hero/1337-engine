@@ -24,7 +24,6 @@ pub fn parse_request(
     tok: &Tokenizer,
     defaults: &SampleParams,
 ) -> Result<GenRequest, String> {
-    // Validate n parameter
     if let Some(n) = req.get("n").and_then(Value::as_u64)
         && n > 1
     {
@@ -34,7 +33,6 @@ pub fn parse_request(
     let (prompt_text, prompt_ids) = match req.get("prompt") {
         Some(Value::String(s)) => (s.clone(), None),
         Some(Value::Array(arr)) => {
-            // Check if it's an array of token IDs (all numbers)
             let all_numbers = arr.iter().all(Value::is_number);
             if all_numbers {
                 let ids = arr
@@ -43,7 +41,6 @@ pub fn parse_request(
                     .collect::<Result<Vec<_>, _>>()?;
                 (String::new(), Some(ids))
             } else {
-                // Array of strings - concatenate
                 let text = arr
                     .iter()
                     .map(|value| {
@@ -85,7 +82,6 @@ pub fn parse_request(
     })
 }
 
-/// Generate response ID and timestamp.
 fn gen_ids() -> (String, u64) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -95,7 +91,6 @@ fn gen_ids() -> (String, u64) {
     (id, created)
 }
 
-/// Build usage object.
 fn usage(d: &Done) -> Value {
     json!({
         "prompt_tokens": d.prompt_tokens,
@@ -226,7 +221,6 @@ pub fn handle_stream(
         conn.flush()
     };
 
-    // Echo prefix if requested
     if !echo_prefix.is_empty() {
         send(&mut conn, &chunk(echo_prefix, Value::Null, &mut Vec::new()))?;
     }
