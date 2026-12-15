@@ -29,6 +29,14 @@ pub const QSA_HQ: usize = 16;
 pub const QSA_HKV: usize = 2;
 pub const QSA_D: usize = 256;
 
+// QSA sparse indexer (config: indexer_budget=2048, compress_ratio=4, head_dim=128).
+pub const IDX_HEADS: usize = 4; // indexer query heads
+pub const IDX_DIM: usize = 128; // indexer head dim
+pub const IDX_QK_OUT: usize = (IDX_HEADS + 1) * IDX_DIM; // 640 = 4 q heads + 1 k head
+pub const IDX_GROUP: usize = 4; // compress ratio: 4 tokens per group
+pub const IDX_BUDGET: usize = 2048; // token budget -> 512 selected groups + tail
+pub const IDX_NGROUPS: usize = IDX_BUDGET / IDX_GROUP;
+
 // MoE (every layer)
 pub const N_EXPERTS: usize = 256;
 pub const TOP_K: usize = 8;
