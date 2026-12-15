@@ -50,6 +50,11 @@ pub struct Rank {
     peer_a: DevBuf<f32>,
     peer_b: DevBuf<f32>,
     logits: DevBuf<f32>,
+    tile_val: DevBuf<f32>,
+    tile_idx: DevBuf<i32>,
+    hot_tiles: DevBuf<i32>,
+    cand_val: DevBuf<f32>,
+    cand_idx: DevBuf<i32>,
     best: DevBuf<i32>,
     best_peer: DevBuf<i32>,
     /// Draft tokens of the current chain, [step][row].
@@ -102,6 +107,8 @@ pub struct Engine {
     /// Serialises the ranks, so totals overstate a real step; use it for proportions.
     pub prof: Option<RefCell<Prof>>,
     xchg: Option<Xchg>,
+    logits_valid: std::cell::Cell<bool>,
+    last_head_xf_off: std::cell::Cell<usize>,
 }
 
 /// Shared host memory for the cross-card exchange: [rank][parity] data areas, then per-rank flags.
@@ -217,6 +224,11 @@ impl Rank {
             peer_a: f(dm.d),
             peer_b: f(dm.d),
             logits: DevBuf::new(BMAX * dm.vocab),
+            tile_val: DevBuf::new(BMAX * dm.vocab.div_ceil(16)),
+            tile_idx: DevBuf::new(BMAX * dm.vocab.div_ceil(16)),
+            hot_tiles: DevBuf::new(BMAX * hip::HEAD_TOPH),
+            cand_val: DevBuf::new(BMAX * hip::HEAD_TOPH),
+            cand_idx: DevBuf::new(BMAX * hip::HEAD_TOPH),
             best: DevBuf::new(BMAX * 2),
             best_peer: DevBuf::new(BMAX * 2),
             // Downloads include unused row padding between steps.
@@ -326,6 +338,8 @@ impl Engine {
             dump: false,
             prof: None,
             xchg,
+            logits_valid: std::cell::Cell::new(false),
+            last_head_xf_off: std::cell::Cell::new(0),
         }
     }
 
@@ -802,43 +816,83 @@ impl Engine {
     }
 
     /// Queue the final norm (normed hidden rows stay in xf), the LM head and the per-rank argmax.
-    /// The MTP head scores only its pruned vocabulary. A large batch scores only its last row.
-    /// Returns the number of rows scored.
+    /// Uses the 2-bit Lloyd-Max screen + top-H exact Q8_0 verify when `head2` is built, falling
+    /// back to full `pk_gemm` otherwise. A large batch scores only its last row.
     fn head_launch(&self, mtp: bool, bt: &Batch) -> usize {
         let (first, n) = if bt.big { (bt.b - 1, 1) } else { (0, bt.b) };
+        if !mtp {
+            self.last_head_xf_off.set(bt.off + first);
+        }
+        let mut used_screen = false;
         for r in &self.ranks {
             hip::set_device(r.dev);
-            let (w, head) = match (mtp, &r.w.mtp) {
-                (true, Some(m)) => (&m.head_norm, &m.draft_head),
-                _ => (&r.w.out_norm, &r.w.head),
+            let norm_w = match (mtp, &r.w.mtp) {
+                (true, Some(m)) => &m.head_norm,
+                _ => &r.w.out_norm,
             };
-            self.norm(r, Pend::B, w, bt, true);
+            self.norm(r, Pend::B, norm_w, bt, true);
             let (xq, xd) = r.act(bt);
-            unsafe {
-                hip::pk_gemm(
-                    r.s,
-                    head.qs.ptr(),
-                    head.d.ptr(),
-                    xq,
-                    xd,
-                    bt.xs,
-                    first as i32,
-                    r.logits.ptr(),
-                    head.rows as i64,
-                    head.cols as i32,
-                    n as i32,
-                    head.rows as i32,
-                );
+            if let Some(h2) = &r.w.head2 {
+                used_screen = true;
+                // SAFETY: xq/xd have at least first + 16 readable rows; scratch buffers are sized for BMAX.
+                unsafe {
+                    hip::pk_head_screen(
+                        r.s,
+                        h2.w2.ptr(),
+                        h2.d2.ptr(),
+                        r.w.head.qs.ptr(),
+                        r.w.head.d.ptr(),
+                        xq,
+                        xd,
+                        bt.xs,
+                        first as i32,
+                        r.w.head.rows as i64,
+                        r.w.head.cols as i32,
+                        n as i32,
+                        1,
+                        r.tile_val.ptr(),
+                        r.tile_idx.ptr(),
+                        r.hot_tiles.ptr(),
+                        r.cand_val.ptr(),
+                        r.cand_idx.ptr(),
+                        r.best.ptr(),
+                    );
+                }
                 self.t(r, "gemv-head");
-                hip::pk_argmax(
-                    r.s,
-                    r.logits.ptr(),
-                    head.rows as i64,
-                    head.rows as i64,
-                    n as i32,
-                    r.best.ptr(),
-                );
+            } else {
+                let head = match (mtp, &r.w.mtp) {
+                    (true, Some(m)) => m.draft_head.as_ref().unwrap_or(&r.w.head),
+                    _ => &r.w.head,
+                };
+                unsafe {
+                    hip::pk_gemm(
+                        r.s,
+                        head.qs.ptr(),
+                        head.d.ptr(),
+                        xq,
+                        xd,
+                        bt.xs,
+                        first as i32,
+                        r.logits.ptr(),
+                        head.rows as i64,
+                        head.cols as i32,
+                        n as i32,
+                        head.rows as i32,
+                    );
+                    self.t(r, "gemv-head");
+                    hip::pk_argmax(
+                        r.s,
+                        r.logits.ptr(),
+                        head.rows as i64,
+                        head.rows as i64,
+                        n as i32,
+                        r.best.ptr(),
+                    );
+                }
             }
+        }
+        if !mtp {
+            self.logits_valid.set(!used_screen);
         }
         n
     }
@@ -921,7 +975,13 @@ impl Engine {
         }
         for (i, r) in self.ranks.iter().enumerate() {
             hip::set_device(r.dev);
-            let v0 = |r: &Rank| r.w.mtp.as_ref().unwrap().draft_v0 as i32;
+            let v0 = |r: &Rank| {
+                if r.w.head2.is_some() {
+                    r.dims.vocab0 as i32
+                } else {
+                    r.w.mtp.as_ref().unwrap().draft_v0 as i32
+                }
+            };
             // With one rank the "peer" is the rank itself: same pair, same answer.
             let (peer_best, peer_v0) = if self.ranks.len() == 2 {
                 (r.best_peer.ptr(), v0(&self.ranks[1 - i]))
@@ -1362,20 +1422,51 @@ impl Engine {
         }
     }
 
-    /// Copy the last row's full logits (all ranks, vocab order) to the host.
+    /// Copy the requested scored row's full logits (all ranks, vocab order) to the host.
+    /// When `head_screen` skipped writing `r.logits`, computes that single row on demand from `xf`.
     pub fn logits(&self, row: usize) -> Vec<f32> {
         let mut out = vec![0f32; self.hp.vocab];
+        let valid = self.logits_valid.get();
+        let xf_row = self.last_head_xf_off.get() + row;
         for r in &self.ranks {
             hip::set_device(r.dev);
             let dst = &mut out[r.dims.vocab0..r.dims.vocab0 + r.dims.vocab];
             unsafe {
+                let src = if valid {
+                    r.logits.ptr().add(row * r.dims.vocab)
+                } else {
+                    hip::pk_quant_rows(
+                        r.s,
+                        r.xf.ptr().add(xf_row * self.hp.d),
+                        self.hp.d as i32,
+                        1,
+                        r.xq.ptr(),
+                        r.xd.ptr(),
+                        BMAX as i32,
+                    );
+                    hip::pk_gemm(
+                        r.s,
+                        r.w.head.qs.ptr(),
+                        r.w.head.d.ptr(),
+                        r.xq.ptr(),
+                        r.xd.ptr(),
+                        BMAX as i32,
+                        0,
+                        r.logits.ptr(),
+                        r.w.head.rows as i64,
+                        r.w.head.cols as i32,
+                        1,
+                        r.dims.vocab as i32,
+                    );
+                    r.logits.ptr()
+                };
                 hip::download_raw(
                     dst.as_mut_ptr() as *mut u8,
-                    r.logits.ptr().add(row * r.dims.vocab) as *const u8,
+                    src as *const u8,
                     dst.len() * 4,
                     r.s,
-                )
-            };
+                );
+            }
             hip::sync(r.s);
         }
         out

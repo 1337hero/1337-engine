@@ -1,0 +1,731 @@
+//! Parallel TP=2 weight loader for `Qwen4-35B-A3B-FITQ/model.fitq`.
+
+use crate::fitq::codec::CodeName;
+use crate::fitq::{Fitq, RecordKind, Span};
+use crate::hip::{self, DevBuf, Stream};
+use crate::qwen4::{
+    GDN_D, GDN_HK, GDN_HV, HC_DIM, HC_RANK, HIDDEN, MOE_INTER, N_EXPERTS, N_LAYERS, PLE_HEADS,
+    PLE_LAYER, PLE_SHARD_ROWS, PLE_SHARDS, QSA_D, QSA_HKV, QSA_HQ, SHARED_INTER, VOCAB,
+    is_qsa_layer,
+};
+
+pub struct Plain8Dev {
+    pub u8_w: DevBuf<u8>,
+    pub s_row: DevBuf<u16>,
+    pub sign_in: Option<DevBuf<u32>>,
+    pub out_signs: Option<DevBuf<u32>>,
+    pub rows: usize,
+    pub cols: usize,
+    pub rot_in: usize,
+    pub rot_out: usize,
+}
+
+pub struct HcWeights {
+    pub hc_norm: DevBuf<u16>,      // [8192] BF16
+    pub w_down: Plain8Dev,         // [256, 8192] rot=(8192, 128)
+    pub w_up: Plain8Dev,           // [8192, 256] rot=(256, 128)
+    pub w_inject: DevBuf<u16>,     // [4, 8192] BF16
+}
+
+pub struct FinalHcWeights {
+    pub hc_norm: DevBuf<u16>,  // [8192] BF16
+    pub w_down: DevBuf<u16>,   // [256, 8192] BF16
+    pub w_up: DevBuf<u16>,     // [8192, 256] BF16
+}
+
+pub struct PleWeights {
+    pub shard_base: usize,
+    pub n_local_shards: usize,
+    pub unit: f32,
+    pub _shard_streams: Vec<DevBuf<u32>>,
+    pub _shard_scales: Vec<DevBuf<u16>>,
+    pub shard_streams_ptrs: DevBuf<u64>,
+    pub shard_scales_ptrs: DevBuf<u64>,
+    pub key_proj: Plain8Dev,     // [8192, 2048]
+    pub value_proj: Plain8Dev,   // [2048, 2048] (shares sign_in with key_proj)
+    pub norm_key: DevBuf<u16>,   // [8192] BF16
+    pub norm_query: DevBuf<u16>, // [8192] BF16
+    pub norm_conv: DevBuf<u16>,  // [8192] BF16
+    pub conv1d: DevBuf<u16>,     // [8192, 4] BF16
+}
+
+pub struct GdnWeights {
+    pub hk_local: usize,
+    pub hv_local: usize,
+    pub in_proj_qkv: Plain8Dev, // [4096, 2048] local (1024+1024+2048)
+    pub in_proj_z: Plain8Dev,   // [2048, 2048] local (shares sign_in with in_proj_qkv)
+    pub in_proj_a: DevBuf<u16>, // [16, 2048] local BF16
+    pub in_proj_b: DevBuf<u16>, // [16, 2048] local BF16
+    pub conv1d: DevBuf<u16>,    // [4096, 4] local BF16
+    pub a_log: DevBuf<u16>,     // [16] local BF16
+    pub dt_bias: DevBuf<u16>,   // [16] local BF16
+    pub norm_w: DevBuf<u16>,    // [128] BF16 (plain, not zero-centered)
+    pub out_proj: Plain8Dev,    // [2048, 2048] local col-shard
+}
+
+pub struct QsaWeights {
+    pub hq_local: usize,
+    pub hkv_local: usize,
+    pub q_proj: Plain8Dev,    // [4096, 2048] local (8 Q heads * 512)
+    pub k_proj: DevBuf<u16>,  // [256, 2048] local BF16
+    pub v_proj: DevBuf<u16>,  // [256, 2048] local BF16
+    pub q_norm: DevBuf<u16>,  // [256] BF16
+    pub k_norm: DevBuf<u16>,  // [256] BF16
+    pub o_proj: Plain8Dev,    // [2048, 2048] local col-shard
+}
+
+pub enum AttnWeights {
+    Gdn(GdnWeights),
+    Qsa(QsaWeights),
+}
+
+pub struct MoeWeights {
+    pub router: DevBuf<u16>, // [256, 2048] BF16
+    // Routed experts (TP-sharded: gate_up [512, 2048], down [2048, 256] per rank)
+    pub gu_sign_in: DevBuf<u32>,     // [64] u32 (shared 2048-bit input sign)
+    pub gu_streams: DevBuf<u32>,     // packed streams for all 256 experts concatenated
+    pub gu_word_off: DevBuf<i64>,    // [256]
+    pub gu_is_t6: DevBuf<u8>,        // [256]
+    pub gu_srow: DevBuf<u16>,        // [256 * 512] fp16
+    pub gu_units: DevBuf<f32>,       // [256]
+    pub gu_out_signs: DevBuf<u32>,   // [256 * 16] u32 (512 bits per expert)
+    pub down_in_signs: DevBuf<u32>,  // [256 * 8] u32 (256 bits per expert)
+    pub down_streams: DevBuf<u32>,   // packed streams for all 256 experts concatenated
+    pub down_word_off: DevBuf<i64>,  // [256]
+    pub down_is_t6: DevBuf<u8>,      // [256]
+    pub down_srow: DevBuf<u16>,      // [256 * 2048] fp16
+    pub down_units: DevBuf<f32>,     // [256]
+    pub down_out_signs: DevBuf<u32>, // [256 * 64] u32 (2048 bits per expert)
+    // Shared expert (replicated BF16; only added on rank 0 before allreduce, or post-allreduce)
+    pub shared_gate: DevBuf<u16>,      // [512, 2048]
+    pub shared_up: DevBuf<u16>,        // [512, 2048]
+    pub shared_down: DevBuf<u16>,      // [2048, 512]
+    pub shared_gate_proj: DevBuf<u16>, // [1, 2048]
+}
+
+pub struct LayerWeights {
+    pub ple: Option<PleWeights>,
+    pub attn_hc: HcWeights,
+    pub attn: AttnWeights,
+    pub mlp_hc: HcWeights,
+    pub moe: MoeWeights,
+}
+
+pub struct Qwen4RankWeights {
+    pub rank: usize,
+    pub vocab0: usize,
+    pub vocab_n: usize,
+    pub embed_u8: DevBuf<u8>,
+    pub embed_scale: DevBuf<u16>,
+    pub layers: Vec<LayerWeights>,
+    pub final_hc: FinalHcWeights,
+    pub lm_head: Plain8Dev,
+}
+
+pub struct PleHashMeta {
+    pub mult: [i64; 3],
+    pub sizes: [i64; PLE_HEADS],
+    pub offs: [i64; PLE_HEADS],
+}
+
+pub fn load_ple_hash_meta(fq: &Fitq) -> Result<PleHashMeta, String> {
+    let base = format!("model.language_model.layers.{PLE_LAYER}.ple.ple_embedding.");
+    let mult_v = read_exact_i64(fq, &format!("{base}layer_multipliers"))?;
+    let sizes_v = read_exact_i64(fq, &format!("{base}ngram_heads_vocab_sizes"))?;
+    let offs_v = read_exact_i64(fq, &format!("{base}ngram_heads_offsets"))?;
+    Ok(PleHashMeta {
+        mult: mult_v.try_into().map_err(|_| "layer_multipliers len != 3")?,
+        sizes: sizes_v
+            .try_into()
+            .map_err(|_| "ngram_heads_vocab_sizes len != 16")?,
+        offs: offs_v
+            .try_into()
+            .map_err(|_| "ngram_heads_offsets len != 16")?,
+    })
+}
+
+fn read_exact_i64(fq: &Fitq, name: &str) -> Result<Vec<i64>, String> {
+    let rec = fq.get(name)?;
+    let RecordKind::Exact { dtype, data } = &rec.kind else {
+        return Err(format!("{name}: expected exact"));
+    };
+    if dtype != "I64" {
+        return Err(format!("{name}: expected I64, got {dtype}"));
+    }
+    let raw = fq.read_span(*data).map_err(|e| format!("{name}: {e}"))?;
+    Ok(raw
+        .chunks_exact(8)
+        .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
+        .collect())
+}
+
+fn bytes_to_u16(raw: &[u8]) -> Vec<u16> {
+    raw.chunks_exact(2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .collect()
+}
+
+fn bytes_to_u32(raw: &[u8]) -> Vec<u32> {
+    raw.chunks_exact(4)
+        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .collect()
+}
+
+fn read_exact_bf16(fq: &Fitq, name: &str) -> Result<Vec<u16>, String> {
+    let rec = fq.get(name)?;
+    let RecordKind::Exact { dtype, data } = &rec.kind else {
+        return Err(format!("{name}: expected exact BF16"));
+    };
+    if dtype != "BF16" {
+        return Err(format!("{name}: expected BF16, got {dtype}"));
+    }
+    let raw = fq.read_span(*data).map_err(|e| format!("{name}: {e}"))?;
+    Ok(bytes_to_u16(&raw))
+}
+
+fn upload_bf16(fq: &Fitq, name: &str, s: Stream) -> Result<DevBuf<u16>, String> {
+    let v = read_exact_bf16(fq, name)?;
+    Ok(DevBuf::from_slice(&v, s))
+}
+
+fn upload_bf16_rows(
+    fq: &Fitq,
+    name: &str,
+    row_ranges: &[(usize, usize)],
+    cols: usize,
+    s: Stream,
+) -> Result<DevBuf<u16>, String> {
+    let full = read_exact_bf16(fq, name)?;
+    let total_rows: usize = row_ranges.iter().map(|(a, b)| b - a).sum();
+    let mut out = Vec::with_capacity(total_rows * cols);
+    for &(r0, r1) in row_ranges {
+        out.extend_from_slice(&full[r0 * cols..r1 * cols]);
+    }
+    Ok(DevBuf::from_slice(&out, s))
+}
+
+fn read_signs_u32(fq: &Fitq, name: &str) -> Result<Vec<u32>, String> {
+    let rec = fq.get(name)?;
+    let RecordKind::Signs { bits, .. } = &rec.kind else {
+        return Err(format!("{name}: expected signs"));
+    };
+    let raw = fq.read_span(*bits).map_err(|e| format!("{name}: {e}"))?;
+    Ok(bytes_to_u32(&raw))
+}
+
+fn read_span_u32(fq: &Fitq, span: Span, ctx: &str) -> Result<Vec<u32>, String> {
+    let raw = fq.read_span(span).map_err(|e| format!("{ctx}: {e}"))?;
+    Ok(bytes_to_u32(&raw))
+}
+
+fn read_span_u16(fq: &Fitq, span: Span, ctx: &str) -> Result<Vec<u16>, String> {
+    let raw = fq.read_span(span).map_err(|e| format!("{ctx}: {e}"))?;
+    Ok(bytes_to_u16(&raw))
+}
+
+fn load_plain8_full(fq: &Fitq, name: &str, load_sign_in: bool, s: Stream) -> Result<Plain8Dev, String> {
+    let rec = fq.get(name)?;
+    let (rows, cols) = (rec.shape[0], rec.shape[1]);
+    load_plain8_rows(fq, name, &[(0, rows)], cols, load_sign_in, s)
+}
+
+fn load_plain8_rows(
+    fq: &Fitq,
+    name: &str,
+    row_ranges: &[(usize, usize)],
+    expected_cols: usize,
+    load_sign_in: bool,
+    s: Stream,
+) -> Result<Plain8Dev, String> {
+    let rec = fq.get(name)?;
+    let RecordKind::Plain8 {
+        rot_in,
+        rot_out,
+        sign_in,
+        s_row,
+        u8_part,
+        out_signs,
+    } = &rec.kind
+    else {
+        return Err(format!("{name}: expected plain8"));
+    };
+    let cols = rec.shape[1];
+    if cols != expected_cols {
+        return Err(format!("{name}: cols {cols} != expected {expected_cols}"));
+    }
+    let total_rows: usize = row_ranges.iter().map(|(a, b)| b - a).sum();
+
+    let u8_all = fq.read_span(*u8_part).map_err(|e| format!("{name}: {e}"))?;
+    let sr_all = read_span_u16(fq, *s_row, name)?;
+    let os_all = match out_signs {
+        Some(sp) => Some(read_span_u32(fq, *sp, name)?),
+        None => None,
+    };
+
+    let mut u8_sub = Vec::with_capacity(total_rows * cols);
+    let mut sr_sub = Vec::with_capacity(total_rows);
+    let mut os_sub = os_all.as_ref().map(|_| Vec::with_capacity(total_rows / 32));
+    for &(r0, r1) in row_ranges {
+        assert!(r0.is_multiple_of(32) && r1.is_multiple_of(32));
+        u8_sub.extend_from_slice(&u8_all[r0 * cols..r1 * cols]);
+        sr_sub.extend_from_slice(&sr_all[r0..r1]);
+        if let (Some(src), Some(dst)) = (&os_all, &mut os_sub) {
+            dst.extend_from_slice(&src[r0 / 32..r1 / 32]);
+        }
+    }
+
+    let sign_in_dev = if load_sign_in {
+        match sign_in {
+            Some(sn) => Some(DevBuf::from_slice(&read_signs_u32(fq, sn)?, s)),
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    Ok(Plain8Dev {
+        u8_w: DevBuf::from_slice(&u8_sub, s),
+        s_row: DevBuf::from_slice(&sr_sub, s),
+        sign_in: sign_in_dev,
+        out_signs: os_sub.map(|v| DevBuf::from_slice(&v, s)),
+        rows: total_rows,
+        cols,
+        rot_in: *rot_in,
+        rot_out: *rot_out,
+    })
+}
+
+fn load_plain8_cols(
+    fq: &Fitq,
+    name: &str,
+    col0: usize,
+    col1: usize,
+    s: Stream,
+) -> Result<Plain8Dev, String> {
+    let rec = fq.get(name)?;
+    let RecordKind::Plain8 {
+        rot_in,
+        rot_out,
+        sign_in,
+        s_row,
+        u8_part,
+        out_signs,
+    } = &rec.kind
+    else {
+        return Err(format!("{name}: expected plain8"));
+    };
+    let (rows, cols) = (rec.shape[0], rec.shape[1]);
+    let sub_cols = col1 - col0;
+    assert!(col0.is_multiple_of(*rot_in) && sub_cols.is_multiple_of(*rot_in));
+
+    let u8_all = fq.read_span(*u8_part).map_err(|e| format!("{name}: {e}"))?;
+    let mut u8_sub = Vec::with_capacity(rows * sub_cols);
+    for r in 0..rows {
+        u8_sub.extend_from_slice(&u8_all[r * cols + col0..r * cols + col1]);
+    }
+    let sr = read_span_u16(fq, *s_row, name)?;
+    let os = match out_signs {
+        Some(sp) => Some(DevBuf::from_slice(&read_span_u32(fq, *sp, name)?, s)),
+        None => None,
+    };
+    let sign_in_dev = match sign_in {
+        Some(sn) => {
+            let full = read_signs_u32(fq, sn)?;
+            Some(DevBuf::from_slice(&full[col0 / 32..col1 / 32], s))
+        }
+        None => None,
+    };
+
+    Ok(Plain8Dev {
+        u8_w: DevBuf::from_slice(&u8_sub, s),
+        s_row: DevBuf::from_slice(&sr, s),
+        sign_in: sign_in_dev,
+        out_signs: os,
+        rows,
+        cols: sub_cols,
+        rot_in: *rot_in,
+        rot_out: *rot_out,
+    })
+}
+
+fn load_hc(fq: &Fitq, prefix: &str, s: Stream) -> Result<HcWeights, String> {
+    Ok(HcWeights {
+        hc_norm: upload_bf16(fq, &format!("{prefix}hc_norm.weight"), s)?,
+        w_down: load_plain8_full(fq, &format!("{prefix}input_mix_weight_down.weight"), true, s)?,
+        w_up: load_plain8_full(fq, &format!("{prefix}input_mix_weight_up.weight"), true, s)?,
+        w_inject: upload_bf16(fq, &format!("{prefix}block_inject_weight.weight"), s)?,
+    })
+}
+
+fn load_ple(fq: &Fitq, rank: usize, n_ranks: usize, s: Stream) -> Result<PleWeights, String> {
+    let p = format!("model.language_model.layers.{PLE_LAYER}.ple.");
+    let per_rank = PLE_SHARDS / n_ranks;
+    let shard_base = rank * per_rank;
+
+    let mut shard_streams = Vec::with_capacity(per_rank);
+    let mut shard_scales = Vec::with_capacity(per_rank);
+    let mut stream_ptrs = Vec::with_capacity(per_rank);
+    let mut scale_ptrs = Vec::with_capacity(per_rank);
+    let mut unit = 0.0f32;
+
+    for sh in shard_base..shard_base + per_rank {
+        let name = format!("{p}ple_embedding.ngram_embedding.shard_{sh}.weight");
+        let rec = fq.get(&name)?;
+        let RecordKind::PackedRow {
+            code,
+            unit: u,
+            scale,
+            streams,
+        } = &rec.kind
+        else {
+            return Err(format!("{name}: expected packedrow"));
+        };
+        if code.name != CodeName::T4 || rec.shape != [PLE_SHARD_ROWS, 128] {
+            return Err(format!("{name}: unexpected packedrow shape/code"));
+        }
+        unit = *u;
+        let st_words = read_span_u32(fq, *streams, &name)?;
+        let sc_vals = read_span_u16(fq, *scale, &name)?;
+        let d_st = DevBuf::from_slice(&st_words, s);
+        let d_sc = DevBuf::from_slice(&sc_vals, s);
+        stream_ptrs.push(d_st.ptr() as u64);
+        scale_ptrs.push(d_sc.ptr() as u64);
+        shard_streams.push(d_st);
+        shard_scales.push(d_sc);
+    }
+
+    Ok(PleWeights {
+        shard_base,
+        n_local_shards: per_rank,
+        unit,
+        _shard_streams: shard_streams,
+        _shard_scales: shard_scales,
+        shard_streams_ptrs: DevBuf::from_slice(&stream_ptrs, s),
+        shard_scales_ptrs: DevBuf::from_slice(&scale_ptrs, s),
+        key_proj: load_plain8_full(fq, &format!("{p}key_proj.weight"), true, s)?,
+        value_proj: load_plain8_full(fq, &format!("{p}value_proj.weight"), false, s)?,
+        norm_key: upload_bf16(fq, &format!("{p}norm_key.weight"), s)?,
+        norm_query: upload_bf16(fq, &format!("{p}norm_query.weight"), s)?,
+        norm_conv: upload_bf16(fq, &format!("{p}norm_conv.weight"), s)?,
+        conv1d: upload_bf16(fq, &format!("{p}conv1d.weight"), s)?,
+    })
+}
+
+fn load_gdn(fq: &Fitq, l: usize, rank: usize, n_ranks: usize, s: Stream) -> Result<GdnWeights, String> {
+    let p = format!("model.language_model.layers.{l}.linear_attn.");
+    let hk_local = GDN_HK / n_ranks;
+    let hv_local = GDN_HV / n_ranks;
+    let k0 = rank * hk_local * GDN_D;
+    let k1 = k0 + hk_local * GDN_D;
+    let v0 = rank * hv_local * GDN_D;
+    let v1 = v0 + hv_local * GDN_D;
+
+    let qkv_ranges = [
+        (k0, k1),
+        (GDN_HK * GDN_D + k0, GDN_HK * GDN_D + k1),
+        (2 * GDN_HK * GDN_D + v0, 2 * GDN_HK * GDN_D + v1),
+    ];
+
+    let vh0 = rank * hv_local;
+    let vh1 = vh0 + hv_local;
+
+    Ok(GdnWeights {
+        hk_local,
+        hv_local,
+        in_proj_qkv: load_plain8_rows(
+            fq,
+            &format!("{p}in_proj_qkv.weight"),
+            &qkv_ranges,
+            HIDDEN,
+            true,
+            s,
+        )?,
+        in_proj_z: load_plain8_rows(
+            fq,
+            &format!("{p}in_proj_z.weight"),
+            &[(v0, v1)],
+            HIDDEN,
+            false,
+            s,
+        )?,
+        in_proj_a: upload_bf16_rows(fq, &format!("{p}in_proj_a.weight"), &[(vh0, vh1)], HIDDEN, s)?,
+        in_proj_b: upload_bf16_rows(fq, &format!("{p}in_proj_b.weight"), &[(vh0, vh1)], HIDDEN, s)?,
+        conv1d: upload_bf16_rows(fq, &format!("{p}conv1d.weight"), &qkv_ranges, 4, s)?,
+        a_log: upload_bf16_rows(fq, &format!("{p}A_log"), &[(vh0, vh1)], 1, s)?,
+        dt_bias: upload_bf16_rows(fq, &format!("{p}dt_bias"), &[(vh0, vh1)], 1, s)?,
+        norm_w: upload_bf16(fq, &format!("{p}norm.weight"), s)?,
+        out_proj: load_plain8_cols(fq, &format!("{p}out_proj.weight"), v0, v1, s)?,
+    })
+}
+
+fn load_qsa(fq: &Fitq, l: usize, rank: usize, n_ranks: usize, s: Stream) -> Result<QsaWeights, String> {
+    let p = format!("model.language_model.layers.{l}.self_attn.");
+    let hq_local = QSA_HQ / n_ranks;
+    let hkv_local = QSA_HKV / n_ranks;
+    let qg0 = rank * hq_local * (2 * QSA_D);
+    let qg1 = qg0 + hq_local * (2 * QSA_D);
+    let kv0 = rank * hkv_local * QSA_D;
+    let kv1 = kv0 + hkv_local * QSA_D;
+    let o0 = rank * hq_local * QSA_D;
+    let o1 = o0 + hq_local * QSA_D;
+
+    Ok(QsaWeights {
+        hq_local,
+        hkv_local,
+        q_proj: load_plain8_rows(
+            fq,
+            &format!("{p}q_proj.weight"),
+            &[(qg0, qg1)],
+            HIDDEN,
+            true,
+            s,
+        )?,
+        k_proj: upload_bf16_rows(fq, &format!("{p}k_proj.weight"), &[(kv0, kv1)], HIDDEN, s)?,
+        v_proj: upload_bf16_rows(fq, &format!("{p}v_proj.weight"), &[(kv0, kv1)], HIDDEN, s)?,
+        q_norm: upload_bf16(fq, &format!("{p}q_norm.weight"), s)?,
+        k_norm: upload_bf16(fq, &format!("{p}k_norm.weight"), s)?,
+        o_proj: load_plain8_cols(fq, &format!("{p}o_proj.weight"), o0, o1, s)?,
+    })
+}
+
+fn load_moe(fq: &Fitq, l: usize, rank: usize, n_ranks: usize, s: Stream) -> Result<MoeWeights, String> {
+    let p = format!("model.language_model.layers.{l}.mlp.");
+    let inter_local = MOE_INTER / n_ranks; // 256 at TP=2
+    let i0 = rank * inter_local;
+    let i1 = i0 + inter_local;
+    let tr_i0 = i0 / 16;
+    let tr_i1 = i1 / 16;
+    let tr_u0 = (MOE_INTER + i0) / 16;
+    let tr_u1 = (MOE_INTER + i1) / 16;
+    let nt_c_gu = HIDDEN / 16; // 128
+
+    let tc_d0 = i0 / 16;
+    let tc_d1 = i1 / 16;
+    let nt_c_dn = MOE_INTER / 16; // 32
+    let nt_r_dn = HIDDEN / 16; // 128
+
+    let gu_sign_name = format!("L{l}.in.mlp.experts.gate_up");
+    let gu_sign_in = DevBuf::from_slice(&read_signs_u32(fq, &gu_sign_name)?, s);
+
+    let mut gu_streams = Vec::<u32>::new();
+    let mut gu_word_off = Vec::<i64>::with_capacity(N_EXPERTS);
+    let mut gu_is_t6 = Vec::<u8>::with_capacity(N_EXPERTS);
+    let mut gu_srow = Vec::<u16>::with_capacity(N_EXPERTS * 2 * inter_local);
+    let mut gu_units = Vec::<f32>::with_capacity(N_EXPERTS);
+    let mut gu_out_signs = Vec::<u32>::with_capacity(N_EXPERTS * (2 * inter_local / 32));
+
+    let mut down_in_signs = Vec::<u32>::with_capacity(N_EXPERTS * (inter_local / 32));
+    let mut down_streams = Vec::<u32>::new();
+    let mut down_word_off = Vec::<i64>::with_capacity(N_EXPERTS);
+    let mut down_is_t6 = Vec::<u8>::with_capacity(N_EXPERTS);
+    let mut down_srow = Vec::<u16>::with_capacity(N_EXPERTS * HIDDEN);
+    let mut down_units = Vec::<f32>::with_capacity(N_EXPERTS);
+    let mut down_out_signs = Vec::<u32>::with_capacity(N_EXPERTS * (HIDDEN / 32));
+
+    for e in 0..N_EXPERTS {
+        // gate_up: [1024, 2048] -> row-shard [i0..i1, 512+i0..512+i1]
+        let gu_name = format!("{p}experts.{e}.gate_up");
+        let rec = fq.get(&gu_name)?;
+        let RecordKind::Packed {
+            code,
+            unit,
+            s_row,
+            streams,
+            out_signs,
+            ..
+        } = &rec.kind
+        else {
+            return Err(format!("{gu_name}: expected packed"));
+        };
+        let is_t6 = match code.name {
+            CodeName::T6 => 1u8,
+            CodeName::T4 => 0u8,
+            other => return Err(format!("{gu_name}: unsupported code {other:?}")),
+        };
+        let w = code.w;
+        gu_word_off.push(gu_streams.len() as i64);
+        gu_is_t6.push(is_t6);
+        gu_units.push(*unit);
+
+        let all_st = read_span_u32(fq, *streams, &gu_name)?;
+        let row_words = nt_c_gu * w;
+        gu_streams.extend_from_slice(&all_st[tr_i0 * row_words..tr_i1 * row_words]);
+        gu_streams.extend_from_slice(&all_st[tr_u0 * row_words..tr_u1 * row_words]);
+
+        let sr = read_span_u16(fq, *s_row, &gu_name)?;
+        gu_srow.extend_from_slice(&sr[i0..i1]);
+        gu_srow.extend_from_slice(&sr[MOE_INTER + i0..MOE_INTER + i1]);
+
+        let os = read_span_u32(
+            fq,
+            out_signs.ok_or_else(|| format!("{gu_name}: missing out_signs"))?,
+            &gu_name,
+        )?;
+        gu_out_signs.extend_from_slice(&os[i0 / 32..i1 / 32]);
+        gu_out_signs.extend_from_slice(&os[(MOE_INTER + i0) / 32..(MOE_INTER + i1) / 32]);
+
+        // down: [2048, 512] -> col-shard [i0..i1]
+        let dn_name = format!("{p}experts.{e}.down");
+        let rec = fq.get(&dn_name)?;
+        let RecordKind::Packed {
+            code,
+            unit,
+            sign_in,
+            s_row,
+            streams,
+            out_signs,
+            ..
+        } = &rec.kind
+        else {
+            return Err(format!("{dn_name}: expected packed"));
+        };
+        let is_t6 = match code.name {
+            CodeName::T6 => 1u8,
+            CodeName::T4 => 0u8,
+            other => return Err(format!("{dn_name}: unsupported code {other:?}")),
+        };
+        let w = code.w;
+        down_word_off.push(down_streams.len() as i64);
+        down_is_t6.push(is_t6);
+        down_units.push(*unit);
+
+        let all_st = read_span_u32(fq, *streams, &dn_name)?;
+        for tr in 0..nt_r_dn {
+            let base = (tr * nt_c_dn + tc_d0) * w;
+            let len = (tc_d1 - tc_d0) * w;
+            down_streams.extend_from_slice(&all_st[base..base + len]);
+        }
+        let sr = read_span_u16(fq, *s_row, &dn_name)?;
+        down_srow.extend_from_slice(&sr);
+
+        let os = read_span_u32(
+            fq,
+            out_signs.ok_or_else(|| format!("{dn_name}: missing out_signs"))?,
+            &dn_name,
+        )?;
+        down_out_signs.extend_from_slice(&os);
+
+        let sin_name = sign_in
+            .as_deref()
+            .ok_or_else(|| format!("{dn_name}: missing sign_in"))?;
+        let sin = read_signs_u32(fq, sin_name)?;
+        down_in_signs.extend_from_slice(&sin[i0 / 32..i1 / 32]);
+    }
+
+    Ok(MoeWeights {
+        router: upload_bf16(fq, &format!("{p}gate.weight"), s)?,
+        gu_sign_in,
+        gu_streams: DevBuf::from_slice(&gu_streams, s),
+        gu_word_off: DevBuf::from_slice(&gu_word_off, s),
+        gu_is_t6: DevBuf::from_slice(&gu_is_t6, s),
+        gu_srow: DevBuf::from_slice(&gu_srow, s),
+        gu_units: DevBuf::from_slice(&gu_units, s),
+        gu_out_signs: DevBuf::from_slice(&gu_out_signs, s),
+        down_in_signs: DevBuf::from_slice(&down_in_signs, s),
+        down_streams: DevBuf::from_slice(&down_streams, s),
+        down_word_off: DevBuf::from_slice(&down_word_off, s),
+        down_is_t6: DevBuf::from_slice(&down_is_t6, s),
+        down_srow: DevBuf::from_slice(&down_srow, s),
+        down_units: DevBuf::from_slice(&down_units, s),
+        down_out_signs: DevBuf::from_slice(&down_out_signs, s),
+        shared_gate: upload_bf16(fq, &format!("{p}shared_expert.gate_proj.weight"), s)?,
+        shared_up: upload_bf16(fq, &format!("{p}shared_expert.up_proj.weight"), s)?,
+        shared_down: upload_bf16(fq, &format!("{p}shared_expert.down_proj.weight"), s)?,
+        shared_gate_proj: upload_bf16(fq, &format!("{p}shared_expert_gate.weight"), s)?,
+    })
+}
+
+/// Load all weights for `n_ranks` GPUs (TP=2 requires `n_ranks == 2`).
+pub fn load_all_ranks(
+    fq: &Fitq,
+    devs: &[usize],
+) -> Result<Vec<(usize, Stream, Qwen4RankWeights)>, String> {
+    let n_ranks = devs.len();
+    if n_ranks != 2 {
+        return Err(format!("Qwen4 FITQ currently requires TP=2 (2 GPUs), got {n_ranks}"));
+    }
+
+    let mut out = Vec::with_capacity(n_ranks);
+    for (rank, &dev) in devs.iter().enumerate() {
+        hip::set_device(dev);
+        let s = hip::stream_create();
+        let w = load_one_rank(fq, rank, n_ranks, s)?;
+        hip::sync(s);
+        out.push((dev, s, w));
+    }
+    Ok(out)
+}
+
+fn load_one_rank(
+    fq: &Fitq,
+    rank: usize,
+    n_ranks: usize,
+    s: Stream,
+) -> Result<Qwen4RankWeights, String> {
+    // Embed tokens (replicated int8row [248320, 2048])
+    let emb_rec = fq.get("model.language_model.embed_tokens.weight")?;
+    let RecordKind::Int8Row { scale, u8_part } = &emb_rec.kind else {
+        return Err("embed_tokens: expected int8row".into());
+    };
+    let embed_u8 = DevBuf::from_slice(
+        &fq.read_span(*u8_part).map_err(|e| format!("embed u8: {e}"))?,
+        s,
+    );
+    let embed_scale = DevBuf::from_slice(&read_span_u16(fq, *scale, "embed scale")?, s);
+
+    let mut layers = Vec::with_capacity(N_LAYERS);
+    for l in 0..N_LAYERS {
+        let lp = format!("model.language_model.layers.{l}.");
+        let ple = if l == PLE_LAYER {
+            Some(load_ple(fq, rank, n_ranks, s)?)
+        } else {
+            None
+        };
+        let attn_hc = load_hc(fq, &format!("{lp}attn_hyper_connection."), s)?;
+        let attn = if is_qsa_layer(l) {
+            AttnWeights::Qsa(load_qsa(fq, l, rank, n_ranks, s)?)
+        } else {
+            AttnWeights::Gdn(load_gdn(fq, l, rank, n_ranks, s)?)
+        };
+        let mlp_hc = load_hc(fq, &format!("{lp}mlp_hyper_connection."), s)?;
+        let moe = load_moe(fq, l, rank, n_ranks, s)?;
+        layers.push(LayerWeights {
+            ple,
+            attn_hc,
+            attn,
+            mlp_hc,
+            moe,
+        });
+    }
+
+    let fhc = "model.language_model.hyper_connection_mixer.";
+    let final_hc = FinalHcWeights {
+        hc_norm: upload_bf16(fq, &format!("{fhc}hc_norm.weight"), s)?,
+        w_down: upload_bf16(fq, &format!("{fhc}input_mix_weight_down.weight"), s)?,
+        w_up: upload_bf16(fq, &format!("{fhc}input_mix_weight_up.weight"), s)?,
+    };
+
+    let vocab_n = VOCAB / n_ranks;
+    let vocab0 = rank * vocab_n;
+    let lm_head = load_plain8_rows(
+        fq,
+        "lm_head.weight",
+        &[(vocab0, vocab0 + vocab_n)],
+        HIDDEN,
+        true,
+        s,
+    )?;
+
+    let _ = (HC_DIM, HC_RANK, SHARED_INTER);
+
+    Ok(Qwen4RankWeights {
+        rank,
+        vocab0,
+        vocab_n,
+        embed_u8,
+        embed_scale,
+        layers,
+        final_hc,
+        lm_head,
+    })
+}

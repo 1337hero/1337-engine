@@ -3,9 +3,12 @@
 mod api;
 mod chat;
 mod engine;
+#[allow(dead_code)]
+mod fitq;
 mod gguf;
 mod hip;
 mod model;
+mod qwen4;
 mod sampler;
 mod sched;
 mod server;
@@ -56,6 +59,10 @@ fn main() -> ExitCode {
     let cmd = args[1].as_str();
     let path = &args[2];
 
+    if let Some(dir) = qwen4_model_dir(std::path::Path::new(path)) {
+        return fitq_dispatch(cmd, &dir, &args[3..]);
+    }
+
     let gguf = match Gguf::open(path) {
         Ok(g) => g,
         Err(e) => {
@@ -89,6 +96,249 @@ fn main() -> ExitCode {
             None => usage(),
         },
         _ => usage(),
+    }
+}
+
+fn qwen4_model_dir(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    if path.is_dir() && path.join("model.fitq").exists() {
+        return Some(path.to_path_buf());
+    }
+    if path.extension().and_then(|s| s.to_str()) == Some("fitq") {
+        return path.parent().map(std::path::Path::to_path_buf);
+    }
+    None
+}
+
+fn fitq_dispatch(cmd: &str, dir: &std::path::Path, args: &[String]) -> ExitCode {
+    match cmd {
+        "encode" => {
+            let tok = match tokenizer::Tokenizer::from_qwen4_dir(dir) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("tokenizer: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let text = match args.first().map(String::as_str) {
+                Some("-") => std::io::read_to_string(std::io::stdin()).unwrap_or_default(),
+                other => other.unwrap_or("").to_string(),
+            };
+            let ids = tok.encode_segment(&text, false);
+            println!(
+                "{}",
+                ids.iter()
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            println!(
+                "# vocab {} decoded {:?}",
+                tok.vocab_size(),
+                tok.decode(&ids)
+            );
+            ExitCode::SUCCESS
+        }
+        "render" => {
+            let Some(text) = args.first() else {
+                return usage();
+            };
+            let tok = match tokenizer::Tokenizer::from_qwen4_dir(dir) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("tokenizer: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let tmpl = chat::ChatTemplate::qwen4();
+            let msgs = serde_json::json!([{"role": "user", "content": text}]);
+            let kw = think_kwargs(args);
+            match (tmpl.render(&msgs, None, &kw), tmpl.encode(&tok, &msgs, None, &kw)) {
+                (Ok(p), Ok(ids)) => {
+                    println!("{p}");
+                    println!(
+                        "ids {}",
+                        ids.iter()
+                            .map(|i| i.to_string())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    );
+                    ExitCode::SUCCESS
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    eprintln!("{e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "score" => {
+            let tok = match tokenizer::Tokenizer::from_qwen4_dir(dir) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("tokenizer: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let text = match args.first().map(String::as_str) {
+                Some("-") => std::io::read_to_string(std::io::stdin()).unwrap_or_default(),
+                Some(s) => s.to_string(),
+                None => return usage(),
+            };
+            let ids = tok.encode_segment(&text, true);
+            let mut eng = match qwen4::engine::Qwen4Engine::load(dir, ids.len().max(4096)) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("load: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match eng.score(&ids) {
+                Ok((nll, n)) => {
+                    println!("tokens {n} nll {nll:.6} ppl {:.4}", nll.exp());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("score: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "gen" => {
+            let Some(prompt) = args.first() else {
+                return usage();
+            };
+            let max_new: usize = opt(args, "--n").and_then(|s| s.parse().ok()).unwrap_or(64);
+            let max_ctx: usize = opt(args, "--ctx").and_then(|s| s.parse().ok()).unwrap_or(4096);
+            let raw = args.iter().any(|a| a == "--raw");
+            let tok = match tokenizer::Tokenizer::from_qwen4_dir(dir) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("tokenizer: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let ids = if raw {
+                tok.encode_segment(prompt, true)
+            } else {
+                let tmpl = chat::ChatTemplate::qwen4();
+                let msgs = serde_json::json!([{"role": "user", "content": prompt}]);
+                let kw = think_kwargs(args);
+                match tmpl.encode(&tok, &msgs, None, &kw) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("chat: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            };
+            let mut eng = match qwen4::engine::Qwen4Engine::load(dir, max_ctx.max(ids.len() + max_new + 16)) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("load: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let t_pf = std::time::Instant::now();
+            let mut next = match eng.prefill(&ids) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("prefill: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let pf_s = t_pf.elapsed().as_secs_f64();
+            let mut gen_ids = Vec::with_capacity(max_new);
+            let t_dec = std::time::Instant::now();
+            for _ in 0..max_new {
+                gen_ids.push(next);
+                if next == tok.eos || next == tok.bos {
+                    break;
+                }
+                let (am, _) = match eng.forward_chunk(&[next], false, None) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("decode: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                next = am[0];
+            }
+            let dec_s = t_dec.elapsed().as_secs_f64();
+            println!("{}", tok.decode(&gen_ids));
+            let n_gen = gen_ids.len();
+            eprintln!(
+                "prefill {} tok in {:.3}s ({:.1} tok/s), decode {} tok in {:.3}s ({:.1} tok/s)",
+                ids.len(),
+                pf_s,
+                ids.len() as f64 / pf_s.max(1e-9),
+                n_gen,
+                dec_s,
+                n_gen.saturating_sub(1) as f64 / dec_s.max(1e-9),
+            );
+            ExitCode::SUCCESS
+        }
+        "dump-oracle" => {
+            let Some(out_dir) = args.first() else {
+                eprintln!("usage: dump-oracle <model> <out-dir>");
+                return ExitCode::FAILURE;
+            };
+            let tok = match tokenizer::Tokenizer::from_qwen4_dir(dir) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("tokenizer: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let tmpl = chat::ChatTemplate::qwen4();
+            let msgs = serde_json::json!([{"role": "user", "content": "What is the capital of France? Answer in one word."}]);
+            let mut kw = serde_json::Map::new();
+            kw.insert("enable_thinking".into(), serde_json::Value::Bool(false));
+            let ids = tmpl.encode(&tok, &msgs, None, &kw).unwrap();
+            let mut eng = match qwen4::engine::Qwen4Engine::load(dir, 4096) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("load: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut dumps = std::collections::BTreeMap::new();
+            let (am, logits) = match eng.forward_chunk(&ids, true, Some(&mut dumps)) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("forward: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let out_p = std::path::Path::new(out_dir);
+            std::fs::create_dir_all(out_p).unwrap();
+            for (name, vec) in &dumps {
+                let bytes: Vec<u8> = vec.iter().flat_map(|f| f.to_le_bytes()).collect();
+                std::fs::write(out_p.join(format!("{name}.f32")), bytes).unwrap();
+            }
+            let last_logits = &logits[(ids.len() - 1) * qwen4::VOCAB..];
+            let lbytes: Vec<u8> = last_logits.iter().flat_map(|f| f.to_le_bytes()).collect();
+            std::fs::write(out_p.join("logits_last.f32"), lbytes).unwrap();
+
+            let mut total_nll = 0.0f64;
+            for t in 0..ids.len() - 1 {
+                let row = &logits[t * qwen4::VOCAB..(t + 1) * qwen4::VOCAB];
+                let max_l = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let sum_exp: f64 = row.iter().map(|&v| ((v - max_l) as f64).exp()).sum();
+                let lp = (row[ids[t + 1] as usize] - max_l) as f64 - sum_exp.ln();
+                total_nll -= lp;
+            }
+            let nll = total_nll / (ids.len() - 1) as f64;
+            let last_id = *am.last().unwrap();
+            println!(
+                "dumped {} tensors, prompt_nll={nll:.6}, top1={last_id} ({:?})",
+                dumps.len(),
+                tok.decode(&[last_id])
+            );
+            ExitCode::SUCCESS
+        }
+        _ => {
+            eprintln!("FITQ command {cmd:?} not wired yet");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -485,10 +735,13 @@ fn generate(g: &Gguf, args: &[String]) -> ExitCode {
     let n_draft = num("--draft", 0).min(hip::BMAX - 1);
     let mut out_ids = vec![next];
     let (mut steps, mut drafted, mut accepted) = (0usize, 0usize, 0usize);
+    let mut timing = sched::StepTiming::default();
     while out_ids.len() < n_gen {
         steps += 1;
         if n_draft == 0 {
+            let tv = Instant::now();
             let out = eng.step(&[(0, &[next], false)]);
+            timing.add(1, 0.0, tv.elapsed().as_secs_f64());
             eng.accept(0, 1);
             next = out[0].token;
             out_ids.push(next);
@@ -496,10 +749,14 @@ fn generate(g: &Gguf, args: &[String]) -> ExitCode {
         }
         // Self-speculative step: draft with the MTP head, verify all rows in one trunk pass,
         // keep the longest prefix the trunk agrees with. Output is the trunk's own greedy choice.
+        let td = Instant::now();
         let drafts = eng.draft(&[(0, next)], n_draft).remove(0);
+        let draft_s = td.elapsed().as_secs_f64();
         let mut rows = vec![next];
         rows.extend(&drafts);
+        let tv = Instant::now();
         let out = eng.step(&[(0, &rows, false)]);
+        timing.add(rows.len(), draft_s, tv.elapsed().as_secs_f64());
         let mut a = 1;
         while a <= drafts.len() && out[a - 1].token == drafts[a - 1] {
             a += 1;
@@ -523,6 +780,9 @@ fn generate(g: &Gguf, args: &[String]) -> ExitCode {
         p.borrow().report();
     }
     let dt = t2.elapsed().as_secs_f64();
+    if std::env::var_os("FCL_STEP_STATS").is_some() {
+        timing.report(drafted, accepted, out_ids.len() - 1, dt);
+    }
     eprintln!(
         "decode {} tokens in {:.3}s = {:.2} tok/s",
         out_ids.len() - 1,

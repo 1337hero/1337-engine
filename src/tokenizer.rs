@@ -21,8 +21,11 @@
 //! so a merge is a hash lookup and an index, not a string concat.
 
 use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
 use std::sync::OnceLock;
 
+use serde_json::Value;
 use unicode_general_category::{GeneralCategory as GC, get_general_category};
 
 use crate::gguf::Gguf;
@@ -203,14 +206,20 @@ pub fn pretokenise(text: &str) -> Vec<String> {
     out
 }
 
+enum BpeBackend {
+    Gguf {
+        /// (left sym, right sym) -> (rank, merged sym)
+        merges: HashMap<(u32, u32), (u32, u32)>,
+        sym_token: Vec<u32>,
+    },
+    Tiktoken {
+        ranks: HashMap<Vec<u8>, u32>,
+    },
+}
+
 pub struct Tokenizer {
     id_to_bytes: Vec<Vec<u8>>,
-    /// (left sym, right sym) -> (rank, merged sym)
-    merges: HashMap<(u32, u32), (u32, u32)>,
-    sym_bytes: Vec<Vec<u8>>,
-    // `sym_bytes` may hold pieces the vocab has no token for; `sym_token` maps a symbol to
-    // its vocab id when one exists.
-    sym_token: Vec<u32>,
+    bpe: BpeBackend,
     pub bos: u32,
     pub eos: u32,
     pub token_types: Vec<i32>,
@@ -218,7 +227,205 @@ pub struct Tokenizer {
     add_bos: bool,
 }
 
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let bytes = input.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return Err(format!("invalid base64 length {}", bytes.len()));
+    }
+    let val = |b: u8| -> Result<u8, String> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(format!("invalid base64 byte {b:#x}")),
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn tiktoken_bpe(ranks: &HashMap<Vec<u8>, u32>, piece: &[u8], out: &mut Vec<u32>) {
+    if piece.is_empty() {
+        return;
+    }
+    if let Some(&rank) = ranks.get(piece) {
+        out.push(rank);
+        return;
+    }
+    if piece.len() == 1 {
+        out.push(UNK);
+        return;
+    }
+    let mut parts: Vec<(usize, u32)> = Vec::with_capacity(piece.len() + 1);
+    let mut min_rank = (u32::MAX, usize::MAX);
+    for i in 0..piece.len() - 1 {
+        let rank = ranks.get(&piece[i..i + 2]).copied().unwrap_or(u32::MAX);
+        if rank < min_rank.0 {
+            min_rank = (rank, i);
+        }
+        parts.push((i, rank));
+    }
+    parts.push((piece.len() - 1, u32::MAX));
+    parts.push((piece.len(), u32::MAX));
+
+    let get_rank = |parts: &[(usize, u32)], i: usize| -> u32 {
+        if i + 3 < parts.len() {
+            ranks
+                .get(&piece[parts[i].0..parts[i + 3].0])
+                .copied()
+                .unwrap_or(u32::MAX)
+        } else {
+            u32::MAX
+        }
+    };
+
+    while min_rank.0 != u32::MAX {
+        let i = min_rank.1;
+        if i > 0 {
+            parts[i - 1].1 = get_rank(&parts, i - 1);
+        }
+        parts[i].1 = get_rank(&parts, i);
+        parts.remove(i + 1);
+
+        min_rank = (u32::MAX, usize::MAX);
+        for (idx, &(_, rank)) in parts[..parts.len() - 1].iter().enumerate() {
+            if rank < min_rank.0 {
+                min_rank = (rank, idx);
+            }
+        }
+    }
+
+    for w in parts.windows(2) {
+        out.push(ranks.get(&piece[w[0].0..w[1].0]).copied().unwrap_or(UNK));
+    }
+}
+
 impl Tokenizer {
+    /// Load a Qwen4 tiktoken tokenizer from a checkpoint directory containing
+    /// `tiktoken.model` and `tokenizer_config.json`.
+    pub fn from_qwen4_dir(dir: &Path) -> Result<Self, String> {
+        let tiktoken_path = dir.join("tiktoken.model");
+        let tiktoken_text = fs::read_to_string(&tiktoken_path)
+            .map_err(|e| format!("read {}: {e}", tiktoken_path.display()))?;
+
+        let mut base_entries: Vec<(u32, Vec<u8>)> = Vec::with_capacity(250_000);
+        for (line_no, line) in tiktoken_text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let mut parts = line.split_whitespace();
+            let b64 = parts
+                .next()
+                .ok_or_else(|| format!("tiktoken.model:{}: missing token", line_no + 1))?;
+            let rank_s = parts
+                .next()
+                .ok_or_else(|| format!("tiktoken.model:{}: missing rank", line_no + 1))?;
+            let rank: u32 = rank_s
+                .parse()
+                .map_err(|e| format!("tiktoken.model:{}: bad rank {rank_s:?}: {e}", line_no + 1))?;
+            let raw = decode_base64(b64)
+                .map_err(|e| format!("tiktoken.model:{}: {e}", line_no + 1))?;
+            base_entries.push((rank, raw));
+        }
+
+        let num_base = base_entries.len();
+        let mut id_to_bytes: Vec<Vec<u8>> = vec![Vec::new(); num_base];
+        let mut seen = vec![false; num_base];
+        let mut ranks = HashMap::with_capacity(num_base);
+        for (rank, raw) in base_entries {
+            let idx = rank as usize;
+            if idx >= num_base || seen[idx] {
+                return Err(format!("tiktoken.model: non-contiguous or duplicate rank {rank}"));
+            }
+            seen[idx] = true;
+            ranks.insert(raw.clone(), rank);
+            id_to_bytes[idx] = raw;
+        }
+
+        let cfg_path = dir.join("tokenizer_config.json");
+        let cfg_text = fs::read_to_string(&cfg_path)
+            .map_err(|e| format!("read {}: {e}", cfg_path.display()))?;
+        let cfg: Value = serde_json::from_str(&cfg_text)
+            .map_err(|e| format!("parse {}: {e}", cfg_path.display()))?;
+
+        let mut added: HashMap<usize, (String, bool)> = HashMap::new();
+        let mut max_id = num_base + 276;
+        if let Some(obj) = cfg.get("added_tokens_decoder").and_then(Value::as_object) {
+            for (k, v) in obj {
+                let id: usize = k
+                    .parse()
+                    .map_err(|e| format!("tokenizer_config.json: bad token id {k:?}: {e}"))?;
+                let content = v
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| format!("tokenizer_config.json: token {id} missing content"))?
+                    .to_string();
+                let is_special = v.get("special").and_then(Value::as_bool).unwrap_or(true);
+                added.insert(id, (content, is_special));
+                max_id = max_id.max(id + 1);
+            }
+        }
+
+        id_to_bytes.resize(max_id, Vec::new());
+        let mut token_types = vec![1i32; max_id];
+        let mut specials = Vec::with_capacity(max_id - num_base);
+        let mut special_name_to_id = HashMap::with_capacity(max_id - num_base);
+
+        for id in num_base..max_id {
+            let (content, is_special) = added
+                .remove(&id)
+                .unwrap_or_else(|| (format!("<|reserved_token_{id}|>"), true));
+            id_to_bytes[id] = content.as_bytes().to_vec();
+            token_types[id] = if is_special { 3 } else { 4 };
+            special_name_to_id.insert(content.clone(), id as u32);
+            specials.push((id as u32, content));
+        }
+        specials.sort_by_key(|token| std::cmp::Reverse(token.1.len()));
+
+        let eos_name = cfg
+            .get("eos_token")
+            .and_then(Value::as_str)
+            .unwrap_or("<|im_end|>");
+        let pad_name = cfg
+            .get("pad_token")
+            .and_then(Value::as_str)
+            .unwrap_or("<|endoftext|>");
+        let eos = special_name_to_id
+            .get(eos_name)
+            .copied()
+            .ok_or_else(|| format!("eos_token {eos_name:?} not found in vocab"))?;
+        let bos = special_name_to_id
+            .get(pad_name)
+            .copied()
+            .unwrap_or(eos);
+
+        Ok(Self {
+            id_to_bytes,
+            bpe: BpeBackend::Tiktoken { ranks },
+            bos,
+            eos,
+            token_types,
+            specials,
+            add_bos: false,
+        })
+    }
+
     pub fn from_gguf(g: &Gguf) -> Result<Self, String> {
         use crate::gguf::types::MetaValue;
 
@@ -328,9 +535,10 @@ impl Tokenizer {
 
         Ok(Self {
             id_to_bytes,
-            merges: merges_map,
-            sym_bytes,
-            sym_token,
+            bpe: BpeBackend::Gguf {
+                merges: merges_map,
+                sym_token,
+            },
             bos: g.u64_of("tokenizer.ggml.bos_token_id").unwrap_or(0) as u32,
             eos: g.u64_of("tokenizer.ggml.eos_token_id").unwrap_or(0) as u32,
             token_types,
@@ -374,26 +582,30 @@ impl Tokenizer {
     }
 
     fn bpe(&self, piece: &[u8], out: &mut Vec<u32>) {
-        let mut syms: Vec<u32> = piece.iter().map(|b| *b as u32).collect();
-        loop {
-            // lowest-rank adjacent pair; ties impossible (ranks are unique)
-            let mut best: Option<(u32, usize, u32)> = None;
-            for i in 0..syms.len().saturating_sub(1) {
-                if let Some(&(rank, merged)) = self.merges.get(&(syms[i], syms[i + 1]))
-                    && best.is_none_or(|(r, _, _)| rank < r)
-                {
-                    best = Some((rank, i, merged));
+        match &self.bpe {
+            BpeBackend::Tiktoken { ranks } => tiktoken_bpe(ranks, piece, out),
+            BpeBackend::Gguf { merges, sym_token } => {
+                let mut syms: Vec<u32> = piece.iter().map(|b| *b as u32).collect();
+                loop {
+                    // lowest-rank adjacent pair; ties impossible (ranks are unique)
+                    let mut best: Option<(u32, usize, u32)> = None;
+                    for i in 0..syms.len().saturating_sub(1) {
+                        if let Some(&(rank, merged)) = merges.get(&(syms[i], syms[i + 1]))
+                            && best.is_none_or(|(r, _, _)| rank < r)
+                        {
+                            best = Some((rank, i, merged));
+                        }
+                    }
+                    let (_, idx, merged) = match best {
+                        Some(b) => b,
+                        None => break,
+                    };
+                    syms[idx] = merged;
+                    syms.remove(idx + 1);
                 }
+                out.extend(syms.iter().map(|s| sym_token[*s as usize]));
             }
-            let (_, idx, merged) = match best {
-                Some(b) => b,
-                None => break,
-            };
-            syms[idx] = merged;
-            syms.remove(idx + 1);
         }
-        out.extend(syms.iter().map(|s| self.sym_token[*s as usize]));
-        let _ = &self.sym_bytes;
     }
 
     pub fn encode(&self, text: &str, add_special: bool) -> Vec<u32> {
@@ -401,6 +613,24 @@ impl Tokenizer {
         if add_special && self.add_bos {
             out.push(self.bos);
         }
+        self.encode_with_specials(text, &mut out);
+        out
+    }
+
+    /// Encode a single chat segment with explicit control-token recognition (`allow_special`).
+    /// Never prepends BOS. When `allow_special` is false, special-looking substrings stay plain
+    /// bytes (matching `Qwen4Tokenizer.tokenize_segment`).
+    pub fn encode_segment(&self, text: &str, allow_special: bool) -> Vec<u32> {
+        let mut out = Vec::new();
+        if allow_special {
+            self.encode_with_specials(text, &mut out);
+        } else {
+            self.encode_plain(text, &mut out);
+        }
+        out
+    }
+
+    fn encode_with_specials(&self, text: &str, out: &mut Vec<u32>) {
         let mut rest = text;
         while !rest.is_empty() {
             let mut hit: Option<(usize, u32, usize)> = None;
@@ -414,18 +644,17 @@ impl Tokenizer {
             match hit {
                 Some((pos, id, len)) => {
                     if pos > 0 {
-                        self.encode_plain(&rest[..pos], &mut out);
+                        self.encode_plain(&rest[..pos], out);
                     }
                     out.push(id);
                     rest = &rest[pos + len..];
                 }
                 None => {
-                    self.encode_plain(rest, &mut out);
+                    self.encode_plain(rest, out);
                     rest = "";
                 }
             }
         }
-        out
     }
 
     fn encode_plain(&self, text: &str, out: &mut Vec<u32>) {
