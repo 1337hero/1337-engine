@@ -212,6 +212,315 @@ impl Fitq {
         }
     }
 
+    pub fn decode_i64(&self, name: &str) -> Result<Vec<i64>, String> {
+        let rec = self.get(name)?;
+        let RecordKind::Exact { dtype, data } = &rec.kind else {
+            return Err(format!("{name}: expected exact"));
+        };
+        if dtype != "I64" {
+            return Err(format!("{name}: expected I64, got {dtype}"));
+        }
+        let elems = checked_shape_elems(name, &rec.shape)?;
+        let expected_bytes = elems
+            .checked_mul(8)
+            .ok_or_else(|| format!("{name}: byte length overflows"))?;
+        if data.len != expected_bytes {
+            return Err(format!(
+                "{name}: expected {expected_bytes} bytes for shape {:?}, got {}",
+                rec.shape, data.len
+            ));
+        }
+        let raw = self.read_span(*data).map_err(|e| format!("{name}: {e}"))?;
+        Ok(raw
+            .chunks_exact(8)
+            .map(|b| i64::from_le_bytes(b.try_into().expect("8-byte chunk")))
+            .collect())
+    }
+
+    pub fn decode_table_rows(&self, name: &str, rows: &[usize]) -> Result<Vec<f32>, String> {
+        let rec = self.get(name)?;
+        let &[n_rows, d] = rec.shape.as_slice() else {
+            return Err(format!("{name}: table shape {:?} is not 2-D", rec.shape));
+        };
+        if let Some(&bad) = rows.iter().find(|&&r| r >= n_rows) {
+            return Err(format!("{name}: row {bad} out of range [0, {n_rows})"));
+        }
+        let out_len = rows
+            .len()
+            .checked_mul(d)
+            .ok_or_else(|| format!("{name}: output length overflows"))?;
+        let row_span = |part: Span, r: usize, len: usize| -> Result<Span, String> {
+            let start = r
+                .checked_mul(len)
+                .ok_or_else(|| format!("{name}: row {r} offset overflows"))?;
+            let end = start
+                .checked_add(len)
+                .ok_or_else(|| format!("{name}: row {r} end overflows"))?;
+            if end > part.len {
+                return Err(format!(
+                    "{name}: row {r} runs past its {}-byte part",
+                    part.len
+                ));
+            }
+            let offset = part
+                .offset
+                .checked_add(start as u64)
+                .ok_or_else(|| format!("{name}: row {r} file offset overflows"))?;
+            Ok(Span { offset, len })
+        };
+        let mut out = Vec::with_capacity(out_len);
+        match &rec.kind {
+            RecordKind::Int8Row { scale, u8_part } => {
+                check_part_rows(name, "scale", *scale, n_rows, 2)?;
+                check_part_rows(name, "u8", *u8_part, n_rows, d)?;
+                let scale_raw = self.read_span(*scale).map_err(|e| format!("{name}: {e}"))?;
+                let mut row_buf = vec![0u8; d];
+                for &r in rows {
+                    let s = codec::f16_bits_to_f32(u16::from_le_bytes([
+                        scale_raw[2 * r],
+                        scale_raw[2 * r + 1],
+                    ]));
+                    self.read_span_into(row_span(*u8_part, r, d)?, &mut row_buf)
+                        .map_err(|e| format!("{name}: {e}"))?;
+                    out.extend(row_buf.iter().map(|&v| s * (f32::from(v) - 128.0)));
+                }
+            }
+            RecordKind::PackedRow {
+                code,
+                unit,
+                scale,
+                streams,
+            } => {
+                let row_bytes = code
+                    .row_words(d)
+                    .checked_mul(4)
+                    .ok_or_else(|| format!("{name}: packed row byte size overflows"))?;
+                check_part_rows(name, "scale", *scale, n_rows, 2)?;
+                check_part_rows(name, "streams", *streams, n_rows, row_bytes)?;
+                let scale_raw = self.read_span(*scale).map_err(|e| format!("{name}: {e}"))?;
+                let centre = code.centre();
+                let mut row_buf = vec![0u8; row_bytes];
+                for &r in rows {
+                    let s = codec::f16_bits_to_f32(u16::from_le_bytes([
+                        scale_raw[2 * r],
+                        scale_raw[2 * r + 1],
+                    ]));
+                    self.read_span_into(row_span(*streams, r, row_bytes)?, &mut row_buf)
+                        .map_err(|e| format!("{name}: {e}"))?;
+                    let q = codec::decode_packed_rows_q(&row_buf, 1, d, *code);
+                    out.extend(q.iter().map(|&v| ((f32::from(v) - centre) * *unit) * s));
+                }
+            }
+            _ => return Err(format!("{name:?} is not an int8row / packedrow table")),
+        }
+        Ok(out)
+    }
+
+    pub fn decode_unrotated_f32(&self, name: &str) -> Result<Vec<f32>, String> {
+        let rec = self.get(name)?;
+        match &rec.kind {
+            RecordKind::Exact { dtype, data } => {
+                let elems = checked_shape_elems(name, &rec.shape)?;
+                let raw = self.read_span(*data).map_err(|e| format!("{name}: {e}"))?;
+                let vals = codec::exact_to_f32(dtype, &raw)?;
+                if vals.len() != elems {
+                    return Err(format!(
+                        "{name}: decoded {} elements, shape {:?} expects {elems}",
+                        vals.len(),
+                        rec.shape
+                    ));
+                }
+                Ok(vals)
+            }
+            RecordKind::Signs { n, bits, .. } => {
+                let raw = self.read_span(*bits).map_err(|e| format!("{name}: {e}"))?;
+                Ok(codec::unpack_signs(&raw, *n)
+                    .into_iter()
+                    .map(|s| if s != 0 { -1.0 } else { 1.0 })
+                    .collect())
+            }
+            RecordKind::Int8Row { scale, u8_part } => {
+                let (rows, cols, total) = checked_2d_shape(name, &rec.shape)?;
+                check_part_rows(name, "scale", *scale, rows, 2)?;
+                check_part_rows(name, "u8", *u8_part, rows, cols)?;
+                let sc = codec::f16_slice_to_f32(
+                    &self.read_span(*scale).map_err(|e| format!("{name}: {e}"))?,
+                );
+                let q = self
+                    .read_span(*u8_part)
+                    .map_err(|e| format!("{name}: {e}"))?;
+                let mut out = vec![0.0f32; total];
+                for r in 0..rows {
+                    let s = sc[r];
+                    for c in 0..cols {
+                        out[r * cols + c] = s * (f32::from(q[r * cols + c]) - 128.0);
+                    }
+                }
+                Ok(out)
+            }
+            RecordKind::PackedRow {
+                code,
+                unit,
+                scale,
+                streams,
+            } => {
+                let (rows, cols, total) = checked_2d_shape(name, &rec.shape)?;
+                let row_bytes = code
+                    .row_words(cols)
+                    .checked_mul(4)
+                    .ok_or_else(|| format!("{name}: packed row byte size overflows"))?;
+                check_part_rows(name, "scale", *scale, rows, 2)?;
+                check_part_rows(name, "streams", *streams, rows, row_bytes)?;
+                let sc = codec::f16_slice_to_f32(
+                    &self.read_span(*scale).map_err(|e| format!("{name}: {e}"))?,
+                );
+                let raw = self
+                    .read_span(*streams)
+                    .map_err(|e| format!("{name}: {e}"))?;
+                let q = codec::decode_packed_rows_q(&raw, rows, cols, *code);
+                drop(raw);
+                let centre = code.centre();
+                let mut out = vec![0.0f32; total];
+                for r in 0..rows {
+                    let s = sc[r];
+                    for c in 0..cols {
+                        out[r * cols + c] = ((f32::from(q[r * cols + c]) - centre) * *unit) * s;
+                    }
+                }
+                Ok(out)
+            }
+            RecordKind::Plain8 {
+                rot_in,
+                rot_out,
+                sign_in,
+                s_row,
+                u8_part,
+                out_signs,
+            } => {
+                let (rows, cols, total) = checked_2d_shape(name, &rec.shape)?;
+                check_part_rows(name, "s_row", *s_row, rows, 2)?;
+                check_part_rows(name, "u8", *u8_part, rows, cols)?;
+                let sr = codec::f16_slice_to_f32(
+                    &self.read_span(*s_row).map_err(|e| format!("{name}: {e}"))?,
+                );
+                let q = self
+                    .read_span(*u8_part)
+                    .map_err(|e| format!("{name}: {e}"))?;
+                let mut data = vec![0.0f32; total];
+                for r in 0..rows {
+                    let s = sr[r];
+                    for c in 0..cols {
+                        data[r * cols + c] = s * (f32::from(q[r * cols + c]) - 128.0);
+                    }
+                }
+                drop(q);
+                drop(sr);
+                self.finish_unrotate(
+                    name, &mut data, rows, cols, sign_in, *rot_in, *out_signs, *rot_out,
+                )?;
+                Ok(data)
+            }
+            RecordKind::Packed {
+                code,
+                unit,
+                rot_in,
+                rot_out,
+                sign_in,
+                s_row,
+                streams,
+                out_signs,
+            } => {
+                let (rows, cols, total) = checked_2d_shape(name, &rec.shape)?;
+                check_part_rows(name, "s_row", *s_row, rows, 2)?;
+                let sr = codec::f16_slice_to_f32(
+                    &self.read_span(*s_row).map_err(|e| format!("{name}: {e}"))?,
+                );
+                let raw = self
+                    .read_span(*streams)
+                    .map_err(|e| format!("{name}: {e}"))?;
+                let q = codec::decode_packed_matrix_q(&raw, rows, cols, *code);
+                drop(raw);
+                let centre = code.centre();
+                let mut data = vec![0.0f32; total];
+                for r in 0..rows {
+                    let s = sr[r];
+                    for c in 0..cols {
+                        data[r * cols + c] = ((f32::from(q[r * cols + c]) - centre) * *unit) * s;
+                    }
+                }
+                drop(q);
+                drop(sr);
+                self.finish_unrotate(
+                    name, &mut data, rows, cols, sign_in, *rot_in, *out_signs, *rot_out,
+                )?;
+                Ok(data)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_unrotate(
+        &self,
+        name: &str,
+        data: &mut [f32],
+        rows: usize,
+        cols: usize,
+        sign_in: &Option<String>,
+        rot_in: usize,
+        out_signs: Option<Span>,
+        rot_out: usize,
+    ) -> Result<(), String> {
+        if rot_in > 1 && (cols == 0 || !cols.is_multiple_of(rot_in) || !rot_in.is_power_of_two()) {
+            return Err(format!("{name}: invalid rot_in {rot_in} for cols {cols}"));
+        }
+        if rot_out > 1 && (rows == 0 || !rows.is_multiple_of(rot_out) || !rot_out.is_power_of_two())
+        {
+            return Err(format!("{name}: invalid rot_out {rot_out} for rows {rows}"));
+        }
+        let si = match sign_in {
+            Some(sn) => {
+                let s = self.decode_signs(sn)?;
+                if rot_in > 1 && s.len() != cols {
+                    return Err(format!(
+                        "{name}: sign_in {sn:?} has len {}, expected {cols}",
+                        s.len()
+                    ));
+                }
+                Some(s)
+            }
+            None if rot_in > 1 => {
+                return Err(format!("{name}: missing sign_in for rot_in {rot_in}"));
+            }
+            None => None,
+        };
+        let so = match out_signs {
+            Some(sp) => {
+                let raw = self.read_span(sp).map_err(|e| format!("{name}: {e}"))?;
+                if raw.len() * 8 < rows {
+                    return Err(format!(
+                        "{name}: out_signs has {} bytes for {rows} rows",
+                        raw.len()
+                    ));
+                }
+                Some(codec::unpack_signs(&raw, rows))
+            }
+            None if rot_out > 1 => {
+                return Err(format!("{name}: missing out_signs for rot_out {rot_out}"));
+            }
+            None => None,
+        };
+        codec::unrotate_in_place(
+            data,
+            rows,
+            cols,
+            si.as_deref(),
+            rot_in,
+            so.as_deref(),
+            rot_out,
+        );
+        Ok(())
+    }
+
     /// Reference CPU decode: returns `(rotated_or_table_f32, unrotated_f32)`.
     pub fn decode_f32(&self, name: &str) -> Result<(Vec<f32>, Vec<f32>), String> {
         let rec = self.get(name)?;
@@ -352,6 +661,43 @@ impl Fitq {
             }
         }
     }
+}
+
+fn checked_shape_elems(name: &str, shape: &[usize]) -> Result<usize, String> {
+    shape
+        .iter()
+        .copied()
+        .try_fold(1usize, usize::checked_mul)
+        .ok_or_else(|| format!("{name}: shape {shape:?} overflows"))
+}
+
+fn checked_2d_shape(name: &str, shape: &[usize]) -> Result<(usize, usize, usize), String> {
+    let &[rows, cols] = shape else {
+        return Err(format!("{name}: shape {shape:?} is not 2-D"));
+    };
+    let total = rows
+        .checked_mul(cols)
+        .ok_or_else(|| format!("{name}: shape {shape:?} overflows"))?;
+    Ok((rows, cols, total))
+}
+
+fn check_part_rows(
+    name: &str,
+    part_name: &str,
+    part: Span,
+    rows: usize,
+    row_bytes: usize,
+) -> Result<(), String> {
+    let expected = rows
+        .checked_mul(row_bytes)
+        .ok_or_else(|| format!("{name}: {part_name} byte size overflows"))?;
+    if part.len != expected {
+        return Err(format!(
+            "{name}: {part_name} expected {expected} bytes for {rows} rows, got {}",
+            part.len
+        ));
+    }
+    Ok(())
 }
 
 fn parse_span(
@@ -595,6 +941,11 @@ mod tests {
                 match &rec.kind {
                     RecordKind::Packed { .. } | RecordKind::Plain8 { .. } => {
                         let (rot, orig) = fq.decode_f32(tname).unwrap();
+                        let unrot = fq.decode_unrotated_f32(tname).unwrap();
+                        assert_eq!(unrot.len(), orig.len(), "{fname}:{tname} unrot len");
+                        for (a, b) in unrot.iter().zip(&orig) {
+                            assert_eq!(a.to_bits(), b.to_bits(), "{fname}:{tname} unrot bits");
+                        }
                         assert_eq!(
                             sha256_hex(&f32_bytes(&rot)),
                             texp["rotated_f32_sha256"].as_str().unwrap(),
@@ -610,6 +961,19 @@ mod tests {
                     }
                     RecordKind::Int8Row { .. } | RecordKind::PackedRow { .. } => {
                         let (vals, _) = fq.decode_f32(tname).unwrap();
+                        assert_eq!(fq.decode_unrotated_f32(tname).unwrap(), vals);
+                        let (n_rows, cols) = (rec.shape[0], rec.shape[1]);
+                        if n_rows > 0 {
+                            let sample_rows = [n_rows - 1, 0, n_rows / 2, 0];
+                            let sub = fq.decode_table_rows(tname, &sample_rows).unwrap();
+                            for (i, &r) in sample_rows.iter().enumerate() {
+                                assert_eq!(
+                                    &sub[i * cols..(i + 1) * cols],
+                                    &vals[r * cols..(r + 1) * cols],
+                                    "{fname}:{tname} row {r}"
+                                );
+                            }
+                        }
                         assert_eq!(
                             sha256_hex(&f32_bytes(&vals)),
                             texp["values_f32_sha256"].as_str().unwrap(),
@@ -1054,5 +1418,61 @@ mod tests {
             uniq_bytes as f64 / 1e6,
             uniq_bytes as f64 / (us * 1e3)
         );
+    }
+
+    fn write_minimal_fitq(path: &Path, header_json: &Value, payload: &[u8]) {
+        let mut hdr = serde_json::to_vec(header_json).unwrap();
+        let padded_hdr_len = (16 + hdr.len()).div_ceil(64) * 64 - 16;
+        hdr.resize(padded_hdr_len, b' ');
+        let mut buf = Vec::new();
+        buf.extend_from_slice(FITQ_MAGIC);
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        buf.extend_from_slice(&hdr);
+        buf.extend_from_slice(payload);
+        fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn malformed_fitq_shapes_return_errors_not_panics() {
+        let tmp = std::env::temp_dir().join(format!("fitq_bad_shapes_{}.fitq", std::process::id()));
+        let hdr = serde_json::json!({
+            "format": "FITQ",
+            "version": 1,
+            "meta": {},
+            "tensors": {
+                "bad_i64": {
+                    "kind": "exact",
+                    "dtype": "I64",
+                    "layer": -1,
+                    "role": "meta",
+                    "shape": [4],
+                    "parts": { "data": [0, 16] }
+                },
+                "trunc_table": {
+                    "kind": "int8row",
+                    "layer": -1,
+                    "role": "embed",
+                    "shape": [4, 8],
+                    "parts": { "scale": [0, 8], "u8": [64, 16] }
+                },
+                "overflow_table": {
+                    "kind": "int8row",
+                    "layer": -1,
+                    "role": "embed",
+                    "shape": [(u64::MAX / 4), 8],
+                    "parts": { "scale": [0, 8], "u8": [64, 16] }
+                }
+            }
+        });
+        write_minimal_fitq(&tmp, &hdr, &[0u8; 128]);
+        let fq = Fitq::open(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        assert!(fq.decode_i64("bad_i64").is_err());
+        assert!(fq.decode_table_rows("trunc_table", &[0]).is_err());
+        assert!(fq.decode_table_rows("overflow_table", &[0]).is_err());
+        assert!(fq.decode_unrotated_f32("trunc_table").is_err());
+        assert!(fq.decode_unrotated_f32("overflow_table").is_err());
     }
 }
