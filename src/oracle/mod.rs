@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 
 use crate::chat::ChatTemplate;
 use crate::fitq::Fitq;
-use crate::qwen::geom::{AttnKind, PlePlacement, QwenGeom};
+use crate::qwen::geom::{AttnKind, PlePlacement, QwenGeom, idx_budget_groups};
+use crate::qwen::is_parity_layer;
 use crate::tokenizer::Tokenizer;
 
 use forward::{Perturb, Tap, forward};
@@ -147,7 +148,6 @@ fn check_len(ids: &[u32], min: usize) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 pub struct ParityOutput {
     pub checkpoints: BTreeMap<String, Vec<f32>>,
     pub logits: Vec<f32>,
@@ -157,7 +157,6 @@ pub struct ParityOutput {
 /// CPU reference forward pass returning the same checkpoint keys as
 /// `QwenEngine::forward_chunk` (`embed`, `layer_{l}_after_ple`, `layer_{l}_after_attn`,
 /// `layer_{l}`, `final_mix`) plus the last-token logits and argmax token id.
-#[cfg_attr(not(test), allow(dead_code))]
 pub fn forward_parity(dir: &Path, ids: &[u32]) -> Result<ParityOutput, String> {
     check_len(ids, 1)?;
     let fq = Fitq::open(dir)?;
@@ -173,9 +172,7 @@ pub fn forward_parity(dir: &Path, ids: &[u32]) -> Result<ParityOutput, String> {
         Tap::AfterAttn { layer, hidden } if layer == 0 || geom.is_full_attn(layer) => {
             checkpoints.insert(format!("layer_{layer}_after_attn"), hidden.data.clone());
         }
-        Tap::LayerDone { layer, hidden }
-            if matches!(layer, 0 | 1 | 2 | 3 | 19) || layer + 1 == geom.n_layers =>
-        {
+        Tap::LayerDone { layer, hidden } if is_parity_layer(layer, geom.n_layers) => {
             checkpoints.insert(format!("layer_{layer}"), hidden.data.clone());
         }
         _ => {}
@@ -264,7 +261,7 @@ pub fn run_qsa(dir: &Path, opts: &QsaOptions) -> Result<(), String> {
             geom.model_type, geom.attn
         ));
     };
-    let idx_budget_groups = idx_budget / idx_group;
+    let budget_groups = idx_budget_groups(idx_budget, idx_group);
     let ids = qsa_prompt_ids(&chat, &tok, opts.n_tokens)?;
     check_len(&ids, opts.mode.min_tokens())?;
     let t_len = ids.len();
@@ -281,7 +278,7 @@ pub fn run_qsa(dir: &Path, opts: &QsaOptions) -> Result<(), String> {
             let last = &sel.groups[t_len - 1];
             println!("layer {layer}: last-pos selected groups={}", last.len());
             let mut row: Vec<i32> = last.iter().copied().map(group_id_to_i32).collect();
-            row.resize(idx_budget_groups, -1);
+            row.resize(budget_groups, -1);
             dumps.put(format!("layer{layer}_topk_groups_last"), Blob::I32(row));
             let kc: Vec<u16> = sel
                 .kc
@@ -297,7 +294,7 @@ pub fn run_qsa(dir: &Path, opts: &QsaOptions) -> Result<(), String> {
                     .iter()
                     .flat_map(|g| {
                         let mut row: Vec<i32> = g.iter().copied().map(group_id_to_i32).collect();
-                        row.resize(idx_budget_groups, -1);
+                        row.resize(budget_groups, -1);
                         row
                     })
                     .collect();
@@ -314,7 +311,7 @@ pub fn run_qsa(dir: &Path, opts: &QsaOptions) -> Result<(), String> {
             }
             dumps.put(format!("layer{layer}_idx_kc"), Blob::F16(kc));
         }
-        Tap::QsaAttnOut { layer, out } if layer == QSA_DETAIL_LAYER => {
+        Tap::AttnOut { layer, out } if layer == QSA_DETAIL_LAYER => {
             dumps.f32("layer3_attn_out", &out.data);
             if opts.mode == QsaMode::Parity {
                 dumps.f32("parity_attn", &out.tail_rows(parity_pos0).data);
@@ -355,7 +352,7 @@ pub fn run_qsa(dir: &Path, opts: &QsaOptions) -> Result<(), String> {
         "qsa_layers": (0..geom.n_layers).filter(|&l| geom.is_full_attn(l)).collect::<Vec<_>>(),
         "budget": idx_budget,
         "group": idx_group,
-        "n_groups_budget": idx_budget_groups,
+        "n_groups_budget": budget_groups,
         "head_dim": idx_dim,
     });
     if opts.mode == QsaMode::Parity {

@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use crate::hip;
 use crate::qwen::dflash::DF2_TAP_LAYERS;
 use crate::qwen::geom::{AttnKind, FfnKind, GdnGateAct};
+use crate::qwen::is_parity_layer;
 use crate::qwen::weights::{AttnWeights, FfnWeights, FinalNormWeights};
 
 use super::engine::{MAX_BATCH, QwenEngine};
@@ -822,7 +823,7 @@ impl QwenEngine {
                 self.exchange_residual(b);
             });
             if let Some(d) = dumps.as_deref_mut()
-                && (matches!(l, 0 | 1 | 2 | 3 | 19) || l + 1 == self.geom.n_layers)
+                && is_parity_layer(l, self.geom.n_layers)
             {
                 d.insert(
                     format!("layer_{l}"),
