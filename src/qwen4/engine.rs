@@ -109,6 +109,20 @@ struct RankState {
     top16_unary: DevBuf<f32>,            // [DF2_DRAFT_K * 16]
 }
 
+impl Drop for Qwen4Engine {
+    fn drop(&mut self) {
+        // Synchronize every rank's stream before dropping any rank's BAR1 `FinegrainedBuf` so no
+        // peer GPU stream can DMA into freed fine-grained VRAM during sequential Vec teardown.
+        self.sync_all();
+        for r in &self.ranks {
+            hip::set_device(r.dev);
+            // SAFETY: `self.sync_all()` above drained `r.s`, and field drops (`DevBuf` /
+            // `FinegrainedBuf`) only call synchronous `hipFree` without touching `r.s`.
+            unsafe { hip::stream_destroy(r.s) };
+        }
+    }
+}
+
 pub struct Qwen4Engine {
     ranks: Vec<RankState>,
     ple_hasher: PleHasher,
@@ -300,6 +314,7 @@ impl Qwen4Engine {
     }
 
     pub fn reset(&mut self) {
+        self.sync_all();
         for r in &self.ranks {
             hip::set_device(r.dev);
             r.ple_conv_state.zero(r.s);
@@ -312,6 +327,9 @@ impl Qwen4Engine {
             for b in &r.idx_k_tail {
                 b.zero(r.s);
             }
+            r.p2p.flags.zero(r.s);
+            r.p2p.seq_ctrs.zero(r.s);
+            r.err.zero(r.s);
         }
         self.sync_all();
         self.ple_hasher.reset();
@@ -328,9 +346,44 @@ impl Qwen4Engine {
         }
     }
 
+    fn reset_p2p_state(&self) {
+        self.sync_all();
+        for r in &self.ranks {
+            hip::set_device(r.dev);
+            r.p2p.flags.zero(r.s);
+            r.p2p.seq_ctrs.zero(r.s);
+            r.err.zero(r.s);
+        }
+        self.sync_all();
+    }
+
+    fn check_p2p_err(&self) -> Result<(), String> {
+        let mut timed_out_dev = None;
+        for r in &self.ranks {
+            hip::set_device(r.dev);
+            let mut err = [0i32; 1];
+            // SAFETY: `err` remains live and unaccessed until `hip::sync(r.s)` below.
+            unsafe { r.err.download(&mut err, r.s) };
+            hip::sync(r.s);
+            if err[0] != 0 && timed_out_dev.is_none() {
+                timed_out_dev = Some(r.dev);
+            }
+        }
+        if let Some(dev) = timed_out_dev {
+            self.reset_p2p_state();
+            return Err(format!("BAR1 P2P allreduce timed out on GPU {dev}"));
+        }
+        Ok(())
+    }
+
     fn allreduce_ple_inplace(&self, b: usize) {
         assert!(b <= MAX_BATCH);
-        let n_elems = i32::try_from(b * HIDDEN).expect("PLE allreduce size overflow");
+        let elems = b * HIDDEN;
+        assert!(
+            elems.is_multiple_of(4),
+            "PLE allreduce element count {elems} must be a multiple of 4"
+        );
+        let n_elems = i32::try_from(elems).expect("PLE allreduce size overflow");
         let tp = i32::try_from(self.ranks.len()).expect("TP rank count overflow");
         for (i, r) in self.ranks.iter().enumerate() {
             hip::set_device(r.dev);
@@ -352,7 +405,7 @@ impl Qwen4Engine {
                     n_elems,
                     i32::try_from(i).expect("rank index overflow"),
                     tp,
-                    0,
+                    hip::P2P_DEFAULT_SPIN,
                     r.err.ptr(),
                 );
             }
@@ -360,6 +413,12 @@ impl Qwen4Engine {
     }
 
     fn exchange_and_inject(&self, b: usize) {
+        const {
+            assert!(
+                HIDDEN.is_multiple_of(4) && HIDDEN >= 4 && HIDDEN <= hip::P2P_CHUNK_ELEMS,
+                "HIDDEN must be a 4-aligned vector width fitting in P2P_CHUNK_ELEMS"
+            );
+        }
         assert!(b <= MAX_BATCH);
         let b_i32 = i32::try_from(b).expect("batch size overflow");
         let hidden_i32 = i32::try_from(HIDDEN).expect("hidden size overflow");
@@ -385,7 +444,7 @@ impl Qwen4Engine {
                     hidden_i32,
                     i32::try_from(i).expect("rank index overflow"),
                     tp,
-                    0,
+                    hip::P2P_DEFAULT_SPIN,
                     r.err.ptr(),
                 );
             }
@@ -1442,14 +1501,27 @@ impl Qwen4Engine {
             );
         }
 
-        // Gather argmax from both ranks
-        let mut best_per_rank = Vec::with_capacity(2);
+        // Gather argmax and P2P error status from all ranks
+        let mut best_per_rank = Vec::with_capacity(self.ranks.len());
+        let mut timed_out_dev = None;
         for r in &self.ranks {
             hip::set_device(r.dev);
             let mut host = vec![0i32; b * 2];
-            unsafe { r.best.download(&mut host, r.s) };
+            let mut err = [0i32; 1];
+            // SAFETY: `host` and `err` remain live and unaccessed until `hip::sync(r.s)` below.
+            unsafe {
+                r.best.download(&mut host, r.s);
+                r.err.download(&mut err, r.s);
+            }
             hip::sync(r.s);
+            if err[0] != 0 && timed_out_dev.is_none() {
+                timed_out_dev = Some(r.dev);
+            }
             best_per_rank.push((r.w.vocab0, host));
+        }
+        if let Some(dev) = timed_out_dev {
+            self.reset_p2p_state();
+            return Err(format!("BAR1 P2P allreduce timed out on GPU {dev}"));
         }
 
         let mut argmax = Vec::with_capacity(b);
@@ -2100,6 +2172,7 @@ impl Qwen4Engine {
         hip::set_device(self.ranks[0].dev);
         hip::event_destroy(e0);
         hip::event_destroy(e1);
+        self.check_p2p_err()?;
         self.pos += b;
         Ok(acc.into_iter().collect())
     }
