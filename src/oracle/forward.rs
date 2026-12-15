@@ -1,25 +1,19 @@
-//! Layer-by-layer fp32 CPU forward pass of Qwen4-35B-A3B straight from `model.fitq`.
-//!
-//! Written from the transformers `qwen4_exp` reference, not from the GPU engine: it
-//! shares only the FITQ decoder and the model's geometry constants with it.
-
 use std::collections::BTreeMap;
 
 use crate::fitq::Fitq;
 use crate::qwen4::weights::load_ple_hash_meta;
 use crate::qwen4::{
-    EOS_ID, GDN_D, GDN_HK, GDN_HV, HC_DIM, HC_RANK, HC_STREAMS, HIDDEN, IDX_DIM, IDX_HEADS,
-    MOE_INTER, N_EXPERTS, N_LAYERS, PLE_HEADS, PLE_LAYER, PLE_SHARD_ROWS, QSA_D, QSA_HKV, QSA_HQ,
-    TOP_K, is_qsa_layer,
+    EOS_ID, GDN_D, GDN_HK, GDN_HV, HC_DIM, HC_RANK, HC_STREAMS, HIDDEN, IDX_BUDGET, IDX_DIM,
+    IDX_HEADS, MOE_INTER, N_EXPERTS, N_LAYERS, PLE_HEADS, PLE_LAYER, PLE_SHARD_ROWS, QSA_D,
+    QSA_HKV, QSA_HQ, TOP_K, is_qsa_layer,
 };
 
 use super::math::{
     Gaussian, Mat, NormScale, argsort_desc, dot, linear, linear_serial, par_chunks_mut, par_map,
-    rms_norm, sigmoid, sign, silu, softmax_in_place, softplus,
+    rms_norm, sigmoid, sign_zero_preserving, silu, softmax_in_place, softplus,
 };
 
 pub const IDX_GROUP: usize = 4;
-pub const IDX_BUDGET: usize = 2048;
 pub const IDX_BUDGET_GROUPS: usize = IDX_BUDGET / IDX_GROUP;
 
 const ROPE_DIM: usize = 64;
@@ -32,7 +26,6 @@ const PERTURB_SEED: u64 = 1234;
 
 const MODEL: &str = "model.language_model.";
 
-/// Intermediate states reported to the caller as the forward pass produces them.
 pub enum Tap<'a> {
     Indexer { layer: usize, sel: &'a Selection },
     QsaAttnOut { layer: usize, out: &'a Mat },
@@ -40,49 +33,51 @@ pub enum Tap<'a> {
     LayerDone { layer: usize },
 }
 
-/// Gaussian noise of `rel_rms` times each row's RMS, added to the hidden after layer 3's
-/// attention: a chaos-sensitivity probe.
 #[derive(Clone, Copy, Debug)]
 pub struct Perturb {
     pub rel_rms: f32,
 }
 
-/// What the QSA indexer chose for every query position of one layer.
 pub struct Selection {
-    /// Selected complete groups per position, in descending score order.
     pub groups: Vec<Vec<u32>>,
-    /// Compressed indexer keys, one `IDX_DIM` row per group (the last may be incomplete).
     pub kc: Mat,
 }
 
 impl Selection {
-    /// Selected KV positions of query `t` in the reference layout: `IDX_BUDGET` group
-    /// tokens (`-1` padded) then the `IDX_GROUP - 1` unfinished-group tail slots.
     pub fn token_row(&self, t: usize) -> Vec<i32> {
         topk_token_row(&self.groups[t], t, IDX_GROUP, IDX_BUDGET)
     }
 }
 
+fn to_token_i32(idx: usize) -> i32 {
+    i32::try_from(idx).expect("token index exceeds i32::MAX")
+}
+
 pub fn topk_token_row(groups: &[u32], t: usize, group: usize, budget: usize) -> Vec<i32> {
     let mut row = Vec::with_capacity(budget + group - 1);
     for &g in groups {
-        row.extend((0..group).map(|o| (g as usize * group + o) as i32));
+        let base = (g as usize)
+            .checked_mul(group)
+            .expect("group base token index overflows");
+        row.extend((0..group).map(|o| to_token_i32(base + o)));
     }
     row.resize(budget, -1);
     let tail_start = (t + 1) / group * group;
-    row.extend((tail_start..tail_start + group - 1).map(|i| if i <= t { i as i32 } else { -1 }));
+    row.extend(
+        (tail_start..tail_start + group - 1).map(|i| if i <= t { to_token_i32(i) } else { -1 }),
+    );
     row
 }
 
-/// Up to `budget_groups` of the complete groups (`scores.len()` of them), best first.
 pub fn select_groups(scores: &[f32], budget_groups: usize) -> Vec<u32> {
     let mut order = argsort_desc(scores);
     order.truncate(budget_groups);
-    order.into_iter().map(|g| g as u32).collect()
+    order
+        .into_iter()
+        .map(|g| u32::try_from(g).expect("group index exceeds u32::MAX"))
+        .collect()
 }
 
-/// 16 global PLE table rows per token: hashed 2-grams (heads 0..8) and 3-grams (8..16),
-/// with history reset at every EOS. Products are exact, like Python's integers.
 pub fn ngram_rows(
     ids: &[u32],
     eos: i64,
@@ -129,7 +124,7 @@ pub fn ngram_rows(
 
 fn weight(fq: &Fitq, name: &str) -> Result<Mat, String> {
     let rows = fq.get(name)?.shape.first().copied().unwrap_or(1);
-    let (_, data) = fq.decode_f32(name)?;
+    let data = fq.decode_unrotated_f32(name)?;
     if rows == 0 || !data.len().is_multiple_of(rows) {
         return Err(format!(
             "{name}: {} values do not split into {rows} rows",
@@ -141,7 +136,7 @@ fn weight(fq: &Fitq, name: &str) -> Result<Mat, String> {
 }
 
 fn vector(fq: &Fitq, name: &str, len: usize) -> Result<Vec<f32>, String> {
-    let (_, v) = fq.decode_f32(name)?;
+    let v = fq.decode_unrotated_f32(name)?;
     if v.len() != len {
         return Err(format!("{name}: expected {len} values, got {}", v.len()));
     }
@@ -164,7 +159,6 @@ fn load(fq: &Fitq, name: &str, rows: usize, cols: usize) -> Result<Mat, String> 
     Ok(m)
 }
 
-/// Rotary tables over the first `ROPE_DIM` channels of a head, as `cat(freqs, freqs)`.
 struct Rope {
     cos: Mat,
     sin: Mat,
@@ -189,7 +183,6 @@ impl Rope {
         Self { cos, sin }
     }
 
-    /// `x·cos + rotate_half(x)·sin` on the rotary channels of one head at position `pos`.
     fn apply(&self, pos: usize, head: &mut [f32]) {
         let (cos, sin) = (self.cos.row(pos), self.sin.row(pos));
         let half = ROPE_DIM / 2;
@@ -201,8 +194,6 @@ impl Rope {
     }
 }
 
-/// Hyper-connection read-out: the zero-centred, stream-wise RMS-normed hidden mixed down to
-/// one stream, plus the `0.25`-scaled normed hidden that feeds the inject gains.
 fn hc_mix(fq: &Fitq, prefix: &str, hidden: &Mat) -> Result<(Mat, Mat), String> {
     let norm_w = vector(fq, &format!("{prefix}hc_norm.weight"), HC_DIM)?;
     let w_down = load(
@@ -219,12 +210,13 @@ fn hc_mix(fq: &Fitq, prefix: &str, hidden: &Mat) -> Result<(Mat, Mat), String> {
     )?;
 
     let mut normed = hidden.clone();
-    rms_norm(&mut normed.data, &norm_w, HIDDEN, NormScale::OnePlus);
-    let mut scaled = normed.clone();
-    scaled.data.iter_mut().for_each(|v| *v *= 0.25);
+    rms_norm(&mut normed.data, &norm_w, HIDDEN, NormScale::ZeroCentered);
 
-    let mut lora = linear(&scaled, &w_down);
-    lora.data.iter_mut().for_each(|v| *v = silu(*v));
+    let inv_streams = 1.0 / HC_STREAMS as f32;
+    let mut lora = linear(&normed, &w_down);
+    lora.data
+        .iter_mut()
+        .for_each(|v| *v = silu(*v * inv_streams));
     let mut mix_w = linear(&lora, &w_up);
     mix_w.data.iter_mut().for_each(|v| *v = sigmoid(*v));
 
@@ -235,22 +227,25 @@ fn hc_mix(fq: &Fitq, prefix: &str, hidden: &Mat) -> Result<(Mat, Mat), String> {
             let sum: f32 = (0..HC_STREAMS)
                 .map(|s| w[s * HIDDEN + d] * n[s * HIDDEN + d])
                 .sum();
-            *out = sum / HC_STREAMS as f32;
+            *out = sum * inv_streams;
         }
     }
-    Ok((mixed, scaled))
+    Ok((mixed, normed))
 }
 
-/// Per-stream inject gains `2·sigmoid(scaled · W_injᵀ)`, `[T, HC_STREAMS]`.
-fn hc_gains(fq: &Fitq, prefix: &str, scaled: &Mat) -> Result<Mat, String> {
+fn hc_gains(fq: &Fitq, prefix: &str, normed: &Mat) -> Result<Mat, String> {
     let w_inj = load(
         fq,
         &format!("{prefix}block_inject_weight.weight"),
         HC_STREAMS,
         HC_DIM,
     )?;
-    let mut gains = linear(scaled, &w_inj);
-    gains.data.iter_mut().for_each(|v| *v = 2.0 * sigmoid(*v));
+    let inv_streams = 1.0 / HC_STREAMS as f32;
+    let mut gains = linear(normed, &w_inj);
+    gains
+        .data
+        .iter_mut()
+        .for_each(|v| *v = 2.0 * sigmoid(*v * inv_streams));
     Ok(gains)
 }
 
@@ -263,7 +258,6 @@ fn hc_inject(hidden: &mut Mat, sub_out: &Mat, gains: &Mat) {
     }
 }
 
-/// Causal depthwise conv1d (`CONV_TAPS` taps, given dilation) along time, then SiLU.
 fn causal_conv_silu(x: &Mat, w: &Mat, dilation: usize) -> Mat {
     let mut out = Mat::zeros(x.rows, x.cols);
     for k in 0..CONV_TAPS {
@@ -296,15 +290,15 @@ fn ple_embeddings(fq: &Fitq, ids: &[u32]) -> Result<Mat, String> {
         );
         let local: Vec<usize> = slots.iter().map(|&(_, r)| r).collect();
         let vals = fq.decode_table_rows(&name, &local)?;
+        let shard_mat =
+            Mat::from_vec(slots.len(), PLE_DIM, vals).map_err(|e| format!("{name}: {e}"))?;
         for (i, &(slot, _)) in slots.iter().enumerate() {
-            emb.data[slot * PLE_DIM..(slot + 1) * PLE_DIM]
-                .copy_from_slice(&vals[i * PLE_DIM..(i + 1) * PLE_DIM]);
+            emb.data[slot * PLE_DIM..(slot + 1) * PLE_DIM].copy_from_slice(shard_mat.row(i));
         }
     }
     Ok(emb)
 }
 
-/// Layer-1 per-layer n-gram embedding block; its output is added to the hidden.
 fn ple(fq: &Fitq, hidden: &Mat, ids: &[u32]) -> Result<Mat, String> {
     let p = format!("{MODEL}layers.{PLE_LAYER}.ple.");
     let emb = ple_embeddings(fq, ids)?;
@@ -316,10 +310,10 @@ fn ple(fq: &Fitq, hidden: &Mat, ids: &[u32]) -> Result<Mat, String> {
     let conv_w = load(fq, &format!("{p}conv1d.weight"), HC_DIM, CONV_TAPS)?;
 
     let mut key = linear(&emb, &w_key);
-    rms_norm(&mut key.data, &n_key, HIDDEN, NormScale::OnePlus);
+    rms_norm(&mut key.data, &n_key, HIDDEN, NormScale::ZeroCentered);
     let val = linear(&emb, &w_val);
     let mut qry = hidden.clone();
-    rms_norm(&mut qry.data, &n_qry, HIDDEN, NormScale::OnePlus);
+    rms_norm(&mut qry.data, &n_qry, HIDDEN, NormScale::ZeroCentered);
 
     let inv_sqrt = 1.0 / (HIDDEN as f32).sqrt();
     let mut gated = Mat::zeros(hidden.rows, HC_DIM);
@@ -327,7 +321,7 @@ fn ple(fq: &Fitq, hidden: &Mat, ids: &[u32]) -> Result<Mat, String> {
         for s in 0..HC_STREAMS {
             let span = s * HIDDEN..(s + 1) * HIDDEN;
             let g = dot(&key.row(t)[span.clone()], &qry.row(t)[span.clone()]) * inv_sqrt;
-            let g = g.abs().max(1e-6).sqrt() * sign(g);
+            let g = g.abs().max(1e-6).sqrt() * sign_zero_preserving(g);
             let gate = sigmoid(g);
             gated.row_mut(t)[span]
                 .iter_mut()
@@ -336,7 +330,7 @@ fn ple(fq: &Fitq, hidden: &Mat, ids: &[u32]) -> Result<Mat, String> {
         }
     }
     let mut gv_norm = gated.clone();
-    rms_norm(&mut gv_norm.data, &n_conv, HIDDEN, NormScale::OnePlus);
+    rms_norm(&mut gv_norm.data, &n_conv, HIDDEN, NormScale::ZeroCentered);
     let conv = causal_conv_silu(&gv_norm, &conv_w, PLE_CONV_DILATION);
     gated
         .data
@@ -346,8 +340,6 @@ fn ple(fq: &Fitq, hidden: &Mat, ids: &[u32]) -> Result<Mat, String> {
     Ok(gated)
 }
 
-/// One gated-delta-rule head over the whole sequence, exact sequential fp32 recurrence.
-/// `q`, `k`, `v` are `[T, GDN_D]` for this head; returns `[T, GDN_D]`.
 fn delta_rule_head(q: &Mat, k: &Mat, v: &Mat, decay: &[f32], beta: &[f32]) -> Mat {
     let d = GDN_D;
     let mut state = vec![0.0f32; d * d];
@@ -443,7 +435,7 @@ fn gdn(fq: &Fitq, layer: usize, x: &Mat) -> Result<Mat, String> {
 }
 
 fn rms_norm_heads(m: &mut Mat, w: &[f32]) {
-    rms_norm(&mut m.data, w, w.len(), NormScale::OnePlus);
+    rms_norm(&mut m.data, w, w.len(), NormScale::ZeroCentered);
 }
 
 fn rope_heads(m: &mut Mat, rope: &Rope, head_dim: usize) {
@@ -454,8 +446,6 @@ fn rope_heads(m: &mut Mat, rope: &Rope, head_dim: usize) {
     }
 }
 
-/// The QSA indexer: compresses keys into `IDX_GROUP`-token groups and picks the
-/// best-scoring complete groups for every query position.
 fn indexer(fq: &Fitq, layer: usize, x: &Mat, rope: &Rope) -> Result<Selection, String> {
     let p = format!("{MODEL}layers.{layer}.self_attn.indexer.");
     let q_dim = IDX_HEADS * IDX_DIM;
@@ -487,7 +477,7 @@ fn indexer(fq: &Fitq, layer: usize, x: &Mat, rope: &Rope) -> Result<Selection, S
                 .for_each(|(o, k)| *o += k);
         }
         row.iter_mut().for_each(|v| *v /= IDX_GROUP as f32);
-        rms_norm(row, &k_ln, IDX_DIM, NormScale::OnePlus);
+        rms_norm(row, &k_ln, IDX_DIM, NormScale::ZeroCentered);
         rope.apply(g * IDX_GROUP, row);
     }
 
@@ -528,11 +518,10 @@ fn qsa(
 
     let t_len = x.rows;
     let qg = linear(x, &w_q);
-    let (mut q, mut gate) = (Mat::zeros(t_len, q_dim), Mat::zeros(t_len, q_dim));
+    let mut q = Mat::zeros(t_len, q_dim);
     for t in 0..t_len {
         for (h, pair) in qg.row(t).chunks_exact(2 * QSA_D).enumerate() {
             q.row_mut(t)[h * QSA_D..(h + 1) * QSA_D].copy_from_slice(&pair[..QSA_D]);
-            gate.row_mut(t)[h * QSA_D..(h + 1) * QSA_D].copy_from_slice(&pair[QSA_D..]);
         }
     }
     let mut k = linear(x, &w_k);
@@ -547,32 +536,47 @@ fn qsa(
 
     let scale = 1.0 / (QSA_D as f32).sqrt();
     let gqa = QSA_HQ / QSA_HKV;
+    let rows_per_chunk = 16usize;
     let mut attn = Mat::zeros(t_len, q_dim);
-    par_chunks_mut(&mut attn.data, q_dim, |t, out| {
-        let kv: Vec<usize> = sel
-            .token_row(t)
-            .into_iter()
-            .filter_map(|i| usize::try_from(i).ok())
-            .collect();
-        let mut probs = vec![0.0f32; kv.len()];
-        for h in 0..QSA_HQ {
-            let span = (h / gqa) * QSA_D..(h / gqa + 1) * QSA_D;
-            let qh = &q.row(t)[h * QSA_D..(h + 1) * QSA_D];
-            for (p, &s) in probs.iter_mut().zip(&kv) {
-                *p = dot(qh, &k.row(s)[span.clone()]) * scale;
+    par_chunks_mut(
+        &mut attn.data,
+        rows_per_chunk * q_dim,
+        |chunk_idx, chunk| {
+            let max_kv = IDX_BUDGET + IDX_GROUP - 1;
+            let mut kv = Vec::with_capacity(max_kv);
+            let mut probs = Vec::with_capacity(max_kv);
+            let t0 = chunk_idx * rows_per_chunk;
+            for (off, out) in chunk.chunks_exact_mut(q_dim).enumerate() {
+                let t = t0 + off;
+                kv.clear();
+                kv.extend(
+                    sel.token_row(t)
+                        .into_iter()
+                        .filter_map(|i| usize::try_from(i).ok()),
+                );
+                probs.resize(kv.len(), 0.0);
+                let qg_row = qg.row(t);
+                for h in 0..QSA_HQ {
+                    let span = (h / gqa) * QSA_D..(h / gqa + 1) * QSA_D;
+                    let qh = &q.row(t)[h * QSA_D..(h + 1) * QSA_D];
+                    for (p, &s) in probs.iter_mut().zip(&kv) {
+                        *p = dot(qh, &k.row(s)[span.clone()]) * scale;
+                    }
+                    softmax_in_place(&mut probs);
+                    let oh = &mut out[h * QSA_D..(h + 1) * QSA_D];
+                    for (p, &s) in probs.iter().zip(&kv) {
+                        oh.iter_mut()
+                            .zip(&v.row(s)[span.clone()])
+                            .for_each(|(o, v)| *o += p * v);
+                    }
+                    let gate_h = &qg_row[h * 2 * QSA_D + QSA_D..(h + 1) * 2 * QSA_D];
+                    oh.iter_mut()
+                        .zip(gate_h)
+                        .for_each(|(o, g)| *o *= sigmoid(*g));
+                }
             }
-            softmax_in_place(&mut probs);
-            let oh = &mut out[h * QSA_D..(h + 1) * QSA_D];
-            for (p, &s) in probs.iter().zip(&kv) {
-                oh.iter_mut()
-                    .zip(&v.row(s)[span.clone()])
-                    .for_each(|(o, v)| *o += p * v);
-            }
-        }
-        out.iter_mut()
-            .zip(gate.row(t))
-            .for_each(|(o, g)| *o *= sigmoid(*g));
-    });
+        },
+    );
     let out = linear(&attn, &w_o);
     tap(Tap::QsaAttnOut { layer, out: &out });
     Ok(out)
@@ -680,8 +684,6 @@ fn perturb(hidden: &mut Mat, p: Perturb) {
     }
 }
 
-/// Runs the whole decoder over `ids` and returns the final hyper-connection mix
-/// (`[T, HIDDEN]`, the LM-head input), reporting intermediates through `tap`.
 pub fn forward(
     fq: &Fitq,
     ids: &[u32],
@@ -715,8 +717,9 @@ pub fn forward(
         }
 
         let ahc = format!("{lp}attn_hyper_connection.");
-        let (mixed, scaled) = hc_mix(fq, &ahc, &hidden)?;
-        let gains = hc_gains(fq, &ahc, &scaled)?;
+        let (mixed, normed) = hc_mix(fq, &ahc, &hidden)?;
+        let gains = hc_gains(fq, &ahc, &normed)?;
+        drop(normed);
         let attn_out = if is_qsa_layer(layer) {
             qsa(fq, layer, &mixed, &rope, tap)?
         } else {
@@ -732,8 +735,9 @@ pub fn forward(
         });
 
         let mhc = format!("{lp}mlp_hyper_connection.");
-        let (mixed, scaled) = hc_mix(fq, &mhc, &hidden)?;
-        let gains = hc_gains(fq, &mhc, &scaled)?;
+        let (mixed, normed) = hc_mix(fq, &mhc, &hidden)?;
+        let gains = hc_gains(fq, &mhc, &normed)?;
+        drop(normed);
         let mlp_out = moe(fq, layer, &mixed)?;
         hc_inject(&mut hidden, &mlp_out, &gains);
         tap(Tap::LayerDone { layer });
@@ -763,17 +767,64 @@ mod tests {
 
     #[test]
     fn topk_row_pads_budget_and_masks_unfinished_tail() {
-        // Query t=6 with group 2, budget 4: complete groups 0..3, tail token 6 only.
-        assert_eq!(topk_token_row(&[2, 0], 6, 2, 4), [4, 5, 0, 1, 6]);
-        // Query t=5: groups 0..3 complete, the next group is empty.
-        assert_eq!(topk_token_row(&[1], 5, 2, 4), [2, 3, -1, -1, -1]);
-        // Group 4, t=9: tail holds tokens 8 and 9; slot 10 does not exist yet.
-        assert_eq!(topk_token_row(&[], 9, 4, 4), [-1, -1, -1, -1, 8, 9, -1]);
+        let single_tail_slot = topk_token_row(&[2, 0], 6, 2, 4);
+        assert_eq!(single_tail_slot, [4, 5, 0, 1, 6]);
+        let empty_tail_at_group_boundary = topk_token_row(&[1], 5, 2, 4);
+        assert_eq!(empty_tail_at_group_boundary, [2, 3, -1, -1, -1]);
+        let partial_tail_masks_future_slots = topk_token_row(&[], 9, 4, 4);
+        assert_eq!(partial_tail_masks_future_slots, [-1, -1, -1, -1, 8, 9, -1]);
     }
 
     #[test]
     fn select_groups_keeps_budget_best_first() {
         assert_eq!(select_groups(&[0.5, 2.0, 0.0, 2.0, 1.0], 3), [1, 3, 4]);
         assert_eq!(select_groups(&[0.5, 0.25], 8), [0, 1]);
+    }
+
+    #[test]
+    fn ple_embeddings_rejects_wrong_shard_width_without_panicking() {
+        let tmp = std::env::temp_dir().join(format!("ple_bad_width_{}.fitq", std::process::id()));
+        let mut payload = vec![0u8; 512];
+        for i in 0..PLE_HEADS {
+            payload[64 + i * 8..64 + (i + 1) * 8].copy_from_slice(&1i64.to_le_bytes());
+        }
+        let p = format!("{MODEL}layers.{PLE_LAYER}.ple.ple_embedding.");
+        let hdr = serde_json::json!({
+            "format": "FITQ",
+            "version": 1,
+            "meta": {},
+            "tensors": {
+                format!("{p}layer_multipliers"): {
+                    "kind": "exact", "dtype": "I64", "layer": 1, "role": "meta",
+                    "shape": [3], "parts": { "data": [0, 24] }
+                },
+                format!("{p}ngram_heads_vocab_sizes"): {
+                    "kind": "exact", "dtype": "I64", "layer": 1, "role": "meta",
+                    "shape": [PLE_HEADS], "parts": { "data": [64, 128] }
+                },
+                format!("{p}ngram_heads_offsets"): {
+                    "kind": "exact", "dtype": "I64", "layer": 1, "role": "meta",
+                    "shape": [PLE_HEADS], "parts": { "data": [192, 128] }
+                },
+                format!("{p}ngram_embedding.shard_0.weight"): {
+                    "kind": "int8row", "layer": 1, "role": "embed",
+                    "shape": [2, 16], "parts": { "scale": [320, 4], "u8": [384, 32] }
+                }
+            }
+        });
+        let mut hdr_bytes = serde_json::to_vec(&hdr).unwrap();
+        let padded = (16 + hdr_bytes.len()).div_ceil(64) * 64 - 16;
+        hdr_bytes.resize(padded, b' ');
+        let mut file = Vec::new();
+        file.extend_from_slice(crate::fitq::FITQ_MAGIC);
+        file.extend_from_slice(&1u32.to_le_bytes());
+        file.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+        file.extend_from_slice(&hdr_bytes);
+        file.extend_from_slice(&payload);
+        std::fs::write(&tmp, file).unwrap();
+        let fq = Fitq::open(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+
+        assert!(ple_embeddings(&fq, &[1, 2]).is_err());
     }
 }

@@ -610,30 +610,130 @@ fn qsa_oracle_cmd(dir: &Path, args: &[String]) -> ExitCode {
 }
 
 fn parse_qsa_options(args: &[String]) -> Result<oracle::QsaOptions, String> {
-    let mut positional = Vec::new();
-    let mut rest = args.iter();
-    while let Some(a) = rest.next() {
-        if a.starts_with("--") {
-            rest.next();
-        } else {
-            positional.push(a.as_str());
+    let mut positional: Vec<&str> = Vec::new();
+    let mut out: Option<PathBuf> = None;
+    let mut perturb: Option<f32> = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--out" => {
+                let dir = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --out".to_string())?;
+                if dir.is_empty() {
+                    return Err("--out path must not be empty".to_string());
+                }
+                out = Some(PathBuf::from(dir));
+            }
+            "--perturb" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --perturb".to_string())?;
+                let val: f32 = raw.parse().map_err(|e| format!("--perturb {raw:?}: {e}"))?;
+                if !val.is_finite() || val < 0.0 {
+                    return Err(format!(
+                        "--perturb must be a finite non-negative float, got {raw:?}"
+                    ));
+                }
+                perturb = Some(val);
+            }
+            flag if flag.starts_with('-') => {
+                return Err(format!("unknown qsa-oracle flag {flag:?}"));
+            }
+            pos => positional.push(pos),
         }
+    }
+    if positional.len() > 2 {
+        return Err(format!(
+            "unexpected argument {:?} (usage: qsa-oracle [full|parity] [N] [--out DIR] [--perturb R])",
+            positional[2]
+        ));
     }
     let mode: oracle::QsaMode = positional.first().copied().unwrap_or("full").parse()?;
     let n_tokens = match positional.get(1) {
-        Some(n) => n.parse().map_err(|e| format!("token count {n:?}: {e}"))?,
+        Some(n) => n
+            .parse::<usize>()
+            .map_err(|e| format!("token count {n:?}: {e}"))?,
         None => mode.default_tokens(),
     };
-    let perturb = opt(args, "--perturb")
-        .map(|p| {
-            p.parse::<f32>()
-                .map_err(|e| format!("--perturb {p:?}: {e}"))
-        })
-        .transpose()?;
+    let min_tokens = mode.min_tokens();
+    if n_tokens < min_tokens || i32::try_from(n_tokens).is_err() {
+        return Err(format!(
+            "token count {n_tokens} out of range ({min_tokens}..={}) for mode {mode}",
+            i32::MAX
+        ));
+    }
     Ok(oracle::QsaOptions {
         mode,
         n_tokens,
-        out: PathBuf::from(opt(args, "--out").unwrap_or("/tmp/qsa_oracle")),
-        perturb,
+        out: out.unwrap_or_else(|| PathBuf::from("/tmp/qsa_oracle")),
+        perturb: perturb.filter(|&p| p > 0.0),
     })
+}
+
+#[cfg(test)]
+mod qsa_cli_tests {
+    use super::*;
+
+    fn vec_args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_qsa_options_accepts_valid_combinations() {
+        let defaults = parse_qsa_options(&vec_args(&[])).unwrap();
+        assert_eq!(
+            defaults,
+            oracle::QsaOptions {
+                mode: oracle::QsaMode::Full,
+                n_tokens: 6000,
+                out: PathBuf::from("/tmp/qsa_oracle"),
+                perturb: None,
+            }
+        );
+
+        let custom = parse_qsa_options(&vec_args(&[
+            "--out",
+            "/tmp/custom",
+            "parity",
+            "128",
+            "--perturb",
+            "0.05",
+        ]))
+        .unwrap();
+        assert_eq!(
+            custom,
+            oracle::QsaOptions {
+                mode: oracle::QsaMode::Parity,
+                n_tokens: 128,
+                out: PathBuf::from("/tmp/custom"),
+                perturb: Some(0.05),
+            }
+        );
+
+        let zero_perturb = parse_qsa_options(&vec_args(&["--perturb", "0"])).unwrap();
+        assert_eq!(zero_perturb.perturb, None);
+    }
+
+    #[test]
+    fn parse_qsa_options_rejects_typos_missing_values_and_bad_bounds() {
+        for bad in [
+            &["--output", "/tmp/x"][..],
+            &["--raw", "full"],
+            &["--out"],
+            &["--out", ""],
+            &["--perturb"],
+            &["--perturb", "NaN"],
+            &["--perturb", "inf"],
+            &["--perturb", "-0.1"],
+            &["full", "0"],
+            &["parity", "20"],
+            &["full", "100", "extra"],
+        ] {
+            assert!(
+                parse_qsa_options(&vec_args(bad)).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
 }

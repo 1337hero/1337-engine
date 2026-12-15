@@ -411,6 +411,37 @@ pub fn unrotate_matrix(
     x.into_iter().map(|v| v as f32).collect()
 }
 
+pub fn unrotate_in_place(
+    data: &mut [f32],
+    rows: usize,
+    cols: usize,
+    sig_in: Option<&[u8]>,
+    b_in: usize,
+    sig_out: Option<&[u8]>,
+    b_out: usize,
+) {
+    if b_in <= 1 && b_out <= 1 {
+        return;
+    }
+    if b_out <= 1 {
+        let signs = sig_in.expect("sign_in required when rot_in > 1");
+        let mut row_buf = vec![0.0f64; cols];
+        for r in 0..rows {
+            let row = &mut data[r * cols..(r + 1) * cols];
+            for (dst, &src) in row_buf.iter_mut().zip(row.iter()) {
+                *dst = f64::from(src);
+            }
+            fwht_in_place_f64(&mut row_buf, b_in);
+            for ((dst, &val), &s) in row.iter_mut().zip(&row_buf).zip(signs) {
+                *dst = (if s != 0 { -val } else { val }) as f32;
+            }
+        }
+        return;
+    }
+    let orig = unrotate_matrix(data, rows, cols, sig_in, b_in, sig_out, b_out);
+    data.copy_from_slice(&orig);
+}
+
 #[cfg(test)]
 pub(crate) fn sha256_hex(data: &[u8]) -> String {
     const K: [u32; 64] = [
