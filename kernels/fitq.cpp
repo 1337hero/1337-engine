@@ -798,7 +798,10 @@ __global__ void k_fitq_gdn_conv(const float * __restrict__ qkv_in, const uint16_
 
 // Qwen4 GDN delta-rule recurrence + PLAIN RMSNorm * SIGMOID(z).
 // z has row stride `z_stride`; a_in & b_in have row stride `ab_stride`.
-__global__ void k_fitq_gdn_step(float * __restrict__ state, const float * __restrict__ qkv,
+// If `snap_states != nullptr`, writes post-step state for each b in 0..B to snap_states[b * hv * 16384]
+// and leaves `state` untouched (used for rollback-safe speculative verification).
+__global__ void k_fitq_gdn_step(float * __restrict__ state, float * __restrict__ snap_states,
+                                const float * __restrict__ qkv,
                                 const float * __restrict__ z, const float * __restrict__ a_in,
                                 const float * __restrict__ b_in, const uint16_t * __restrict__ a_log,
                                 const uint16_t * __restrict__ dt_bias, const uint16_t * __restrict__ norm_w,
@@ -901,14 +904,33 @@ __global__ void k_fitq_gdn_step(float * __restrict__ state, const float * __rest
             const float zv = z[(int64_t) b * z_stride + h * 128 + j];
             out[(int64_t) b * hv * 128 + h * 128 + j] = (red_sh[0][j] * wred[0] * nw) * sigmoid_f(zv);
         }
+        if (snap_states) {
+            float * s_snap = snap_states + ((int64_t) b * hv + h) * 16384;
+            #pragma unroll 4
+            for (int r = 0; r < 64; r++) {
+                s_snap[(i0 + r) * 128 + j] = s_loc[r];
+            }
+        }
         __syncthreads();
     }
 
-    if (commit) {
+    if (commit && !snap_states) {
         #pragma unroll 4
         for (int r = 0; r < 64; r++) {
             s_head[(i0 + r) * 128 + j] = s_loc[r];
         }
+    }
+}
+
+// Commit `n_accept` rows from a verify scratch buffer (row stride `src_stride`) into a ring buffer
+// of length `ring_len` starting at `pos0`.
+__global__ void k_fitq_commit_conv_ring(float * __restrict__ ring, const float * __restrict__ src,
+                                        int dim, int src_stride, int ring_len, int pos0, int n_accept) {
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    if (c >= dim) return;
+    const int b0 = n_accept > ring_len ? n_accept - ring_len : 0;
+    for (int b = b0; b < n_accept; b++) {
+        ring[(int64_t) ((pos0 + b) % ring_len) * dim + c] = src[(int64_t) b * src_stride + c];
     }
 }
 
@@ -1842,6 +1864,488 @@ __global__ void k_fitq_xchg_hc_inject(const float * __restrict__ own, float * ho
     }
 }
 
+// Group (tok_idx[p], exp_ids[p]) pairs by expert id on GPU (zero host sync!).
+// Grid: (1), Block: 256 (1 thread per expert e in 0..256). Supports up to 16 hits per expert.
+__global__ void k_fitq_moe_group(const int32_t * __restrict__ tok_idx, const int32_t * __restrict__ exp_ids,
+                                 int n_pairs, int32_t * __restrict__ n_groups,
+                                 int32_t * __restrict__ grp_exp, int32_t * __restrict__ grp_cnt,
+                                 int32_t * __restrict__ grp_pairs, int32_t * __restrict__ grp_toks) {
+    const int e = threadIdx.x;
+    __shared__ int g_counter;
+    if (e == 0) g_counter = 0;
+    __syncthreads();
+
+    int pairs[16], toks[16], cnt = 0;
+    for (int p = 0; p < n_pairs; p++) {
+        if (exp_ids[p] == e) {
+            pairs[cnt] = p;
+            toks[cnt] = tok_idx[p];
+            cnt++;
+            if (cnt == 16) {
+                const int g = atomicAdd(&g_counter, 1);
+                grp_exp[g] = e;
+                grp_cnt[g] = 16;
+                for (int j = 0; j < 16; j++) {
+                    grp_pairs[g * 16 + j] = pairs[j];
+                    grp_toks[g * 16 + j] = toks[j];
+                }
+                cnt = 0;
+            }
+        }
+    }
+    if (cnt > 0) {
+        const int g = atomicAdd(&g_counter, 1);
+        grp_exp[g] = e;
+        grp_cnt[g] = cnt;
+        for (int j = 0; j < cnt; j++) {
+            grp_pairs[g * 16 + j] = pairs[j];
+            grp_toks[g * 16 + j] = toks[j];
+        }
+    }
+    __syncthreads();
+    if (e == 0) *n_groups = g_counter;
+}
+
+// Grouped MoE packed GEMM (cols > 256, e.g. gate_up [512, 2048]): packs up to 16 tokens per expert
+// into a single 16x16x16 WMMA call so each expert's t4/t6 weights are decoded ONCE!
+template <int NW>
+__global__ void k_fitq_moe_grouped(const uint32_t * __restrict__ all_streams,
+                                   const int64_t * __restrict__ exp_word_off,
+                                   const uint8_t * __restrict__ exp_is_t6,
+                                   const _Float16 * __restrict__ all_srow,
+                                   const float * __restrict__ exp_units,
+                                   int rows, int cols,
+                                   const int32_t * __restrict__ n_groups,
+                                   const int32_t * __restrict__ grp_exp,
+                                   const int32_t * __restrict__ grp_cnt,
+                                   const int32_t * __restrict__ grp_pairs,
+                                   const int32_t * __restrict__ grp_toks,
+                                   const int8_t * __restrict__ xq, const float * __restrict__ xd,
+                                   const float * __restrict__ xtot, int xs, float * __restrict__ y) {
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5, lane = tid & 31;
+    const int hi = lane >> 4, lo = lane & 15;
+    const int tile = blockIdx.x;
+    const int e = grp_exp[g];
+    const int cnt = grp_cnt[g];
+    const int b = (lo < cnt) ? grp_toks[g * 16 + lo] : 0;
+    const int is_t6 = (int) exp_is_t6[e];
+    const int w_words = is_t6 ? 48 : 32;
+    const uint32_t * streams = all_streams + exp_word_off[e];
+    const _Float16 * s_row = all_srow + (int64_t) e * rows;
+    const float unit = exp_units[e];
+    const int nt_c = cols >> 4;
+    const int nb = cols >> 5;
+
+    v8f acc = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int blk = wid; blk < nb; blk += NW) {
+        const uint32_t * t0 = streams + ((int64_t) tile * nt_c + 2 * blk)     * w_words;
+        const uint32_t * t1 = streams + ((int64_t) tile * nt_c + 2 * blk + 1) * w_words;
+        v2i a0, a1;
+        if (is_t6) {
+            a0 = decode_fitq_tile_lane<true>(t0, lo, hi);
+            a1 = decode_fitq_tile_lane<true>(t1, lo, hi);
+        } else {
+            a0 = decode_fitq_tile_lane<false>(t0, lo, hi);
+            a1 = decode_fitq_tile_lane<false>(t1, lo, hi);
+        }
+        v2i b0 = {0, 0}, b1 = {0, 0};
+        float dx = 0.0f;
+        if (lo < cnt) {
+            const int64_t cell = (int64_t) blk * xs + b;
+            dx = xd[cell];
+            memcpy(&b0, xq + cell * 32 + hi * 8, 8);
+            memcpy(&b1, xq + cell * 32 + 16 + hi * 8, 8);
+        }
+        v8i c = {0, 0, 0, 0, 0, 0, 0, 0};
+        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0, true, b0, c, false);
+        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1, true, b1, c, false);
+        #pragma unroll
+        for (int k = 0; k < 8; k++) acc[k] += (float) c[k] * dx;
+    }
+
+    __shared__ float sum[NW][2][16][8];
+    if (lo < cnt) {
+        #pragma unroll
+        for (int k = 0; k < 8; k++) sum[wid][hi][lo][k] = acc[k];
+    }
+    __syncthreads();
+    if (wid == 0 && lo < cnt) {
+        for (int w = 1; w < NW; w++) {
+            #pragma unroll
+            for (int k = 0; k < 8; k++) acc[k] += sum[w][hi][lo][k];
+        }
+        const float centre = is_t6 ? (28800.0f / 256.0f) : (7296.0f / 256.0f);
+        const float corr = centre * xtot[b];
+        v8h sr;
+        memcpy(&sr, s_row + tile * 16 + hi * 8, 16);
+        const int p = grp_pairs[g * 16 + lo];
+        float * ydst = y + (int64_t) p * rows + tile * 16 + hi * 8;
+        #pragma unroll
+        for (int k = 0; k < 8; k++) ydst[k] = (acc[k] - corr) * unit * (float) sr[k];
+    }
+}
+
+// Grouped MoE down kernel for cols == 256 (NW=1, 4 tiles/block, ZERO LDS reduction!).
+__global__ void k_fitq_moe_grouped_k256(const uint32_t * __restrict__ all_streams,
+                                        const int64_t * __restrict__ exp_word_off,
+                                        const uint8_t * __restrict__ exp_is_t6,
+                                        const _Float16 * __restrict__ all_srow,
+                                        const float * __restrict__ exp_units,
+                                        int rows,
+                                        const int32_t * __restrict__ n_groups,
+                                        const int32_t * __restrict__ grp_exp,
+                                        const int32_t * __restrict__ grp_cnt,
+                                        const int32_t * __restrict__ grp_pairs,
+                                        const int8_t * __restrict__ xq, const float * __restrict__ xd,
+                                        const float * __restrict__ xtot, int xs, float * __restrict__ y) {
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int tile = blockIdx.x * 4 + wid;
+    if (tile * 16 >= rows) return;
+    const int hi = lane >> 4, lo = lane & 15;
+    const int e = grp_exp[g];
+    const int cnt = grp_cnt[g];
+    const int p = (lo < cnt) ? grp_pairs[g * 16 + lo] : 0;
+    const int is_t6 = (int) exp_is_t6[e];
+    const int w_words = is_t6 ? 48 : 32;
+    const uint32_t * streams = all_streams + exp_word_off[e];
+    const _Float16 * s_row = all_srow + (int64_t) e * rows;
+    const float unit = exp_units[e];
+
+    v8f acc = {0, 0, 0, 0, 0, 0, 0, 0};
+    #pragma unroll
+    for (int blk = 0; blk < 8; blk++) {
+        const uint32_t * t0 = streams + ((int64_t) tile * 16 + 2 * blk)     * w_words;
+        const uint32_t * t1 = streams + ((int64_t) tile * 16 + 2 * blk + 1) * w_words;
+        v2i a0, a1;
+        if (is_t6) {
+            a0 = decode_fitq_tile_lane<true>(t0, lo, hi);
+            a1 = decode_fitq_tile_lane<true>(t1, lo, hi);
+        } else {
+            a0 = decode_fitq_tile_lane<false>(t0, lo, hi);
+            a1 = decode_fitq_tile_lane<false>(t1, lo, hi);
+        }
+        v2i b0 = {0, 0}, b1 = {0, 0};
+        float dx = 0.0f;
+        if (lo < cnt) {
+            const int64_t cell = (int64_t) blk * xs + p;
+            dx = xd[cell];
+            memcpy(&b0, xq + cell * 32 + hi * 8, 8);
+            memcpy(&b1, xq + cell * 32 + 16 + hi * 8, 8);
+        }
+        v8i c = {0, 0, 0, 0, 0, 0, 0, 0};
+        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0, true, b0, c, false);
+        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1, true, b1, c, false);
+        #pragma unroll
+        for (int k = 0; k < 8; k++) acc[k] += (float) c[k] * dx;
+    }
+
+    if (lo < cnt) {
+        const float centre = is_t6 ? (28800.0f / 256.0f) : (7296.0f / 256.0f);
+        const float corr = centre * xtot[p];
+        v8h sr;
+        memcpy(&sr, s_row + tile * 16 + hi * 8, 16);
+        float * ydst = y + (int64_t) p * rows + tile * 16 + hi * 8;
+        #pragma unroll
+        for (int k = 0; k < 8; k++) ydst[k] = (acc[k] - corr) * unit * (float) sr[k];
+    }
+}
+
+// ============================================================================
+// DFlash2 Speculative Drafter kernels (5 layers, D=2048, HQ=16, KVH=2, HD=128, FF=6144)
+// ============================================================================
+
+// Concatenate 5 target tap planes [5, tap_stride_rows, 2048] -> [m, 10240].
+__global__ void k_df2_cat5(const float * __restrict__ taps, int tap_stride_rows, float * __restrict__ out) {
+    const int r = blockIdx.x;
+    const int c = blockIdx.y * 256 + threadIdx.x;
+    const int p = c / 2048;
+    const int h = c - p * 2048;
+    out[(int64_t) r * 10240 + c] = taps[((int64_t) p * tap_stride_rows + r) * 2048 + h];
+}
+
+// Plain RMSNorm (NOT zero-centered!): out[r, i] = x[r, i] * rsqrt(mean(x^2) + eps) * gain[i].
+__global__ void k_df2_rms(const float * __restrict__ x, const uint16_t * __restrict__ gain,
+                          float * __restrict__ out, int D, float eps) {
+    const int r = blockIdx.x, t = threadIdx.x;
+    const float * xr = x + (int64_t) r * D;
+    float ss = 0.0f;
+    for (int i = t; i < D; i += 256) ss += xr[i] * xr[i];
+    ss = fsum_wave(ss);
+    __shared__ float sh[8], rs_s;
+    if ((t & 31) == 0) sh[t >> 5] = ss;
+    __syncthreads();
+    if (t == 0) {
+        float tot = 0.0f;
+        for (int i = 0; i < 8; i++) tot += sh[i];
+        rs_s = rsqrtf(tot / (float) D + eps);
+    }
+    __syncthreads();
+    const float rs = rs_s;
+    float * od = out + (int64_t) r * D;
+    for (int i = t; i < D; i += 256) od[i] = xr[i] * rs * bf16_to_f32(gain[i]);
+}
+
+// Per-head plain RMSNorm (HD=128) + full-128 split-half RoPE (theta=1e7) in-place.
+// Grid: (rows, heads), Block: 64 (lane j owns j and j + 64).
+__global__ void k_df2_hnr(float * __restrict__ x, int ld, const uint16_t * __restrict__ gain,
+                          int pos0, float eps) {
+    const int row = blockIdx.x, h = blockIdx.y, j = threadIdx.x;
+    float * p = x + (int64_t) row * ld + h * 128;
+    const float v1 = p[j], v2 = p[j + 64];
+    float s = fsum_wave(v1 * v1 + v2 * v2);
+    __shared__ float sh[2];
+    if ((j & 31) == 0) sh[j >> 5] = s;
+    __syncthreads();
+    const float rs = rsqrtf((sh[0] + sh[1]) * (1.0f / 128.0f) + eps);
+    const float y1 = v1 * rs * bf16_to_f32(gain[j]);
+    const float y2 = v2 * rs * bf16_to_f32(gain[j + 64]);
+    const double ang = (double) (pos0 + row) * pow(10000000.0, -(double) j / 64.0);
+    const float cs = (float) cos(ang), sn = (float) sin(ang);
+    p[j]      = y1 * cs - y2 * sn;
+    p[j + 64] = y2 * cs + y1 * sn;
+}
+
+// Write [rows, 256] K/V rows into 2048-row sliding ring buffer at (pos0 + r) & 2047 (fp16).
+__global__ void k_df2_ring_write(const float * __restrict__ src, _Float16 * __restrict__ ring, int pos0) {
+    const int r = blockIdx.x, c = threadIdx.x;
+    const int slot = (pos0 + r) & 2047;
+    ring[(int64_t) slot * 256 + c] = (_Float16) src[(int64_t) r * 256 + c];
+}
+
+// Build DFlash2 8-row block embeddings from target int8row embed_tokens:
+// row 0 = anchor_id, rows 1..8 = mask_id. Grid: (2048/128, 8), Block: 128.
+__global__ void k_df2_embed_block(const uint8_t * __restrict__ u8_w, const _Float16 * __restrict__ scale,
+                                  int anchor_id, int mask_id, float * __restrict__ out) {
+    const int d = blockIdx.x * 128 + threadIdx.x;
+    const int r = blockIdx.y;
+    const int tok = (r == 0) ? anchor_id : mask_id;
+    const float sc = (float) scale[tok];
+    out[(int64_t) r * 2048 + d] = ((float) u8_w[(int64_t) tok * 2048 + d] - 128.0f) * sc;
+}
+
+// Grouped 2-tap block conv: out[t, h] (=|+=) (base[side,0,h] + cf[t,side,0,h>>4])*x[t,h]
+//                                         + (t>=1 ? (base[side,1,h] + cf[t,side,1,h>>4])*x[t-1,h] : 0).
+// Grid: (8, 8), Block: 256.
+__global__ void k_df2_conv(const float * __restrict__ x, const float * __restrict__ cf,
+                           const uint16_t * __restrict__ base, int side, float * __restrict__ out, int acc) {
+    const int t = blockIdx.x;
+    const int h = blockIdx.y * 256 + threadIdx.x;
+    const int g = h >> 4;
+    const float * c = cf + (int64_t) t * 512 + side * 256;
+    const float k0 = bf16_to_f32(base[(side * 2 + 0) * 2048 + h]) + c[g];
+    float v = k0 * x[(int64_t) t * 2048 + h];
+    if (t >= 1) {
+        const float k1 = bf16_to_f32(base[(side * 2 + 1) * 2048 + h]) + c[128 + g];
+        v += k1 * x[(int64_t) (t - 1) * 2048 + h];
+    }
+    float * o = out + (int64_t) t * 2048 + h;
+    *o = acc ? (*o + v) : v;
+}
+
+// DFlash2 bidirectional window attention (1 wave per (row, head), 4 dims/lane -> ZERO LDS, ZERO sync!).
+// Attends over [ring keys j in [max(0, pos0+t-2047) .. pos0-1] ; all 8 block keys bk[0..8]].
+// Grid: (8, 16), Block: 32.
+__global__ void k_df2_attn(const float * __restrict__ q, const _Float16 * __restrict__ kr,
+                           const _Float16 * __restrict__ vr, const float * __restrict__ bk,
+                           const float * __restrict__ bv, float * __restrict__ o, int pos0) {
+    const int t = blockIdx.x, h = blockIdx.y, lane = threadIdx.x;
+    const int kvh = h >> 3; // GQA 16:2 = 8:1
+    const int d0 = lane * 4;
+    const float4 qv = *(const float4 *) (q + (int64_t) t * 2048 + h * 128 + d0);
+    const float sc = 0.08838834764831845f; // 1 / sqrt(128)
+    const float q0 = qv.x * sc, q1 = qv.y * sc, q2 = qv.z * sc, q3 = qv.w * sc;
+
+    const int i = pos0 + t;
+    const int lo = i > 2047 ? (i - 2047) : 0;
+    const int nctx = pos0 - lo;
+
+    float m = -1e30f, l = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    // 1. Context ring keys [lo .. pos0)
+    for (int j = 0; j < nctx; j++) {
+        const int slot = (lo + j) & 2047;
+        const _Float16 * kp = kr + (int64_t) slot * 256 + kvh * 128 + d0;
+        const _Float16 * vp = vr + (int64_t) slot * 256 + kvh * 128 + d0;
+        const float dot = q0 * (float) kp[0] + q1 * (float) kp[1] + q2 * (float) kp[2] + q3 * (float) kp[3];
+        const float s = fsum_wave(dot);
+        const float mn = fmaxf(m, s);
+        const float al = expf(m - mn), p = expf(s - mn);
+        a0 = a0 * al + p * (float) vp[0]; a1 = a1 * al + p * (float) vp[1];
+        a2 = a2 * al + p * (float) vp[2]; a3 = a3 * al + p * (float) vp[3];
+        l = l * al + p;
+        m = mn;
+    }
+    // 2. All 8 block keys [0 .. 8) (bidirectional!)
+    for (int j = 0; j < 8; j++) {
+        const float4 kv = *(const float4 *) (bk + (int64_t) j * 256 + kvh * 128 + d0);
+        const float4 vv = *(const float4 *) (bv + (int64_t) j * 256 + kvh * 128 + d0);
+        const float dot = q0 * kv.x + q1 * kv.y + q2 * kv.z + q3 * kv.w;
+        const float s = fsum_wave(dot);
+        const float mn = fmaxf(m, s);
+        const float al = expf(m - mn), p = expf(s - mn);
+        a0 = a0 * al + p * vv.x; a1 = a1 * al + p * vv.y;
+        a2 = a2 * al + p * vv.z; a3 = a3 * al + p * vv.w;
+        l = l * al + p;
+        m = mn;
+    }
+    const float inv = 1.0f / l;
+    float4 out4 = { a0 * inv, a1 * inv, a2 * inv, a3 * inv };
+    *(float4 *) (o + (int64_t) t * 2048 + h * 128 + d0) = out4;
+}
+
+// Fast 2-stage parallel top-16 per row over `n` logits (stage 1: 16 chunks/row -> 112 blocks saturating GPU!).
+__global__ void k_df2_top16_part(const float * __restrict__ logits, int n, int vocab0,
+                                 int32_t * __restrict__ part_i, float * __restrict__ part_v) {
+    const int chunk = blockIdx.x, row = blockIdx.y, tid = threadIdx.x;
+    const int csize = (n + 15) / 16;
+    const int i0 = chunk * csize;
+    const int i1 = (i0 + csize) < n ? (i0 + csize) : n;
+    const float * x = logits + (int64_t) row * n;
+
+    // Each thread keeps top-2 of its ~30-element slice (256 * 2 = 512 candidates, way >= 16!)
+    float b0 = -1e30f, b1 = -1e30f;
+    int i_0 = 0x7fffffff, i_1 = 0x7fffffff;
+    for (int i = i0 + tid; i < i1; i += 256) {
+        const float v = x[i];
+        if (v > b0 || (v == b0 && i < i_0)) {
+            b1 = b0; i_1 = i_0;
+            b0 = v; i_0 = i;
+        } else if (v > b1 || (v == b1 && i < i_1)) {
+            b1 = v; i_1 = i;
+        }
+    }
+    __shared__ float sv[512], rv[8];
+    __shared__ int si[512], ri[8];
+    sv[tid] = b0; si[tid] = i_0;
+    sv[256 + tid] = b1; si[256 + tid] = i_1;
+    __syncthreads();
+
+    const int lane = tid & 31, wid = tid >> 5;
+    for (int round = 0; round < 16; round++) {
+        float bv = sv[tid]; int bi = si[tid], bs = tid;
+        if (si[256 + tid] != 0x7fffffff && (sv[256 + tid] > bv || (sv[256 + tid] == bv && si[256 + tid] < bi))) {
+            bv = sv[256 + tid]; bi = si[256 + tid]; bs = 256 + tid;
+        }
+        float cv = bv; int ci = bi;
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor(cv, o, 32);
+            const int oi = __shfl_xor(ci, o, 32);
+            if (ov > cv || (ov == cv && oi < ci)) { cv = ov; ci = oi; }
+        }
+        if (lane == 0) { rv[wid] = cv; ri[wid] = ci; }
+        __syncthreads();
+        float gv = rv[0]; int gi = ri[0];
+        for (int k = 1; k < 8; k++) {
+            if (rv[k] > gv || (rv[k] == gv && ri[k] < gi)) { gv = rv[k]; gi = ri[k]; }
+        }
+        if (bi == gi) { sv[bs] = -1e30f; si[bs] = 0x7fffffff; }
+        if (tid == 0) {
+            const int out_idx = (row * 16 + chunk) * 16 + round;
+            part_i[out_idx] = gi + vocab0;
+            part_v[out_idx] = gv;
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void k_df2_top16_merge(const int32_t * __restrict__ part_i, const float * __restrict__ part_v,
+                                  int32_t * __restrict__ cand_out, float * __restrict__ unary_out) {
+    const int row = blockIdx.x, tid = threadIdx.x;
+    const int lane = tid & 31, wid = tid >> 5;
+    float bv = part_v[row * 256 + tid];
+    int bi = part_i[row * 256 + tid];
+    __shared__ float rv[8];
+    __shared__ int ri[8];
+    for (int round = 0; round < 16; round++) {
+        float cv = bv; int ci = bi;
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor(cv, o, 32);
+            const int oi = __shfl_xor(ci, o, 32);
+            if (ov > cv || (ov == cv && oi < ci)) { cv = ov; ci = oi; }
+        }
+        if (lane == 0) { rv[wid] = cv; ri[wid] = ci; }
+        __syncthreads();
+        float gv = rv[0]; int gi = ri[0];
+        for (int k = 1; k < 8; k++) {
+            if (rv[k] > gv || (rv[k] == gv && ri[k] < gi)) { gv = rv[k]; gi = ri[k]; }
+        }
+        if (bi == gi) { bv = -1e30f; bi = 0x7fffffff; }
+        if (tid == 0) {
+            cand_out[row * 16 + round] = gi;
+            unary_out[row * 16 + round] = gv;
+        }
+        __syncthreads();
+    }
+}
+
+// DFlash2 candidate selector edge scoring with exact BF16 codebooks!
+// Grid: (7, 16), Block: 32 (1 wave per (pos l in 0..7, pred p in 0..16), 8 dims/lane = 256 rank).
+__global__ void k_df2_selector_score(const uint16_t * __restrict__ pred_cb,
+                                     const uint16_t * __restrict__ succ_cb,
+                                     const int32_t * __restrict__ cand, const float * __restrict__ unary,
+                                     const float * __restrict__ hidden, int anchor_id, float * __restrict__ scores) {
+    const int l = blockIdx.x, p = blockIdx.y, lane = threadIdx.x;
+    const int pid = (l == 0) ? anchor_id : cand[(l - 1) * 16 + p];
+    const int r0 = lane * 8;
+    const uint4 pv = *(const uint4 *) (pred_cb + (int64_t) pid * 256 + r0);
+    const float4 h0 = *(const float4 *) (hidden + (int64_t) l * 256 + r0);
+    const float4 h1 = *(const float4 *) (hidden + (int64_t) l * 256 + r0 + 4);
+
+    const float a0 = __uint_as_float(pv.x << 16) * h0.x;
+    const float a1 = __uint_as_float(pv.x & 0xFFFF0000u) * h0.y;
+    const float a2 = __uint_as_float(pv.y << 16) * h0.z;
+    const float a3 = __uint_as_float(pv.y & 0xFFFF0000u) * h0.w;
+    const float a4 = __uint_as_float(pv.z << 16) * h1.x;
+    const float a5 = __uint_as_float(pv.z & 0xFFFF0000u) * h1.y;
+    const float a6 = __uint_as_float(pv.w << 16) * h1.z;
+    const float a7 = __uint_as_float(pv.w & 0xFFFF0000u) * h1.w;
+
+    for (int c = 0; c < 16; c++) {
+        const int cid = cand[l * 16 + c];
+        const uint4 sv = *(const uint4 *) (succ_cb + (int64_t) cid * 256 + r0);
+        const float dot = a0 * __uint_as_float(sv.x << 16)
+                        + a1 * __uint_as_float(sv.x & 0xFFFF0000u)
+                        + a2 * __uint_as_float(sv.y << 16)
+                        + a3 * __uint_as_float(sv.y & 0xFFFF0000u)
+                        + a4 * __uint_as_float(sv.z << 16)
+                        + a5 * __uint_as_float(sv.z & 0xFFFF0000u)
+                        + a6 * __uint_as_float(sv.w << 16)
+                        + a7 * __uint_as_float(sv.w & 0xFFFF0000u);
+        const float sum = fsum_wave(dot);
+        if (lane == 0) {
+            scores[(l * 16 + p) * 16 + c] = sum + unary[l * 16 + c];
+        }
+    }
+}
+
+// Greedy walk over scores[7][16][16] -> draft_ids[7]. Grid: (1), Block: 32.
+__global__ void k_df2_walk(const float * __restrict__ scores, const int32_t * __restrict__ cand,
+                           int32_t * __restrict__ draft_ids) {
+    const int c = threadIdx.x;
+    int prev = 0;
+    for (int l = 0; l < 7; l++) {
+        float bv = (c < 16) ? scores[(l * 16 + prev) * 16 + c] : -1e30f;
+        int bi = (c < 16) ? c : 64;
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor(bv, o, 32);
+            const int oi = __shfl_xor(bi, o, 32);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (c == 0) draft_ids[l] = cand[l * 16 + bi];
+        prev = bi;
+    }
+}
+
 extern "C" {
 
 void fk_embed_int8row(hipStream_t s, const uint8_t * u8_w, const void * scale, const int32_t * tokens,
@@ -1918,11 +2422,100 @@ void fk_gdn_conv(hipStream_t s, const float * qkv_in, const uint16_t * conv_w, f
                        qkv_in, conv_w, conv_state, qkv_out, conv_dim, in_stride, B, state_pos, commit);
 }
 
-void fk_gdn_step(hipStream_t s, float * state, const float * qkv, const float * z, const float * a_in,
-                 const float * b_in, const uint16_t * a_log, const uint16_t * dt_bias, const uint16_t * norm_w,
-                 float * out, int hk, int hv, int z_stride, int ab_stride, int B, float eps, int commit) {
+void fk_gdn_step(hipStream_t s, float * state, float * snap_states, const float * qkv, const float * z,
+                 const float * a_in, const float * b_in, const uint16_t * a_log, const uint16_t * dt_bias,
+                 const uint16_t * norm_w, float * out, int hk, int hv, int z_stride, int ab_stride,
+                 int B, float eps, int commit) {
     hipLaunchKernelGGL(k_fitq_gdn_step, dim3((uint32_t) hv), dim3(256), 0, s,
-                       state, qkv, z, a_in, b_in, a_log, dt_bias, norm_w, out, hk, hv, z_stride, ab_stride, B, eps, commit);
+                       state, snap_states, qkv, z, a_in, b_in, a_log, dt_bias, norm_w, out,
+                       hk, hv, z_stride, ab_stride, B, eps, commit);
+}
+
+void fk_commit_conv_ring(hipStream_t s, float * ring, const float * src,
+                         int dim, int src_stride, int ring_len, int pos0, int n_accept) {
+    hipLaunchKernelGGL(k_fitq_commit_conv_ring, dim3((uint32_t) ((dim + 255) / 256)), dim3(256), 0, s,
+                       ring, src, dim, src_stride, ring_len, pos0, n_accept);
+}
+
+void fk_df2_cat5(hipStream_t s, const float * taps, int tap_stride_rows, float * out, int m) {
+    hipLaunchKernelGGL(k_df2_cat5, dim3((uint32_t) m, 40), dim3(256), 0, s, taps, tap_stride_rows, out);
+}
+
+void fk_df2_rms(hipStream_t s, const float * x, const uint16_t * gain, float * out, int D, int rows, float eps) {
+    hipLaunchKernelGGL(k_df2_rms, dim3((uint32_t) rows), dim3(256), 0, s, x, gain, out, D, eps);
+}
+
+void fk_df2_hnr(hipStream_t s, float * x, int ld, const uint16_t * gain, int rows, int heads, int pos0, float eps) {
+    hipLaunchKernelGGL(k_df2_hnr, dim3((uint32_t) rows, (uint32_t) heads), dim3(64), 0, s, x, ld, gain, pos0, eps);
+}
+
+void fk_df2_ring_write(hipStream_t s, const float * src, void * ring, int rows, int pos0) {
+    hipLaunchKernelGGL(k_df2_ring_write, dim3((uint32_t) rows), dim3(256), 0, s, src, (_Float16 *) ring, pos0);
+}
+
+void fk_df2_embed_block(hipStream_t s, const uint8_t * u8_w, const void * scale,
+                        int anchor_id, int mask_id, float * out) {
+    hipLaunchKernelGGL(k_df2_embed_block, dim3(16, 8), dim3(128), 0, s,
+                       u8_w, (const _Float16 *) scale, anchor_id, mask_id, out);
+}
+
+void fk_df2_conv(hipStream_t s, const float * x, const float * cf, const uint16_t * base,
+                 int side, float * out, int acc) {
+    hipLaunchKernelGGL(k_df2_conv, dim3(8, 8), dim3(256), 0, s, x, cf, base, side, out, acc);
+}
+
+void fk_df2_attn(hipStream_t s, const float * q, const void * kr, const void * vr,
+                 const float * bk, const float * bv, float * o, int pos0) {
+    hipLaunchKernelGGL(k_df2_attn, dim3(8, 16), dim3(32), 0, s,
+                       q, (const _Float16 *) kr, (const _Float16 *) vr, bk, bv, o, pos0);
+}
+
+void fk_moe_group(hipStream_t s, const int32_t * tok_idx, const int32_t * exp_ids, int n_pairs,
+                  int32_t * n_groups, int32_t * grp_exp, int32_t * grp_cnt,
+                  int32_t * grp_pairs, int32_t * grp_toks) {
+    hipLaunchKernelGGL(k_fitq_moe_group, dim3(1), dim3(256), 0, s,
+                       tok_idx, exp_ids, n_pairs, n_groups, grp_exp, grp_cnt, grp_pairs, grp_toks);
+}
+
+void fk_moe_grouped(hipStream_t s, const uint32_t * all_streams, const int64_t * exp_word_off,
+                    const uint8_t * exp_is_t6, const void * all_srow, const float * exp_units,
+                    int rows, int cols, int max_groups,
+                    const int32_t * n_groups, const int32_t * grp_exp, const int32_t * grp_cnt,
+                    const int32_t * grp_pairs, const int32_t * grp_toks,
+                    const int8_t * xq, const float * xd, const float * xtot, int xs, float * y) {
+    if (cols == 256) {
+        const dim3 grid((uint32_t) ((rows + 63) / 64), (uint32_t) max_groups);
+        hipLaunchKernelGGL(k_fitq_moe_grouped_k256, grid, dim3(128), 0, s,
+                           all_streams, exp_word_off, exp_is_t6, (const _Float16 *) all_srow,
+                           exp_units, rows, n_groups, grp_exp, grp_cnt, grp_pairs,
+                           xq, xd, xtot, xs, y);
+        return;
+    }
+    const dim3 grid((uint32_t) (rows / 16), (uint32_t) max_groups);
+    hipLaunchKernelGGL((k_fitq_moe_grouped<4>), grid, dim3(128), 0, s,
+                       all_streams, exp_word_off, exp_is_t6, (const _Float16 *) all_srow,
+                       exp_units, rows, cols, n_groups, grp_exp, grp_cnt, grp_pairs, grp_toks,
+                       xq, xd, xtot, xs, y);
+}
+
+void fk_df2_top16(hipStream_t s, const float * logits, int rows, int n, int vocab0,
+                  int32_t * part_i, float * part_v,
+                  int32_t * cand_out, float * unary_out) {
+    hipLaunchKernelGGL(k_df2_top16_part, dim3(16, (uint32_t) rows), dim3(256), 0, s,
+                       logits, n, vocab0, part_i, part_v);
+    hipLaunchKernelGGL(k_df2_top16_merge, dim3((uint32_t) rows), dim3(256), 0, s,
+                       part_i, part_v, cand_out, unary_out);
+}
+
+void fk_df2_selector_score(hipStream_t s, const uint16_t * pred_cb, const uint16_t * succ_cb,
+                           const int32_t * cand, const float * unary, const float * hidden,
+                           int anchor_id, float * scores) {
+    hipLaunchKernelGGL(k_df2_selector_score, dim3(7, 16), dim3(32), 0, s,
+                       pred_cb, succ_cb, cand, unary, hidden, anchor_id, scores);
+}
+
+void fk_df2_walk(hipStream_t s, const float * scores, const int32_t * cand, int32_t * draft_ids) {
+    hipLaunchKernelGGL(k_df2_walk, dim3(1), dim3(32), 0, s, scores, cand, draft_ids);
 }
 
 void fk_qsa_prep(hipStream_t s, const float * qg_in, const float * k_in, const float * v_in,

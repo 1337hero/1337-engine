@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use crate::fitq::Fitq;
 use crate::hip::{self, DevBuf, Pinned, Stream};
+use crate::qwen4::dflash::{DF2_BLOCK, DF2_DRAFT_K, DF2_TAP_LAYERS, DFlash2Drafter};
 use crate::qwen4::weights::{
     AttnWeights, HcWeights, Plain8Dev, Qwen4RankWeights, load_all_ranks, load_ple_hash_meta,
 };
@@ -69,6 +70,11 @@ struct RankState {
     moe_pair_idx: DevBuf<i32>,  // [0, 1, ..., B*8-1] constant
     moe_exp_ids: DevBuf<i32>,   // [B * 8]
     moe_weights: DevBuf<f32>,   // [B * 8]
+    moe_n_groups: DevBuf<i32>,  // [1]
+    moe_grp_exp: DevBuf<i32>,   // [B * 8]
+    moe_grp_cnt: DevBuf<i32>,   // [B * 8]
+    moe_grp_pairs: DevBuf<i32>, // [B * 8 * 16]
+    moe_grp_toks: DevBuf<i32>,  // [B * 8 * 16]
     moe_gu_y: DevBuf<f32>,      // [B * 8, 512]
     moe_dn_y: DevBuf<f32>,      // [B * 8, 2048]
     sh_act: DevBuf<f32>,        // [B, 256]
@@ -77,12 +83,22 @@ struct RankState {
     logits: DevBuf<f32>,        // [MAX_BATCH, 124160] = 31.8 MB
     best: DevBuf<i32>,          // [MAX_BATCH * 2]
     err: DevBuf<i32>,
+    // Speculative verification snapshots & DFlash2 taps / top-16 scratch
+    verify_ple_gvn: DevBuf<f32>,        // [DF2_BLOCK * HC_DIM]
+    verify_gdn_qkv: Vec<DevBuf<f32>>,   // per GDN layer: [DF2_BLOCK * 6144]
+    verify_gdn_states: Vec<DevBuf<f32>>, // per GDN layer: [DF2_BLOCK * 16 * 128 * 128]
+    tap_buf: DevBuf<f32>,               // [5 * MAX_BATCH * HIDDEN] (used on rank 0)
+    top16_part_i: DevBuf<i32>,          // [DF2_DRAFT_K * 256]
+    top16_part_v: DevBuf<f32>,          // [DF2_DRAFT_K * 256]
+    top16_cand: DevBuf<i32>,            // [DF2_DRAFT_K * 16]
+    top16_unary: DevBuf<f32>,           // [DF2_DRAFT_K * 16]
 }
 
 pub struct Qwen4Engine {
     ranks: Vec<RankState>,
     xchg: Xchg,
     ple_hasher: PleHasher,
+    drafter: Option<DFlash2Drafter>,
     pos: usize,
     max_ctx: usize,
 }
@@ -108,6 +124,8 @@ impl Qwen4Engine {
             hip::set_device(dev);
             let mut gdn_conv_states = Vec::new();
             let mut gdn_states = Vec::new();
+            let mut verify_gdn_qkv = Vec::new();
+            let mut verify_gdn_states = Vec::new();
             let mut qsa_kc = Vec::new();
             let mut qsa_vc = Vec::new();
             for l in 0..N_LAYERS {
@@ -119,6 +137,8 @@ impl Qwen4Engine {
                     let conv_dim = (2 * (GDN_HK / 2) + (GDN_HV / 2)) * GDN_D;
                     gdn_conv_states.push(DevBuf::zeroed(3 * conv_dim, s));
                     gdn_states.push(DevBuf::zeroed((GDN_HV / 2) * GDN_D * GDN_D, s));
+                    verify_gdn_qkv.push(DevBuf::new(DF2_BLOCK * 6144));
+                    verify_gdn_states.push(DevBuf::new(DF2_BLOCK * (GDN_HV / 2) * GDN_D * GDN_D));
                 }
             }
             let vocab_n = w.vocab_n;
@@ -162,6 +182,11 @@ impl Qwen4Engine {
                 moe_pair_idx: DevBuf::from_slice(&pair_iota, s),
                 moe_exp_ids: DevBuf::new(xs),
                 moe_weights: DevBuf::new(xs),
+                moe_n_groups: DevBuf::new(1),
+                moe_grp_exp: DevBuf::new(xs),
+                moe_grp_cnt: DevBuf::new(xs),
+                moe_grp_pairs: DevBuf::new(xs * 16),
+                moe_grp_toks: DevBuf::new(xs * 16),
                 moe_gu_y: DevBuf::new(xs * MOE_INTER),
                 moe_dn_y: DevBuf::new(xs * HIDDEN),
                 sh_act: DevBuf::new(MAX_BATCH * SHARED_INTER),
@@ -169,6 +194,14 @@ impl Qwen4Engine {
                 logits: DevBuf::new(MAX_BATCH * vocab_n),
                 best: DevBuf::new(MAX_BATCH * 2),
                 err: DevBuf::zeroed(1, s),
+                verify_ple_gvn: DevBuf::new(DF2_BLOCK * HC_DIM),
+                verify_gdn_qkv,
+                verify_gdn_states,
+                tap_buf: DevBuf::new(5 * MAX_BATCH * HIDDEN),
+                top16_part_i: DevBuf::new(DF2_DRAFT_K * 256),
+                top16_part_v: DevBuf::new(DF2_DRAFT_K * 256),
+                top16_cand: DevBuf::new(DF2_DRAFT_K * 16),
+                top16_unary: DevBuf::new(DF2_DRAFT_K * 16),
             };
             hip::sync(s);
             ranks.push(rs);
@@ -198,9 +231,20 @@ impl Qwen4Engine {
                 seq: Cell::new(0),
             },
             ple_hasher: PleHasher::new(ple_meta.mult, ple_meta.sizes, ple_meta.offs, EOS_ID),
+            drafter: None,
             pos: 0,
             max_ctx,
         })
+    }
+
+    pub fn load_drafter(&mut self, drafter_path: &Path) -> Result<(), String> {
+        let dr = DFlash2Drafter::load(drafter_path, self.ranks[0].dev, self.ranks[0].s)?;
+        self.drafter = Some(dr);
+        Ok(())
+    }
+
+    pub fn has_drafter(&self) -> bool {
+        self.drafter.is_some()
     }
 
     pub fn reset(&mut self) {
@@ -216,6 +260,9 @@ impl Qwen4Engine {
         }
         self.sync_all();
         self.ple_hasher.reset();
+        if let Some(dr) = &mut self.drafter {
+            dr.reset();
+        }
         self.pos = 0;
     }
 
@@ -411,12 +458,203 @@ impl Qwen4Engine {
     }
 
     /// Run one chunk (`1 <= tokens.len() <= MAX_BATCH`) through all 40 layers + final mixer +
-    /// lm_head. Returns full `[B, VOCAB]` logits when `want_logits` is true, or empty Vec when
-    /// only greedy argmax is needed.
+    /// lm_head. Returns full `[B, VOCAB]` logits when `want_logits` is true.
     pub fn forward_chunk(
         &mut self,
         tokens: &[u32],
         want_logits: bool,
+        dumps: Option<&mut BTreeMap<String, Vec<f32>>>,
+    ) -> Result<(Vec<u32>, Vec<f32>), String> {
+        let capture_taps = self.drafter.is_some();
+        let res = self.forward_inner(tokens, want_logits, true, capture_taps, dumps)?;
+        if let Some(dr) = &mut self.drafter {
+            dr.store_context(self.ranks[0].tap_buf.ptr(), MAX_BATCH, tokens.len());
+        }
+        self.pos += tokens.len();
+        Ok(res)
+    }
+
+    /// Run a rollback-safe speculative verification block (`1 <= tokens.len() <= DF2_BLOCK`).
+    /// Does NOT advance `self.pos` or commit PLE/GDN states; call `commit_verify` afterwards.
+    pub fn verify_block(&mut self, tokens: &[u32]) -> Result<Vec<u32>, String> {
+        if tokens.is_empty() || tokens.len() > DF2_BLOCK {
+            return Err(format!("verify block len {} out of 1..={DF2_BLOCK}", tokens.len()));
+        }
+        let capture_taps = self.drafter.is_some();
+        let (am, _) = self.forward_inner(tokens, false, false, capture_taps, None)?;
+        Ok(am)
+    }
+
+    /// Commit the first `n_accept` (`1..=tokens.len()`) tokens of the last `verify_block` call.
+    pub fn commit_verify(&mut self, tokens: &[u32], n_accept: usize) {
+        assert!((1..=tokens.len()).contains(&n_accept));
+        let pos0 = self.pos;
+        let _ = self.ple_hasher.hash_tokens(&tokens[..n_accept], true);
+        let hv_local = GDN_HV / 2;
+        let state_elems = hv_local * GDN_D * GDN_D;
+        let conv_dim = (2 * (GDN_HK / 2) + hv_local) * GDN_D;
+
+        for r in &self.ranks {
+            hip::set_device(r.dev);
+            unsafe {
+                hip::fk_commit_conv_ring(
+                    r.s,
+                    r.ple_conv_state.ptr(),
+                    r.verify_ple_gvn.ptr(),
+                    HC_DIM as i32,
+                    HC_DIM as i32,
+                    9,
+                    pos0 as i32,
+                    n_accept as i32,
+                );
+                for i in 0..r.gdn_states.len() {
+                    hip::fk_commit_conv_ring(
+                        r.s,
+                        r.gdn_conv_states[i].ptr(),
+                        r.verify_gdn_qkv[i].ptr(),
+                        conv_dim as i32,
+                        6144,
+                        3,
+                        pos0 as i32,
+                        n_accept as i32,
+                    );
+                    hip::copy_d2d(
+                        r.gdn_states[i].ptr(),
+                        r.verify_gdn_states[i].ptr().add((n_accept - 1) * state_elems),
+                        state_elems,
+                        r.s,
+                    );
+                }
+            }
+        }
+        if let Some(dr) = &mut self.drafter {
+            dr.store_context(self.ranks[0].tap_buf.ptr(), MAX_BATCH, n_accept);
+        }
+        self.pos += n_accept;
+    }
+
+    /// Run one DFlash2 speculative decode step starting from `anchor`.
+    /// Returns `(accepted_tokens, next_anchor)` where `accepted_tokens.len()` is `1..=8`
+    /// and is 100% lossless greedy-identical to single-token decode.
+    pub fn spec_step(&mut self, anchor: u32) -> Result<(Vec<u32>, u32), String> {
+        let pos0 = self.pos;
+        // 1. Run 5-layer DFlash2 drafter on GPU 0 -> h_draft [7, 2048]
+        {
+            let dr = self.drafter.as_ref().ok_or("no drafter loaded")?;
+            dr.draft_hidden(
+                self.ranks[0].w.embed_u8.ptr(),
+                self.ranks[0].w.embed_scale.ptr(),
+                anchor,
+                pos0,
+            );
+            // Copy h_draft [7, 2048] (56 KB) from GPU 0 to GPU 1's mixed buffer
+            hip::set_device(self.ranks[0].dev);
+            unsafe {
+                hip::copy_peer(
+                    self.ranks[1].mixed.ptr(),
+                    self.ranks[1].dev,
+                    dr.h_draft.ptr(),
+                    self.ranks[0].dev,
+                    DF2_DRAFT_K * HIDDEN,
+                    self.ranks[0].s,
+                );
+            }
+            hip::sync(self.ranks[0].s);
+        }
+
+        // 2. Shared TP=2 lm_head on 7 draft rows + local top-16 on each GPU
+        let h_draft_ptr0 = self.drafter.as_ref().unwrap().h_draft.ptr();
+        for (ri, r) in self.ranks.iter().enumerate() {
+            hip::set_device(r.dev);
+            let x_ptr = if ri == 0 { h_draft_ptr0 } else { r.mixed.ptr() };
+            Self::run_plain8(r, &r.w.lm_head, x_ptr, r.logits.ptr(), DF2_DRAFT_K, true);
+            unsafe {
+                hip::fk_df2_top16(
+                    r.s,
+                    r.logits.ptr(),
+                    DF2_DRAFT_K as i32,
+                    r.w.vocab_n as i32,
+                    r.w.vocab0 as i32,
+                    r.top16_part_i.ptr(),
+                    r.top16_part_v.ptr(),
+                    r.top16_cand.ptr(),
+                    r.top16_unary.ptr(),
+                );
+            }
+        }
+
+        // Download 7x16 local candidates from both ranks and merge into global top-16
+        let mut c0 = vec![0i32; DF2_DRAFT_K * 16];
+        let mut u0 = vec![0.0f32; DF2_DRAFT_K * 16];
+        let mut c1 = vec![0i32; DF2_DRAFT_K * 16];
+        let mut u1 = vec![0.0f32; DF2_DRAFT_K * 16];
+        for (ri, r) in self.ranks.iter().enumerate() {
+            hip::set_device(r.dev);
+            unsafe {
+                if ri == 0 {
+                    r.top16_cand.download(&mut c0, r.s);
+                    r.top16_unary.download(&mut u0, r.s);
+                } else {
+                    r.top16_cand.download(&mut c1, r.s);
+                    r.top16_unary.download(&mut u1, r.s);
+                }
+            }
+            hip::sync(r.s);
+        }
+
+        let mut cand = vec![0i32; DF2_DRAFT_K * 16];
+        let mut unary = vec![0.0f32; DF2_DRAFT_K * 16];
+        for l in 0..DF2_DRAFT_K {
+            let mut merged: [(f32, i32); 32] = [(f32::NEG_INFINITY, i32::MAX); 32];
+            for j in 0..16 {
+                merged[j] = (u0[l * 16 + j], c0[l * 16 + j]);
+                merged[16 + j] = (u1[l * 16 + j], c1[l * 16 + j]);
+            }
+            merged.sort_unstable_by(|a, b| {
+                b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+            });
+            for j in 0..16 {
+                unary[l * 16 + j] = merged[j].0;
+                cand[l * 16 + j] = merged[j].1;
+            }
+        }
+
+        // 3. Candidate selector + greedy walk -> 7 draft tokens
+        let drafts = self
+            .drafter
+            .as_ref()
+            .unwrap()
+            .select_drafts(anchor, &cand, &unary);
+
+        // 4. Target TP=2 verify block [anchor, d0..d6] (B = 8)
+        let mut block = [0u32; DF2_BLOCK];
+        block[0] = anchor;
+        block[1..].copy_from_slice(&drafts);
+        let target_out = self.verify_block(&block)?;
+
+        // 5. Exact lossless greedy acceptance
+        let mut k = 0usize;
+        while k < DF2_DRAFT_K && drafts[k] == target_out[k] {
+            k += 1;
+        }
+        let n_accept = k + 1;
+        let next_anchor = target_out[k];
+
+        // 6. Commit only the `n_accept` accepted tokens to PLE/GDN states + DFlash2 context ring
+        self.commit_verify(&block, n_accept);
+
+        let mut emitted = Vec::with_capacity(n_accept);
+        emitted.extend_from_slice(&drafts[..k]);
+        emitted.push(next_anchor);
+        Ok((emitted, next_anchor))
+    }
+
+    fn forward_inner(
+        &mut self,
+        tokens: &[u32],
+        want_logits: bool,
+        commit: bool,
+        capture_taps: bool,
         mut dumps: Option<&mut BTreeMap<String, Vec<f32>>>,
     ) -> Result<(Vec<u32>, Vec<f32>), String> {
         let b = tokens.len();
@@ -429,7 +667,7 @@ impl Qwen4Engine {
 
         let pos0 = self.pos;
         let tok_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
-        let ple_ids = self.ple_hasher.hash_tokens(tokens, true);
+        let ple_ids = self.ple_hasher.hash_tokens(tokens, commit);
 
         for r in &self.ranks {
             hip::set_device(r.dev);
@@ -511,8 +749,11 @@ impl Qwen4Engine {
                             r.h4.ptr(),
                             b as i32,
                             pos0 as i32,
-                            1,
+                            if commit { 1 } else { 0 },
                         );
+                        if !commit {
+                            hip::copy_d2d(r.verify_ple_gvn.ptr(), r.ple_gvn.ptr(), b * HC_DIM, r.s);
+                        }
                     }
                 }
                 if let Some(d) = dumps.as_deref_mut() {
@@ -525,10 +766,27 @@ impl Qwen4Engine {
 
             // Attention HC + GDN/QSA
             let is_qsa = is_qsa_layer(l);
-            for r in &self.ranks {
+            let tap_plane = if capture_taps {
+                DF2_TAP_LAYERS.iter().position(|&tl| tl == l)
+            } else {
+                None
+            };
+            for (ri, r) in self.ranks.iter().enumerate() {
                 hip::set_device(r.dev);
                 let lw = &r.w.layers[l];
                 Self::run_hc_mix(r, &lw.attn_hc, b);
+                if ri == 0
+                    && let Some(tp) = tap_plane
+                {
+                    unsafe {
+                        hip::copy_d2d(
+                            r.tap_buf.ptr().add(tp * MAX_BATCH * HIDDEN),
+                            r.mixed.ptr(),
+                            b * HIDDEN,
+                            r.s,
+                        );
+                    }
+                }
                 match &lw.attn {
                     AttnWeights::Gdn(gdn) => {
                         let conv_dim = (2 * gdn.hk_local + gdn.hv_local) * GDN_D;
@@ -536,6 +794,14 @@ impl Qwen4Engine {
                         let ab_stride = 2 * gdn.hv_local;
                         Self::run_plain8(r, &gdn.in_proj_qkvz, r.mixed.ptr(), r.qkv_in.ptr(), b, true);
                         unsafe {
+                            if !commit {
+                                hip::copy_d2d(
+                                    r.verify_gdn_qkv[gdn_idx].ptr(),
+                                    r.qkv_in.ptr(),
+                                    b * qkvz_stride,
+                                    r.s,
+                                );
+                            }
                             hip::fk_bf16_gemm(
                                 r.s,
                                 gdn.in_proj_ab.ptr(),
@@ -556,11 +822,17 @@ impl Qwen4Engine {
                                 qkvz_stride as i32,
                                 b as i32,
                                 pos0 as i32,
-                                1,
+                                if commit { 1 } else { 0 },
                             );
+                            let snap_ptr = if commit {
+                                std::ptr::null_mut()
+                            } else {
+                                r.verify_gdn_states[gdn_idx].ptr()
+                            };
                             hip::fk_gdn_step(
                                 r.s,
                                 r.gdn_states[gdn_idx].ptr(),
+                                snap_ptr,
                                 r.qkv_out.ptr(),
                                 r.qkv_in.ptr().add(conv_dim),
                                 r.ab_buf.ptr(),
@@ -575,7 +847,7 @@ impl Qwen4Engine {
                                 ab_stride as i32,
                                 b as i32,
                                 EPS,
-                                1,
+                                if commit { 1 } else { 0 },
                             );
                         }
                         Self::run_plain8(r, &gdn.out_proj, r.attn_core.ptr(), r.own_out.ptr(), b, true);
@@ -685,57 +957,124 @@ impl Qwen4Engine {
                         r.xtot.ptr(),
                         xs,
                     );
-                    // Routed gate_up [512, 2048] per rank
-                    hip::fk_moe_pairs(
-                        r.s,
-                        moe.gu_streams.ptr(),
-                        moe.gu_word_off.ptr(),
-                        moe.gu_is_t6.ptr(),
-                        moe.gu_srow.ptr(),
-                        moe.gu_units.ptr(),
-                        MOE_INTER as i32,
-                        HIDDEN as i32,
-                        n_pairs,
-                        r.moe_tok_idx.ptr(),
-                        r.moe_exp_ids.ptr(),
-                        r.xq.ptr(),
-                        r.xd.ptr(),
-                        r.xtot.ptr(),
-                        xs,
-                        r.moe_gu_y.ptr(),
-                    );
-                    // Fused H_128 unrot + SwiGLU + per-expert down sign_in + H_256 + quant
-                    hip::fk_moe_swiglu_had_quant(
-                        r.s,
-                        r.moe_gu_y.ptr(),
-                        moe.gu_out_signs.ptr(),
-                        moe.down_in_signs.ptr(),
-                        r.moe_exp_ids.ptr(),
-                        r.xq.ptr(),
-                        r.xd.ptr(),
-                        r.xtot.ptr(),
-                        xs,
-                        n_pairs,
-                    );
-                    // Routed down [2048, 256] per rank
-                    hip::fk_moe_pairs(
-                        r.s,
-                        moe.down_streams.ptr(),
-                        moe.down_word_off.ptr(),
-                        moe.down_is_t6.ptr(),
-                        moe.down_srow.ptr(),
-                        moe.down_units.ptr(),
-                        HIDDEN as i32,
-                        (MOE_INTER / 2) as i32,
-                        n_pairs,
-                        r.moe_pair_idx.ptr(),
-                        r.moe_exp_ids.ptr(),
-                        r.xq.ptr(),
-                        r.xd.ptr(),
-                        r.xtot.ptr(),
-                        xs,
-                        r.moe_dn_y.ptr(),
-                    );
+                    // Routed experts: group by expert when B > 1 so shared experts decode once!
+                    if b == 1 {
+                        hip::fk_moe_pairs(
+                            r.s,
+                            moe.gu_streams.ptr(),
+                            moe.gu_word_off.ptr(),
+                            moe.gu_is_t6.ptr(),
+                            moe.gu_srow.ptr(),
+                            moe.gu_units.ptr(),
+                            MOE_INTER as i32,
+                            HIDDEN as i32,
+                            n_pairs,
+                            r.moe_tok_idx.ptr(),
+                            r.moe_exp_ids.ptr(),
+                            r.xq.ptr(),
+                            r.xd.ptr(),
+                            r.xtot.ptr(),
+                            xs,
+                            r.moe_gu_y.ptr(),
+                        );
+                        hip::fk_moe_swiglu_had_quant(
+                            r.s,
+                            r.moe_gu_y.ptr(),
+                            moe.gu_out_signs.ptr(),
+                            moe.down_in_signs.ptr(),
+                            r.moe_exp_ids.ptr(),
+                            r.xq.ptr(),
+                            r.xd.ptr(),
+                            r.xtot.ptr(),
+                            xs,
+                            n_pairs,
+                        );
+                        hip::fk_moe_pairs(
+                            r.s,
+                            moe.down_streams.ptr(),
+                            moe.down_word_off.ptr(),
+                            moe.down_is_t6.ptr(),
+                            moe.down_srow.ptr(),
+                            moe.down_units.ptr(),
+                            HIDDEN as i32,
+                            (MOE_INTER / 2) as i32,
+                            n_pairs,
+                            r.moe_pair_idx.ptr(),
+                            r.moe_exp_ids.ptr(),
+                            r.xq.ptr(),
+                            r.xd.ptr(),
+                            r.xtot.ptr(),
+                            xs,
+                            r.moe_dn_y.ptr(),
+                        );
+                    } else {
+                        let max_g = n_pairs.min(N_EXPERTS as i32 + (n_pairs / 16));
+                        hip::fk_moe_group(
+                            r.s,
+                            r.moe_tok_idx.ptr(),
+                            r.moe_exp_ids.ptr(),
+                            n_pairs,
+                            r.moe_n_groups.ptr(),
+                            r.moe_grp_exp.ptr(),
+                            r.moe_grp_cnt.ptr(),
+                            r.moe_grp_pairs.ptr(),
+                            r.moe_grp_toks.ptr(),
+                        );
+                        hip::fk_moe_grouped(
+                            r.s,
+                            moe.gu_streams.ptr(),
+                            moe.gu_word_off.ptr(),
+                            moe.gu_is_t6.ptr(),
+                            moe.gu_srow.ptr(),
+                            moe.gu_units.ptr(),
+                            MOE_INTER as i32,
+                            HIDDEN as i32,
+                            max_g,
+                            r.moe_n_groups.ptr(),
+                            r.moe_grp_exp.ptr(),
+                            r.moe_grp_cnt.ptr(),
+                            r.moe_grp_pairs.ptr(),
+                            r.moe_grp_toks.ptr(),
+                            r.xq.ptr(),
+                            r.xd.ptr(),
+                            r.xtot.ptr(),
+                            xs,
+                            r.moe_gu_y.ptr(),
+                        );
+                        hip::fk_moe_swiglu_had_quant(
+                            r.s,
+                            r.moe_gu_y.ptr(),
+                            moe.gu_out_signs.ptr(),
+                            moe.down_in_signs.ptr(),
+                            r.moe_exp_ids.ptr(),
+                            r.xq.ptr(),
+                            r.xd.ptr(),
+                            r.xtot.ptr(),
+                            xs,
+                            n_pairs,
+                        );
+                        hip::fk_moe_grouped(
+                            r.s,
+                            moe.down_streams.ptr(),
+                            moe.down_word_off.ptr(),
+                            moe.down_is_t6.ptr(),
+                            moe.down_srow.ptr(),
+                            moe.down_units.ptr(),
+                            HIDDEN as i32,
+                            (MOE_INTER / 2) as i32,
+                            max_g,
+                            r.moe_n_groups.ptr(),
+                            r.moe_grp_exp.ptr(),
+                            r.moe_grp_cnt.ptr(),
+                            r.moe_grp_pairs.ptr(),
+                            r.moe_grp_toks.ptr(),
+                            r.xq.ptr(),
+                            r.xd.ptr(),
+                            r.xtot.ptr(),
+                            xs,
+                            r.moe_dn_y.ptr(),
+                        );
+                    }
                     // Fused H_128 unrot + weighted sum over top-8
                     hip::fk_moe_down_unrot_reduce(
                         r.s,
@@ -887,7 +1226,6 @@ impl Qwen4Engine {
             Vec::new()
         };
 
-        self.pos += b;
         Ok((argmax, logits_out))
     }
 
@@ -1011,7 +1349,7 @@ impl Qwen4Engine {
                         let ab_stride = (2 * gdn.hv_local) as i32;
                         unsafe {
                             hip::fk_gdn_conv(r.s, r.qkv_in.ptr(), gdn.conv1d.ptr(), r.gdn_conv_states[gdn_idx].ptr(), r.qkv_out.ptr(), conv_dim as i32, qkvz_stride, b as i32, pos0 as i32, 1);
-                            hip::fk_gdn_step(r.s, r.gdn_states[gdn_idx].ptr(), r.qkv_out.ptr(), r.qkv_in.ptr().add(conv_dim), r.ab_buf.ptr(), r.ab_buf.ptr().add(gdn.hv_local), gdn.a_log.ptr(), gdn.dt_bias.ptr(), gdn.norm_w.ptr(), r.attn_core.ptr(), gdn.hk_local as i32, gdn.hv_local as i32, qkvz_stride, ab_stride, b as i32, EPS, 1);
+                            hip::fk_gdn_step(r.s, r.gdn_states[gdn_idx].ptr(), std::ptr::null_mut(), r.qkv_out.ptr(), r.qkv_in.ptr().add(conv_dim), r.ab_buf.ptr(), r.ab_buf.ptr().add(gdn.hv_local), gdn.a_log.ptr(), gdn.dt_bias.ptr(), gdn.norm_w.ptr(), r.attn_core.ptr(), gdn.hk_local as i32, gdn.hv_local as i32, qkvz_stride, ab_stride, b as i32, EPS, 1);
                         }
                     }
                 });
@@ -1175,7 +1513,7 @@ impl Qwen4Engine {
                 hip::fk_had_out128(r.s, r.qkv_in.ptr(), gdn.in_proj_qkvz.out_signs.as_ref().unwrap().ptr(), 6144, 1, 6144);
             }}),
             measure!("gdn step (hv=16)", { unsafe {
-                hip::fk_gdn_step(r.s, r.gdn_states[0].ptr(), r.qkv_out.ptr(), r.qkv_in.ptr().add(4096), r.ab_buf.ptr(), r.ab_buf.ptr().add(16), gdn.a_log.ptr(), gdn.dt_bias.ptr(), gdn.norm_w.ptr(), r.attn_core.ptr(), 8, 16, 6144, 32, 1, EPS, 0);
+                hip::fk_gdn_step(r.s, r.gdn_states[0].ptr(), std::ptr::null_mut(), r.qkv_out.ptr(), r.qkv_in.ptr().add(4096), r.ab_buf.ptr(), r.ab_buf.ptr().add(16), gdn.a_log.ptr(), gdn.dt_bias.ptr(), gdn.norm_w.ptr(), r.attn_core.ptr(), 8, 16, 6144, 32, 1, EPS, 0);
             }}),
             measure!("moe router bf16 [256,2048]", { unsafe {
                 hip::fk_bf16_gemm(r.s, moe.router.ptr(), r.mixed.ptr(), r.router_logits.ptr(), 256, 2048, 1, 256);
@@ -1333,5 +1671,50 @@ mod tests {
         let cos = dot / (na.sqrt() * nb.sqrt());
         eprintln!("prefill-vs-decode parity: top1={step_am} cos={cos:.7} max_abs={max_abs:.5}");
         assert!(cos > 0.99999, "prefill vs decode cosine too low: {cos}");
+    }
+
+    #[test]
+    #[ignore = "requires 2x ROCm GPUs, Qwen4-35B-A3B-FITQ and DFlash2 drafter on disk"]
+    fn qwen4_dflash2_lossless_greedy_parity() {
+        let dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
+        let dr_dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-DFlash2-FITQ-t6");
+        let tok = Tokenizer::from_qwen4_dir(dir).unwrap();
+        let tmpl = ChatTemplate::qwen4();
+        let msgs = serde_json::json!([{"role": "user", "content": "Write a 3-line Python factorial function."}]);
+        let mut kw = serde_json::Map::new();
+        kw.insert("enable_thinking".into(), serde_json::Value::Bool(false));
+        let ids = tmpl.encode(&tok, &msgs, None, &kw).unwrap();
+
+        let mut eng = Qwen4Engine::load(dir, 512).unwrap();
+        // Baseline B=1 greedy
+        let mut next = eng.prefill(&ids).unwrap();
+        let mut base = vec![next];
+        while base.len() < 48 && next != tok.eos && next != tok.bos {
+            next = eng.forward_chunk(&[next], false, None).unwrap().0[0];
+            base.push(next);
+        }
+
+        // DFlash2 speculative greedy
+        eng.load_drafter(dr_dir).unwrap();
+        eng.reset();
+        let mut next = eng.prefill(&ids).unwrap();
+        let mut spec = vec![next];
+        while spec.len() < 48 && next != tok.eos && next != tok.bos {
+            let (acc, nxt) = eng.spec_step(next).unwrap();
+            for t in acc {
+                if spec.len() >= 48 {
+                    break;
+                }
+                spec.push(t);
+                if t == tok.eos || t == tok.bos {
+                    next = t;
+                    break;
+                }
+            }
+            if next != tok.eos && next != tok.bos {
+                next = nxt;
+            }
+        }
+        assert_eq!(spec, base, "DFlash2 speculative output must match B=1 greedy token-for-token");
     }
 }

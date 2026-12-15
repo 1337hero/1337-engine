@@ -209,6 +209,17 @@ fn fitq_dispatch(cmd: &str, dir: &std::path::Path, args: &[String]) -> ExitCode 
             let max_new: usize = opt(args, "--n").and_then(|s| s.parse().ok()).unwrap_or(64);
             let max_ctx: usize = opt(args, "--ctx").and_then(|s| s.parse().ok()).unwrap_or(4096);
             let raw = args.iter().any(|a| a == "--raw");
+            let no_draft = args.iter().any(|a| a == "--no-draft");
+            let draft_path = if no_draft {
+                None
+            } else if let Some(p) = opt(args, "--draft") {
+                Some(std::path::PathBuf::from(p))
+            } else {
+                let sibling = dir
+                    .parent()
+                    .map(|p| p.join("Qwen4-35B-A3B-DFlash2-FITQ-t6"));
+                sibling.filter(|p| p.join("drafter.fitq").exists())
+            };
             let tok = match tokenizer::Tokenizer::from_qwen4_dir(dir) {
                 Ok(t) => t,
                 Err(e) => {
@@ -230,13 +241,19 @@ fn fitq_dispatch(cmd: &str, dir: &std::path::Path, args: &[String]) -> ExitCode 
                     }
                 }
             };
-            let mut eng = match qwen4::engine::Qwen4Engine::load(dir, max_ctx.max(ids.len() + max_new + 16)) {
+            let mut eng = match qwen4::engine::Qwen4Engine::load(dir, max_ctx.max(ids.len() + max_new + 32)) {
                 Ok(e) => e,
                 Err(e) => {
                     eprintln!("load: {e}");
                     return ExitCode::FAILURE;
                 }
             };
+            if let Some(dp) = &draft_path
+                && let Err(e) = eng.load_drafter(dp)
+            {
+                eprintln!("drafter: {e}");
+                return ExitCode::FAILURE;
+            }
             let t_pf = std::time::Instant::now();
             let mut next = match eng.prefill(&ids) {
                 Ok(t) => t,
@@ -247,32 +264,64 @@ fn fitq_dispatch(cmd: &str, dir: &std::path::Path, args: &[String]) -> ExitCode 
             };
             let pf_s = t_pf.elapsed().as_secs_f64();
             let mut gen_ids = Vec::with_capacity(max_new);
+            let mut n_steps = 0usize;
             let t_dec = std::time::Instant::now();
-            for _ in 0..max_new {
+            if eng.has_drafter() {
                 gen_ids.push(next);
-                if next == tok.eos || next == tok.bos {
-                    break;
-                }
-                let (am, _) = match eng.forward_chunk(&[next], false, None) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        eprintln!("decode: {e}");
-                        return ExitCode::FAILURE;
+                while gen_ids.len() < max_new && next != tok.eos && next != tok.bos {
+                    n_steps += 1;
+                    let (accepted, nxt) = match eng.spec_step(next) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("spec_step: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    for t in accepted {
+                        if gen_ids.len() >= max_new {
+                            break;
+                        }
+                        gen_ids.push(t);
+                        if t == tok.eos || t == tok.bos {
+                            next = t;
+                            break;
+                        }
                     }
-                };
-                next = am[0];
+                    if next != tok.eos && next != tok.bos {
+                        next = nxt;
+                    }
+                }
+            } else {
+                for _ in 0..max_new {
+                    gen_ids.push(next);
+                    if next == tok.eos || next == tok.bos {
+                        break;
+                    }
+                    n_steps += 1;
+                    let (am, _) = match eng.forward_chunk(&[next], false, None) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("decode: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    next = am[0];
+                }
             }
             let dec_s = t_dec.elapsed().as_secs_f64();
             println!("{}", tok.decode(&gen_ids));
             let n_gen = gen_ids.len();
+            let dec_toks = n_gen.saturating_sub(1);
             eprintln!(
-                "prefill {} tok in {:.3}s ({:.1} tok/s), decode {} tok in {:.3}s ({:.1} tok/s)",
+                "prefill {} tok in {:.3}s ({:.1} tok/s), decode {} tok in {:.3}s ({:.1} tok/s, {} steps, {:.2} tok/step)",
                 ids.len(),
                 pf_s,
                 ids.len() as f64 / pf_s.max(1e-9),
                 n_gen,
                 dec_s,
-                n_gen.saturating_sub(1) as f64 / dec_s.max(1e-9),
+                dec_toks as f64 / dec_s.max(1e-9),
+                n_steps,
+                if n_steps > 0 { dec_toks as f64 / n_steps as f64 } else { 0.0 },
             );
             ExitCode::SUCCESS
         }
