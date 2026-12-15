@@ -168,7 +168,7 @@ fn inspect_cmd(dir: &Path) -> ExitCode {
 }
 
 fn encode_cmd(dir: &Path, args: &[String]) -> ExitCode {
-    let tok = match tokenizer::Tokenizer::from_qwen4_dir(dir) {
+    let tok = match tokenizer::Tokenizer::from_model_dir(dir) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("tokenizer: {e}");
@@ -199,14 +199,20 @@ fn render_cmd(dir: &Path, args: &[String]) -> ExitCode {
     let Some(text) = args.first() else {
         return usage();
     };
-    let tok = match tokenizer::Tokenizer::from_qwen4_dir(dir) {
+    let tok = match tokenizer::Tokenizer::from_model_dir(dir) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("tokenizer: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let tmpl = chat::ChatTemplate::qwen4();
+    let tmpl = match chat::ChatTemplate::from_model_dir(dir) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("chat: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let msgs = serde_json::json!([{"role": "user", "content": text}]);
     let kw = think_kwargs(args);
     match (
@@ -232,7 +238,7 @@ fn render_cmd(dir: &Path, args: &[String]) -> ExitCode {
 }
 
 fn score_cmd(dir: &Path, args: &[String]) -> ExitCode {
-    let tok = match tokenizer::Tokenizer::from_qwen4_dir(dir) {
+    let tok = match tokenizer::Tokenizer::from_model_dir(dir) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("tokenizer: {e}");
@@ -275,7 +281,7 @@ fn gen_cmd(dir: &Path, args: &[String]) -> ExitCode {
     let raw = args.iter().any(|a| a == "--raw");
     let draft_path = auto_drafter_path(dir, args);
 
-    let tok = match tokenizer::Tokenizer::from_qwen4_dir(dir) {
+    let tok = match tokenizer::Tokenizer::from_model_dir(dir) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("tokenizer: {e}");
@@ -285,7 +291,13 @@ fn gen_cmd(dir: &Path, args: &[String]) -> ExitCode {
     let ids = if raw {
         tok.encode_segment(prompt, true)
     } else {
-        let tmpl = chat::ChatTemplate::qwen4();
+        let tmpl = match chat::ChatTemplate::from_model_dir(dir) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("chat: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
         let msgs = serde_json::json!([{"role": "user", "content": prompt}]);
         let kw = think_kwargs(args);
         match tmpl.encode(&tok, &msgs, None, &kw) {
@@ -453,14 +465,20 @@ fn dump_oracle_cmd(dir: &Path, args: &[String]) -> ExitCode {
         eprintln!("usage: dump-oracle <model-dir> <out-dir>");
         return ExitCode::FAILURE;
     };
-    let tok = match tokenizer::Tokenizer::from_qwen4_dir(dir) {
+    let tok = match tokenizer::Tokenizer::from_model_dir(dir) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("tokenizer: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let tmpl = chat::ChatTemplate::qwen4();
+    let tmpl = match chat::ChatTemplate::from_model_dir(dir) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("chat: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let msgs = serde_json::json!([{"role": "user", "content": "What is the capital of France? Answer in one word."}]);
     let mut kw = serde_json::Map::new();
     kw.insert("enable_thinking".into(), serde_json::Value::Bool(false));
@@ -524,14 +542,14 @@ fn serve_cmd(dir: &Path, args: &[String]) -> ExitCode {
         auto_drafter_path(dir, args)
     };
 
-    let tok_driver = match tokenizer::Tokenizer::from_qwen4_dir(dir) {
+    let tok_driver = match tokenizer::Tokenizer::from_model_dir(dir) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("tokenizer: {e}");
             return ExitCode::FAILURE;
         }
     };
-    let tok_http = match tokenizer::Tokenizer::from_qwen4_dir(dir) {
+    let tok_http = match tokenizer::Tokenizer::from_model_dir(dir) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("tokenizer: {e}");
@@ -560,10 +578,17 @@ fn serve_cmd(dir: &Path, args: &[String]) -> ExitCode {
         seed: 0,
     };
     let (jobs, rx) = std::sync::mpsc::channel();
+    let template = match chat::ChatTemplate::from_model_dir(dir) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("chat: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let shared = Arc::new(server::Shared {
         model: opt(args, "--alias").unwrap_or("qwen4-35b-a3b").to_string(),
         tok: tok_http,
-        template: chat::ChatTemplate::qwen4(),
+        template,
         default_kwargs: think_kwargs(args),
         defaults,
         jobs,

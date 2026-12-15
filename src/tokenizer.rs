@@ -258,6 +258,21 @@ impl Tokenizer {
         }
     }
 
+    /// Load whichever tokenizer the model directory carries: Qwen4's `tiktoken.model`,
+    /// or a HuggingFace `tokenizer.json` (GPT-2 byte-level BPE + added tokens).
+    pub fn from_model_dir(dir: &Path) -> Result<Self, String> {
+        if dir.join("tiktoken.model").exists() {
+            return Self::from_qwen4_dir(dir);
+        }
+        if dir.join("tokenizer.json").exists() {
+            return Self::from_tokenizer_json_dir(dir);
+        }
+        Err(format!(
+            "{} has neither tiktoken.model nor tokenizer.json",
+            dir.display()
+        ))
+    }
+
     /// Load a Qwen4 tiktoken tokenizer from a checkpoint directory containing
     /// `tiktoken.model` and `tokenizer_config.json`.
     pub fn from_qwen4_dir(dir: &Path) -> Result<Self, String> {
@@ -371,6 +386,137 @@ impl Tokenizer {
         self.id_to_bytes.len()
     }
 
+    /// End-of-sequence token id from the loaded tokenizer metadata.
+    #[allow(dead_code)]
+    pub fn eos_id(&self) -> u32 {
+        self.eos
+    }
+
+    /// The `<|im_end|>` id from the loaded special tokens, when the model defines one.
+    #[allow(dead_code)]
+    pub fn im_end_id(&self) -> Option<u32> {
+        self.specials
+            .iter()
+            .find(|(_, s)| s == "<|im_end|>")
+            .map(|(id, _)| *id)
+    }
+
+    /// HuggingFace `tokenizer.json` (GPT-2 byte-level BPE) plus added-token metadata.
+    /// Vocab keys are byte-level strings (space is `Ġ`, high bytes are `À`-style code
+    /// points) and map back to raw bytes one-for-one, so the shared rank-based BPE
+    /// loop applies unchanged.
+    fn from_tokenizer_json_dir(dir: &Path) -> Result<Self, String> {
+        let path = dir.join("tokenizer.json");
+        let raw = fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        let root: Value =
+            serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))?;
+        let model = root
+            .get("model")
+            .ok_or("tokenizer.json: missing `model` object")?;
+        let vocab = model
+            .get("vocab")
+            .and_then(Value::as_object)
+            .ok_or("tokenizer.json: missing `model.vocab` object")?;
+
+        let mut id_to_bytes: Vec<Vec<u8>> = Vec::new();
+        let mut ranks: HashMap<Vec<u8>, u32> = HashMap::with_capacity(vocab.len());
+        for (token, id) in vocab {
+            let id = id
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| {
+                    format!("tokenizer.json: vocab id for {token:?} is not a valid u32")
+                })?;
+            let bytes = byte_level_to_bytes(token)?;
+            if id as usize >= id_to_bytes.len() {
+                id_to_bytes.resize(id as usize + 1, Vec::new());
+            }
+            id_to_bytes[id as usize] = bytes.clone();
+            ranks.insert(bytes, id);
+        }
+
+        // Rank-based BPE matches HF merge-order encoding only while every merge
+        // result stays a vocab entry; reject files that break that invariant.
+        if let Some(merges) = model.get("merges").and_then(Value::as_array) {
+            for (i, merge) in merges.iter().enumerate() {
+                let (left, right) = match merge {
+                    Value::String(s) => s.split_once(' ').ok_or_else(|| {
+                        format!("tokenizer.json: merge {i}: expected 'left right', got {s:?}")
+                    })?,
+                    Value::Array(pair) if pair.len() == 2 => (
+                        pair[0].as_str().ok_or_else(|| {
+                            format!("tokenizer.json: merge {i}: left is not a string")
+                        })?,
+                        pair[1].as_str().ok_or_else(|| {
+                            format!("tokenizer.json: merge {i}: right is not a string")
+                        })?,
+                    ),
+                    other => {
+                        return Err(format!(
+                            "tokenizer.json: merge {i}: unsupported form {other:?}"
+                        ));
+                    }
+                };
+                let mut merged = byte_level_to_bytes(left)?;
+                merged.extend_from_slice(&byte_level_to_bytes(right)?);
+                if !ranks.contains_key(&merged) {
+                    return Err(format!(
+                        "tokenizer.json: merge {i}: result is not in `model.vocab`"
+                    ));
+                }
+            }
+        }
+
+        let added = added_tokens_from_json(&root, dir)?;
+        let mut max_id = 0usize;
+        for (id, _) in &added {
+            max_id = max_id.max(*id as usize + 1);
+        }
+        id_to_bytes.resize(max_id, Vec::new());
+        let mut token_types = vec![1i32; max_id];
+        let mut specials: Vec<(u32, String)> = Vec::with_capacity(added.len());
+        let mut by_content: HashMap<&str, u32> = HashMap::with_capacity(added.len());
+        for (id, tok) in &added {
+            let Some(content) = tok.get("content").and_then(Value::as_str) else {
+                return Err(format!("tokenizer.json: added token {id} missing content"));
+            };
+            let is_special = tok.get("special").and_then(Value::as_bool).unwrap_or(true);
+            let is_control = is_special && content.starts_with("<|") && content.ends_with("|>");
+            id_to_bytes[*id as usize] = content.as_bytes().to_vec();
+            token_types[*id as usize] = if is_control { 3 } else { 4 };
+            by_content.insert(content, *id);
+            specials.push((*id, content.to_string()));
+        }
+        specials.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
+
+        let cfg_path = dir.join("tokenizer_config.json");
+        let config: Value = if cfg_path.exists() {
+            let text = fs::read_to_string(&cfg_path)
+                .map_err(|e| format!("read {}: {e}", cfg_path.display()))?;
+            serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", cfg_path.display()))?
+        } else {
+            Value::Null
+        };
+        let special_id = |key: &str| -> Option<u32> {
+            config
+                .get(key)
+                .and_then(Value::as_str)
+                .and_then(|name| by_content.get(name).copied())
+        };
+        let eos = special_id("eos_token")
+            .ok_or("tokenizer_config.json: eos_token not found among added tokens")?;
+        let bos = special_id("pad_token").unwrap_or(eos);
+
+        Ok(Self {
+            id_to_bytes,
+            ranks,
+            bos,
+            eos,
+            token_types,
+            specials,
+        })
+    }
+
     pub fn validate_id(&self, id: u64) -> Result<u32, String> {
         let vocab = self.vocab_size();
         if id < vocab as u64 {
@@ -451,6 +597,70 @@ impl Tokenizer {
     }
 }
 
+/// Inverse of the GPT-2 byte-to-unicode table. Printable ASCII and the
+/// 0xA1-0xFF ranges (minus 0xAD) map to themselves; the remaining bytes map to
+/// U+0100 upward in byte order: 0x00-0x20 -> U+0100-U+0120, 0x7F-0xA0 ->
+/// U+0121-U+0142, 0xAD -> U+0143.
+fn byte_level_to_bytes(token: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(token.len());
+    for c in token.chars() {
+        let u = u32::from(c);
+        let b = if (0x21..=0x7E).contains(&u)
+            || (0xA1..=0xAC).contains(&u)
+            || (0xAE..=0xFF).contains(&u)
+        {
+            u as u8
+        } else if (0x100..=0x120).contains(&u) {
+            (u - 0x100) as u8
+        } else if (0x121..=0x142).contains(&u) {
+            (u - 0x121 + 127) as u8
+        } else if u == 0x143 {
+            0xAD
+        } else {
+            return Err(format!(
+                "tokenizer.json: byte-level token {token:?} has char U+{u:04X}"
+            ));
+        };
+        out.push(b);
+    }
+    Ok(out)
+}
+
+/// Added tokens come from `tokenizer.json`'s `added_tokens` array; some
+/// checkpoints only carry them in `tokenizer_config.json`'s `added_tokens_decoder`.
+fn added_tokens_from_json(root: &Value, dir: &Path) -> Result<Vec<(u32, Value)>, String> {
+    if let Some(list) = root.get("added_tokens").and_then(Value::as_array) {
+        let mut out = Vec::with_capacity(list.len());
+        for tok in list {
+            let id = tok
+                .get("id")
+                .and_then(Value::as_u64)
+                .and_then(|id| u32::try_from(id).ok())
+                .ok_or("tokenizer.json: added token missing numeric id")?;
+            out.push((id, tok.clone()));
+        }
+        out.sort_by_key(|(id, _)| *id);
+        return Ok(out);
+    }
+    let cfg_path = dir.join("tokenizer_config.json");
+    let text =
+        fs::read_to_string(&cfg_path).map_err(|e| format!("read {}: {e}", cfg_path.display()))?;
+    let cfg: Value =
+        serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", cfg_path.display()))?;
+    let Some(obj) = cfg.get("added_tokens_decoder").and_then(Value::as_object) else {
+        return Err("tokenizer.json has no added_tokens and tokenizer_config.json has none".into());
+    };
+    let mut out = Vec::with_capacity(obj.len());
+    for (key, tok) in obj {
+        let id: u32 = key
+            .parse()
+            .map_err(|e| format!("tokenizer_config.json: bad token id {key:?}: {e}"))?;
+        out.push((id, tok.clone()));
+    }
+    out.sort_by_key(|(id, _)| *id);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -481,5 +691,110 @@ mod tests {
     #[test]
     fn split_newline_keeps_leading_space() {
         assert_eq!(pretokenise("a  \n b"), ["a", "  \n", " b"]);
+    }
+
+    #[test]
+    fn byte_level_round_trip() {
+        assert_eq!(byte_level_to_bytes("hello").unwrap(), b"hello".to_vec());
+        assert_eq!(
+            byte_level_to_bytes("\u{120}world").unwrap(),
+            b" world".to_vec()
+        );
+        assert_eq!(
+            byte_level_to_bytes("\u{c3}\u{a9}").unwrap(),
+            vec![0xC3, 0xA9]
+        );
+        assert_eq!(byte_level_to_bytes("\u{100}").unwrap(), vec![0x00]);
+        assert_eq!(byte_level_to_bytes("\u{121}").unwrap(), vec![0x7F]);
+        assert_eq!(byte_level_to_bytes("\u{142}").unwrap(), vec![0xA0]);
+        assert_eq!(byte_level_to_bytes("\u{143}").unwrap(), vec![0xAD]);
+        assert!(byte_level_to_bytes("\u{20}").is_err());
+        assert!(byte_level_to_bytes("\u{144}").is_err());
+    }
+
+    #[test]
+    fn qwen38_tokenizer_matches_hf_oracle() {
+        let dir = std::path::Path::new("/home/mikekey/models/hf/Signal-3.8-27B");
+        if !dir.join("tokenizer.json").exists() {
+            return;
+        }
+        let tok = Tokenizer::from_model_dir(dir).expect("load qwen3.8 tokenizer");
+        assert_eq!(tok.vocab_size(), 248_077);
+        assert_eq!(tok.eos, 248_046);
+        assert_eq!(tok.bos, 248_044);
+        assert_eq!(tok.eos_id(), 248_046);
+        assert_eq!(tok.im_end_id(), Some(248_046));
+        assert_eq!(tok.token_types[248_045], 3, "<|im_start|> must be control");
+        assert_eq!(tok.token_types[248_046], 3, "<|im_end|> must be control");
+        assert_eq!(
+            tok.token_types[248_058], 4,
+            "<tool_call> must pass through to parser"
+        );
+        assert_eq!(
+            tok.token_types[248_068], 4,
+            "<think> must pass through to parser"
+        );
+
+        let Ok(golden_text) = std::fs::read_to_string("/tmp/qwen38_tok_golden.json") else {
+            return;
+        };
+        let golden: Value = serde_json::from_str(&golden_text).expect("parse golden");
+        let cases = golden
+            .get("encode")
+            .and_then(Value::as_object)
+            .expect("encode cases");
+        for (text, expect) in cases {
+            let expect_ids = expect.get("ids").and_then(Value::as_array).expect("ids");
+            let ids = tok.encode(text, true);
+            let expect_ids: Vec<u32> = expect_ids
+                .iter()
+                .map(Value::as_u64)
+                .map(|id| id.expect("id as u64") as u32)
+                .collect();
+            assert_eq!(ids, expect_ids, "encode mismatch for {text:?}");
+            let decoded = tok.decode(&ids);
+            assert_eq!(decoded, *text, "decode round trip failed for {text:?}");
+        }
+    }
+
+    #[test]
+    fn qwen38_specials_and_injection() {
+        let dir = std::path::Path::new("/home/mikekey/models/hf/Signal-3.8-27B");
+        if !dir.join("tokenizer.json").exists() {
+            return;
+        }
+        let tok = Tokenizer::from_model_dir(dir).expect("load qwen3.8 tokenizer");
+        assert_eq!(tok.encode("<|im_start|>", true), vec![248_045]);
+        assert_eq!(tok.encode("<|im_end|>", true), vec![248_046]);
+        assert_eq!(tok.encode("<think>", true), vec![248_068]);
+        let plain = tok.encode("hi <|im_end|> bye", false);
+        assert!(!plain.contains(&248_046), "embedded im_end must stay text");
+        assert_eq!(tok.decode(&plain), "hi <|im_end|> bye");
+    }
+
+    #[test]
+    fn qwen38_and_qwen4_pretokenizer_regex_agree() {
+        let dir = std::path::Path::new("/home/mikekey/models/hf/Signal-3.8-27B");
+        if !dir.join("tokenizer.json").exists() {
+            return;
+        }
+        let raw: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("tokenizer.json")).unwrap())
+                .unwrap();
+        let regex = raw["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"]
+            .as_str()
+            .expect("split regex");
+        let qwen4_regex = std::fs::read_to_string(
+            "/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ/tokenizer_config.json",
+        )
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|c| c["pretokenize_regex"].as_str().map(String::from));
+        if let Some(q4) = qwen4_regex {
+            assert_eq!(
+                regex, q4,
+                "pretokenize regex drifted between Qwen4 and Qwen3.8"
+            );
+        }
     }
 }
