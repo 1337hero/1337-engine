@@ -7,9 +7,9 @@ fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     println!("cargo:rerun-if-changed=kernels/fitq.cpp");
     println!("cargo:rerun-if-env-changed=ROCM_PATH");
-    println!("cargo:rerun-if-env-changed=FCL_KERNEL_FLAGS");
+    println!("cargo:rerun-if-env-changed=LEET_KERNEL_FLAGS");
 
-    let extra: Vec<String> = std::env::var("FCL_KERNEL_FLAGS")
+    let extra: Vec<String> = std::env::var("LEET_KERNEL_FLAGS")
         .unwrap_or_default()
         .split_whitespace()
         .map(String::from)
@@ -24,7 +24,7 @@ fn main() {
         .expect("run hipcc");
     assert!(status.success(), "hipcc failed on kernels/fitq.cpp");
 
-    let lib = out.join("libfcl_kernels.a");
+    let lib = out.join("libleet_kernels.a");
     let _ = std::fs::remove_file(&lib);
     let status = Command::new("ar")
         .arg("rcs")
@@ -35,7 +35,7 @@ fn main() {
     assert!(status.success(), "ar failed");
 
     println!("cargo:rustc-link-search=native={}", out.display());
-    println!("cargo:rustc-link-lib=static=fcl_kernels");
+    println!("cargo:rustc-link-lib=static=leet_kernels");
     println!("cargo:rustc-link-search=native={rocm}/lib");
     println!("cargo:rustc-link-lib=dylib=amdhip64");
     println!("cargo:rustc-link-lib=dylib=stdc++");

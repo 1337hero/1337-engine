@@ -1,4 +1,4 @@
-//! faster-chat-llm — FITQ-native inference engine for Qwen4-35B-A3B on ROCm/gfx1201.
+//! 1337 Engine — FITQ-native inference engine for Qwen4-35B-A3B on ROCm/gfx1201.
 
 mod api;
 mod chat;
@@ -19,9 +19,9 @@ use std::time::Instant;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "faster-chat-llm — FITQ-native Qwen4-35B-A3B engine (ROCm/gfx1201)
+        "1337 Engine — FITQ-native Qwen4-35B-A3B engine (ROCm/gfx1201)
 
-usage: faster-chat-llm <command> <model-dir|model.fitq> [args]
+usage: 1337-engine <command> <model-dir|model.fitq> [args]
 
   inspect                         container summary (tensor counts, kinds, size)
   encode   <text|->               tokenize with Qwen4 tiktoken.model

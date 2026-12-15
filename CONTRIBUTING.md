@@ -1,6 +1,6 @@
-# Contributing to Faster Chat LLM
+# Contributing to 1337 Engine
 
-Thanks for your interest in contributing to Faster Chat LLM and we'd love your help making it better!
+Thanks for your interest in contributing to 1337 Engine and we'd love your help making it better!
 
 ## 🎯 Our Philosophy
 
