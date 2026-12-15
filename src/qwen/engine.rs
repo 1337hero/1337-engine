@@ -1,4 +1,4 @@
-//! Qwen4-35B-A3B FITQ TP=2 GPU inference engine (prefill + decode + score + debug dumps).
+//! Qwen-family FITQ GPU inference engine (prefill + decode + score + debug dumps).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -7,14 +7,15 @@ use std::time::Instant;
 
 use crate::fitq::Fitq;
 use crate::hip::{self, DevBuf, FinegrainedBuf, Stream};
-use crate::qwen4::dflash::{DF2_BLOCK, DF2_DRAFT_K, DF2_TAP_LAYERS, DFlash2Drafter};
-use crate::qwen4::weights::{
+use crate::qwen::dflash::{DF2_BLOCK, DF2_DRAFT_K, DF2_TAP_LAYERS, DFlash2Drafter};
+use crate::qwen::geom::{QwenGeom, ShardPlan};
+use crate::qwen::weights::{
     AttnWeights, HcWeights, Plain8Dev, Qwen4RankWeights, load_all_ranks, load_ple_hash_meta,
 };
-use crate::qwen4::{
-    EOS_ID, EPS, GDN_D, GDN_HK, GDN_HV, HC_DIM, HC_RANK, HIDDEN, IDX_BUDGET, IDX_DIM, IDX_GROUP,
-    IDX_HEADS, IDX_NGROUPS, IDX_QK_OUT, MOE_INTER, N_EXPERTS, N_LAYERS, PLE_HEADS, PLE_SHARD_ROWS,
-    PleHasher, QSA_D, QSA_HKV, QSA_HQ, SHARED_INTER, TOP_K, VOCAB, is_qsa_layer,
+use crate::qwen::{
+    EOS_ID, EPS, GDN_D, HC_DIM, HC_RANK, HIDDEN, IDX_BUDGET, IDX_DIM, IDX_GROUP, IDX_HEADS,
+    IDX_NGROUPS, IDX_QK_OUT, MOE_INTER, N_EXPERTS, N_LAYERS, PLE_HEADS, PLE_SHARD_ROWS, PleHasher,
+    QSA_D, SHARED_INTER, TOP_K, VOCAB, is_qsa_layer,
 };
 use crate::sched::{RowOut, ServeBackend};
 
@@ -125,6 +126,10 @@ impl Drop for Qwen4Engine {
 
 pub struct Qwen4Engine {
     ranks: Vec<RankState>,
+    #[allow(dead_code)] // geometry retained for the forward-pass family branches
+    geom: QwenGeom,
+    #[allow(dead_code)] // tensor-parallel size; retained for per-rank bookkeeping
+    tp: usize,
     ple_hasher: PleHasher,
     drafter: Option<DFlash2Drafter>,
     last_verify_tokens: Vec<u32>,
@@ -133,26 +138,31 @@ pub struct Qwen4Engine {
 }
 
 impl Qwen4Engine {
-    pub fn load(model_dir: &Path, max_ctx: usize) -> Result<Self, String> {
+    pub fn load(model_dir: &Path, max_ctx: usize, tp: usize) -> Result<Self, String> {
         let t0 = Instant::now();
         let n_dev = hip::init();
-        if n_dev < 2 {
-            return Err(format!("Qwen4 FITQ requires 2 GPUs, found {n_dev}"));
+        if tp == 0 {
+            return Err("tp must be >= 1".into());
         }
-        let devs = [0usize, 1usize];
+        if n_dev < tp {
+            return Err(format!("requested TP={tp} but only {n_dev} GPUs visible"));
+        }
+        let devs: Vec<usize> = (0..tp).collect();
         hip::enable_peer_mesh(&devs)?;
 
         let fq = Fitq::open(model_dir)?;
+        let geom = QwenGeom::load(model_dir)?;
+        geom.validate(&fq)?;
         let ple_meta = load_ple_hash_meta(&fq)?;
-        let loaded = load_all_ranks(&fq, &devs)?;
+        let loaded = load_all_ranks(&fq, &geom, &devs)?;
 
         let xs = MAX_BATCH * TOP_K;
         let pair_iota: Vec<i32> = (0..xs as i32).collect();
-        let tp = devs.len();
 
         let mut ranks = Vec::with_capacity(tp);
-        for (dev, s, w) in loaded {
+        for (rank, (dev, s, w)) in loaded.into_iter().enumerate() {
             hip::set_device(dev);
+            let plan = ShardPlan::new(&geom, tp, rank);
             let mut gdn_conv_states = Vec::new();
             let mut gdn_states = Vec::new();
             let mut verify_gdn_qkv = Vec::new();
@@ -165,9 +175,9 @@ impl Qwen4Engine {
             let mut idx_sel = Vec::new();
             let mut idx_sel_n = Vec::new();
             let max_groups = max_ctx.div_ceil(IDX_GROUP);
-            for l in 0..N_LAYERS {
-                if is_qsa_layer(l) {
-                    let hkv = QSA_HKV / 2;
+            for l in 0..geom.n_layers {
+                if geom.is_full_attn(l) {
+                    let hkv = plan.attn_kv_heads;
                     qsa_kc.push(DevBuf::zeroed(max_ctx * hkv * QSA_D, s));
                     qsa_vc.push(DevBuf::zeroed(max_ctx * hkv * QSA_D, s));
                     idx_kc.push(DevBuf::zeroed(max_groups * IDX_DIM, s));
@@ -176,11 +186,14 @@ impl Qwen4Engine {
                     idx_sel.push(DevBuf::new(MAX_BATCH * IDX_NGROUPS));
                     idx_sel_n.push(DevBuf::new(MAX_BATCH));
                 } else {
-                    let conv_dim = (2 * (GDN_HK / 2) + (GDN_HV / 2)) * GDN_D;
+                    let conv_dim = (2 * plan.gdn_key_heads + plan.gdn_value_heads) * GDN_D;
+                    let qkvz_dim = conv_dim + plan.gdn_value_heads * GDN_D;
                     gdn_conv_states.push(DevBuf::zeroed(3 * conv_dim, s));
-                    gdn_states.push(DevBuf::zeroed((GDN_HV / 2) * GDN_D * GDN_D, s));
-                    verify_gdn_qkv.push(DevBuf::new(DF2_BLOCK * 6144));
-                    verify_gdn_states.push(DevBuf::new(DF2_BLOCK * (GDN_HV / 2) * GDN_D * GDN_D));
+                    gdn_states.push(DevBuf::zeroed(plan.gdn_value_heads * GDN_D * GDN_D, s));
+                    verify_gdn_qkv.push(DevBuf::new(DF2_BLOCK * qkvz_dim));
+                    verify_gdn_states.push(DevBuf::new(
+                        DF2_BLOCK * plan.gdn_value_heads * GDN_D * GDN_D,
+                    ));
                 }
             }
             let vocab_n = w.vocab_n;
@@ -210,22 +223,28 @@ impl Qwen4Engine {
                 ple_val: DevBuf::new(MAX_BATCH * HIDDEN),
                 ple_gv: DevBuf::new(MAX_BATCH * HC_DIM),
                 ple_gvn: DevBuf::new(MAX_BATCH * HC_DIM),
-                qkv_in: DevBuf::new(MAX_BATCH * 6144),
-                qkv_out: DevBuf::new(MAX_BATCH * 4096),
-                q_rot: DevBuf::new(MAX_BATCH * 2048),
-                ab_buf: DevBuf::new(MAX_BATCH * 32),
-                kv_buf: DevBuf::new(MAX_BATCH * 512),
+                qkv_in: DevBuf::new(
+                    MAX_BATCH
+                        * ((2 * plan.gdn_key_heads + 2 * plan.gdn_value_heads) * GDN_D)
+                            .max(plan.attn_heads * 2 * QSA_D),
+                ),
+                qkv_out: DevBuf::new(
+                    MAX_BATCH * (2 * plan.gdn_key_heads + plan.gdn_value_heads) * GDN_D,
+                ),
+                q_rot: DevBuf::new(MAX_BATCH * plan.attn_heads * QSA_D),
+                ab_buf: DevBuf::new(MAX_BATCH * 2 * plan.gdn_value_heads),
+                kv_buf: DevBuf::new(MAX_BATCH * 2 * plan.attn_kv_heads * QSA_D),
                 idx_qk: DevBuf::new(MAX_BATCH * IDX_QK_OUT),
                 idx_q: DevBuf::new(MAX_BATCH * IDX_HEADS * IDX_DIM),
                 idx_k_raw: DevBuf::new(MAX_BATCH * IDX_DIM),
                 idx_scores: DevBuf::new(MAX_BATCH * max_groups),
                 idx_sel,
                 idx_sel_n,
-                idx_pm: DevBuf::new(MAX_BATCH * (QSA_HQ / 2) * 8),
-                idx_pl: DevBuf::new(MAX_BATCH * (QSA_HQ / 2) * 8),
-                idx_pacc: DevBuf::new(MAX_BATCH * (QSA_HQ / 2) * 8 * QSA_D),
+                idx_pm: DevBuf::new(MAX_BATCH * plan.attn_heads * 8),
+                idx_pl: DevBuf::new(MAX_BATCH * plan.attn_heads * 8),
+                idx_pacc: DevBuf::new(MAX_BATCH * plan.attn_heads * 8 * QSA_D),
                 idx_score_stride: max_groups,
-                attn_core: DevBuf::new(MAX_BATCH * 2048),
+                attn_core: DevBuf::new(MAX_BATCH * plan.attn_heads * QSA_D),
                 own_out: DevBuf::new(MAX_BATCH * HIDDEN),
                 p2p: P2pRank {
                     scratch: FinegrainedBuf::zeroed(hip::p2p_scratch_len(tp), s),
@@ -282,19 +301,27 @@ impl Qwen4Engine {
 
         hip::set_device(0);
         let (free0, tot0) = hip::mem_info();
-        hip::set_device(1);
-        let (free1, tot1) = hip::mem_info();
-        eprintln!(
-            "qwen4: loaded in {:.2}s (GPU0 {:.2}/{:.2} GiB free, GPU1 {:.2}/{:.2} GiB free)",
+        let mut mem_msg = format!(
+            "qwen: loaded in {:.2}s (GPU0 {:.2}/{:.2} GiB free)",
             t0.elapsed().as_secs_f64(),
             free0 as f64 / (1u64 << 30) as f64,
             tot0 as f64 / (1u64 << 30) as f64,
-            free1 as f64 / (1u64 << 30) as f64,
-            tot1 as f64 / (1u64 << 30) as f64,
         );
+        for dev in 1..tp {
+            hip::set_device(dev);
+            let (free, tot) = hip::mem_info();
+            mem_msg.push_str(&format!(
+                ", GPU{dev} {:.2}/{:.2} GiB free",
+                free as f64 / (1u64 << 30) as f64,
+                tot as f64 / (1u64 << 30) as f64
+            ));
+        }
+        eprintln!("{mem_msg}");
 
         Ok(Self {
             ranks,
+            geom,
+            tp,
             ple_hasher: PleHasher::new(ple_meta.mult, ple_meta.sizes, ple_meta.offs, EOS_ID),
             drafter: None,
             last_verify_tokens: Vec::new(),
@@ -659,12 +686,18 @@ impl Qwen4Engine {
         assert!((1..=tokens.len().min(DF2_BLOCK)).contains(&n_accept));
         let pos0 = self.pos;
         let _ = self.ple_hasher.hash_tokens(&tokens[..n_accept], true);
-        let hv_local = GDN_HV / 2;
-        let state_elems = hv_local * GDN_D * GDN_D;
-        let conv_dim = (2 * (GDN_HK / 2) + hv_local) * GDN_D;
 
         for r in &self.ranks {
             hip::set_device(r.dev);
+            // Per-rank GDN geometry from this rank's sharded weights.
+            let gdn_dims: Vec<(usize, usize)> =
+                r.w.layers
+                    .iter()
+                    .filter_map(|lw| match &lw.attn {
+                        AttnWeights::Gdn(g) => Some((g.hk_local, g.hv_local)),
+                        _ => None,
+                    })
+                    .collect();
             unsafe {
                 hip::fk_commit_conv_ring(
                     r.s,
@@ -676,13 +709,16 @@ impl Qwen4Engine {
                     pos0 as i32,
                     n_accept as i32,
                 );
-                for i in 0..r.gdn_states.len() {
+                for (i, &(hk, hv)) in gdn_dims.iter().enumerate() {
+                    let state_elems = hv * GDN_D * GDN_D;
+                    let conv_dim = (2 * hk + hv) * GDN_D;
+                    let src_stride = conv_dim + hv * GDN_D;
                     hip::fk_commit_conv_ring(
                         r.s,
                         r.gdn_conv_states[i].ptr(),
                         r.verify_gdn_qkv[i].ptr(),
                         conv_dim as i32,
-                        6144,
+                        src_stride as i32,
                         3,
                         pos0 as i32,
                         n_accept as i32,
@@ -2589,7 +2625,7 @@ mod tests {
         kw.insert("enable_thinking".into(), serde_json::Value::Bool(false));
         let ids = tmpl.encode(&tok, &msgs, None, &kw).unwrap();
 
-        let mut eng = Qwen4Engine::load(dir, 512).unwrap();
+        let mut eng = Qwen4Engine::load(dir, 512, 2).unwrap();
         let mut dumps_all = BTreeMap::new();
         let (am_all, logits_all) = eng.forward_chunk(&ids, true, Some(&mut dumps_all)).unwrap();
         let last_all = &logits_all[(ids.len() - 1) * VOCAB..];
@@ -2679,7 +2715,7 @@ mod tests {
         kw.insert("enable_thinking".into(), serde_json::Value::Bool(false));
         let ids = tmpl.encode(&tok, &msgs, None, &kw).unwrap();
 
-        let mut eng = Qwen4Engine::load(dir, 512).unwrap();
+        let mut eng = Qwen4Engine::load(dir, 512, 2).unwrap();
         // Baseline B=1 greedy
         let mut next = eng.prefill(&ids).unwrap();
         let mut base = vec![next];
@@ -2792,7 +2828,7 @@ mod tests {
             "oracle prompt must cross the indexer budget"
         );
 
-        let mut eng = Qwen4Engine::load(dir, n + 8).unwrap();
+        let mut eng = Qwen4Engine::load(dir, n + 8, 2).unwrap();
         let chunks: Vec<&[u32]> = ids.chunks(MAX_BATCH).collect();
         let mut lg = Vec::new();
         let mut dumps = BTreeMap::new();
@@ -2914,7 +2950,7 @@ mod tests {
         let total = split + step_n;
         let ids = synthetic_ids(total);
 
-        let mut eng = Qwen4Engine::load(dir, total + 16).unwrap();
+        let mut eng = Qwen4Engine::load(dir, total + 16, 2).unwrap();
 
         // Arm A: chunked prefill up to split, then one chunk covering the 20 tokens across budget.
         eng.prefill(&ids[..split]).unwrap();
@@ -3007,7 +3043,7 @@ mod tests {
         let ids = synthetic_ids(5024);
         let cut = 4992;
 
-        let mut eng = Qwen4Engine::load(dir, 5120).unwrap();
+        let mut eng = Qwen4Engine::load(dir, 5120, 2).unwrap();
 
         // Part 1: verify_block + partial commit_verify(3) across a 4-token group boundary.
         eng.prefill(&ids[..cut]).unwrap();
@@ -3090,7 +3126,7 @@ mod tests {
         let dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
         let max_ctx = 65536 + 512;
         let ids = synthetic_ids(max_ctx);
-        let mut eng = Qwen4Engine::load(dir, max_ctx).unwrap();
+        let mut eng = Qwen4Engine::load(dir, max_ctx, 2).unwrap();
         let mut tps_at = Vec::new();
         let mut attn_ms_at = Vec::new();
         for &ctx in &[1024usize, 8192, 32768, 65536] {
