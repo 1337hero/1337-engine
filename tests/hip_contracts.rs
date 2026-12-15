@@ -49,12 +49,15 @@ fn asynchronous_copies_require_unsafe_at_call_sites() {
 
 #[test]
 fn ownership_bearing_types_cannot_be_downloaded() {
-    let output = compile_probe(
+    for body in [
         "fn check(b: &hip::DevBuf<String>, s: hip::Stream) { unsafe { b.download(&mut [String::new()], s); } }",
-    );
-    let diagnostic = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success());
-    assert!(diagnostic.contains("DeviceScalar"), "{diagnostic}");
+        "fn check(s: hip::Stream) { let _ = hip::FinegrainedBuf::<String>::zeroed(4, s); }",
+    ] {
+        let output = compile_probe(body);
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "unexpectedly compiled: {body}");
+        assert!(diagnostic.contains("DeviceScalar"), "{diagnostic}");
+    }
 }
 
 #[test]
