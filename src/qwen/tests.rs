@@ -5,7 +5,9 @@ use std::time::Instant;
 use crate::chat::ChatTemplate;
 use crate::qwen::engine::*;
 use crate::qwen::geom::{MoeShardMode, PlePlacement};
-use crate::qwen::{HC_DIM, IDX_BUDGET, IDX_DIM, IDX_GROUP, N_LAYERS, VOCAB, is_qsa_layer};
+use crate::qwen::{
+    HC_DIM, IDX_BUDGET, IDX_DIM, IDX_GROUP, N_LAYERS, VOCAB, is_parity_layer, is_qsa_layer,
+};
 use crate::tokenizer::Tokenizer;
 
 #[test]
@@ -153,6 +155,17 @@ fn cos_sim(a: &[f32], b: &[f32]) -> f64 {
         nb += (y as f64) * (y as f64);
     }
     d / (na.sqrt() * nb.sqrt() + 1e-12)
+}
+
+/// Indexes a checkpoint map with a message naming the keys that did exist, so a
+/// drift between the engine and oracle dump guards is readable.
+fn dump<'a>(dumps: &'a BTreeMap<String, Vec<f32>>, key: &str) -> &'a [f32] {
+    dumps.get(key).unwrap_or_else(|| {
+        panic!(
+            "missing checkpoint {key:?}; emitted {:?}",
+            dumps.keys().collect::<Vec<_>>()
+        )
+    })
 }
 
 fn read_f32_le(path: &str) -> Vec<f32> {
@@ -796,17 +809,15 @@ fn qwen38_27b_gpu_vs_oracle_and_tp_parity() {
         let gpu_best = *ids_out.last().unwrap();
 
         eprintln!("=== Qwen3.8-27B GPU TP={tp} vs CPU oracle ===");
-        for key in [
-            "embed",
-            "layer_0_after_attn",
-            "layer_0",
-            "layer_1",
-            "layer_2",
-            "layer_3",
-            "layer_19",
-            "layer_63",
-            "final_mix",
-        ] {
+        let n_layers = eng.geom().n_layers;
+        let mut keys: Vec<String> = vec!["embed".into(), "layer_0_after_attn".into()];
+        keys.extend(
+            (0..n_layers)
+                .filter(|&l| is_parity_layer(l, n_layers))
+                .map(|l| format!("layer_{l}")),
+        );
+        keys.push("final_mix".into());
+        for key in &keys {
             if let (Some(o), Some(g)) = (oracle_dumps.get(key), gpu_dumps.get(key)) {
                 eprintln!(
                     "  {key:20} cos={:.6} max_abs={:.3e}",
@@ -825,11 +836,11 @@ fn qwen38_27b_gpu_vs_oracle_and_tp_parity() {
         );
 
         assert!(
-            max_abs(&oracle_dumps["embed"], &gpu_dumps["embed"]) < 1e-5,
+            max_abs(dump(&oracle_dumps, "embed"), dump(&gpu_dumps, "embed")) < 1e-5,
             "TP={tp} embed mismatch"
         );
         assert!(
-            cosine(&oracle_dumps["layer_0"], &gpu_dumps["layer_0"]) > 0.9999,
+            cosine(dump(&oracle_dumps, "layer_0"), dump(&gpu_dumps, "layer_0")) > 0.9999,
             "TP={tp} layer_0 cosine too low"
         );
         assert!(

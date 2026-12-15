@@ -44,6 +44,12 @@ pub enum AttnKind {
     DenseGqa,
 }
 
+/// Indexer groups a token budget selects. The kernels size every selection row to
+/// this many slots, so the CPU oracle must round the same way.
+pub fn idx_budget_groups(budget: usize, group: usize) -> usize {
+    budget.div_ceil(group)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FfnKind {
     Moe {
@@ -523,7 +529,7 @@ impl QwenGeom {
                         self.rope_theta
                     ));
                 }
-                let groups = budget.div_ceil(idx_group);
+                let groups = idx_budget_groups(budget, idx_group);
                 if groups > IDX_SEL_STRIDE {
                     return Err(format!(
                         "indexer budget {budget} gives {groups} groups > {IDX_SEL_STRIDE} selection slots"
