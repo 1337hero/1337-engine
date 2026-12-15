@@ -295,10 +295,10 @@ impl QwenEngine {
                 match &lw.attn {
                     AttnWeights::Gdn(gdn) => {
                         let conv_dim = (2 * gdn.hk_local + gdn.hv_local) * gdn_d;
-                        let qkvz_stride = gdn.in_proj_qkvz.rows;
+                        let qkvz_stride = gdn.in_proj_qkvz.rows();
                         let ab_stride = 2 * gdn.hv_local;
                         k!(tr, "04_gdn_in_proj", {
-                            Self::run_plain8(
+                            Self::run_proj(
                                 r,
                                 &gdn.in_proj_qkvz,
                                 r.mixed.ptr(),
@@ -368,7 +368,7 @@ impl QwenEngine {
                             }
                         });
                         k!(tr, "06_gdn_out_proj", {
-                            Self::run_plain8(
+                            Self::run_proj(
                                 r,
                                 &gdn.out_proj,
                                 r.attn_core.ptr(),
@@ -382,27 +382,18 @@ impl QwenEngine {
                         let kv_half = attn.hkv_local * head_dim;
                         let kv_stride = 2 * kv_half;
                         k!(tr, "07a_qsa_proj_prep", {
-                            Self::run_plain8(
+                            Self::run_proj(r, &attn.q_proj, r.mixed.ptr(), r.qkv_in.ptr(), b, true);
+                            Self::run_paired_proj(
                                 r,
-                                &attn.q_proj,
+                                &attn.kv_proj,
                                 r.mixed.ptr(),
-                                r.qkv_in.ptr(),
+                                r.kv_buf.ptr(),
+                                kv_half,
                                 b,
-                                true,
                             );
                         });
                         unsafe {
                             k!(tr, "07a_qsa_proj_prep", {
-                                hip::fk_bf16_gemm(
-                                    r.s,
-                                    attn.kv_proj.ptr(),
-                                    r.mixed.ptr(),
-                                    r.kv_buf.ptr(),
-                                    kv_stride as i32,
-                                    hidden as i32,
-                                    b as i32,
-                                    kv_stride as i32,
-                                );
                                 hip::fk_qsa_prep(
                                     r.s,
                                     r.qkv_in.ptr(),
@@ -547,7 +538,7 @@ impl QwenEngine {
                             }
                         }
                         k!(tr, "07e_qsa_oproj", {
-                            Self::run_plain8(
+                            Self::run_proj(
                                 r,
                                 &attn.o_proj,
                                 r.attn_core.ptr(),
@@ -797,13 +788,13 @@ impl QwenEngine {
                     }
                     FfnWeights::DenseSwiGlu(dense) => {
                         k!(tr, "11_dense_mlp", {
-                            Self::run_plain8(
+                            Self::run_paired_proj(
                                 r,
                                 &dense.gate_up,
                                 r.mixed.ptr(),
                                 r.dense_gu.ptr(),
+                                dense.inter_local,
                                 b,
-                                true,
                             );
                             // SAFETY: `dense_gu` ([MAX_BATCH, 2*inter_local]) and `dense_act` ([MAX_BATCH, inter_local]) are allocated on `r.dev`.
                             unsafe {
@@ -815,7 +806,7 @@ impl QwenEngine {
                                     b as i32,
                                 );
                             }
-                            Self::run_plain8(
+                            Self::run_proj(
                                 r,
                                 &dense.down,
                                 r.dense_act.ptr(),
@@ -898,7 +889,7 @@ impl QwenEngine {
                     );
                 },
             }
-            Self::run_plain8(r, &r.w.lm_head, r.mixed.ptr(), r.logits.ptr(), b, true);
+            Self::run_proj(r, &r.w.lm_head, r.mixed.ptr(), r.logits.ptr(), b, true);
             unsafe {
                 hip::fk_argmax(
                     r.s,
