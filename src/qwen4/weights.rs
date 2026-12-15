@@ -130,9 +130,9 @@ pub struct PleHashMeta {
 
 pub fn load_ple_hash_meta(fq: &Fitq) -> Result<PleHashMeta, String> {
     let base = format!("model.language_model.layers.{PLE_LAYER}.ple.ple_embedding.");
-    let mult_v = read_exact_i64(fq, &format!("{base}layer_multipliers"))?;
-    let sizes_v = read_exact_i64(fq, &format!("{base}ngram_heads_vocab_sizes"))?;
-    let offs_v = read_exact_i64(fq, &format!("{base}ngram_heads_offsets"))?;
+    let mult_v = fq.decode_i64(&format!("{base}layer_multipliers"))?;
+    let sizes_v = fq.decode_i64(&format!("{base}ngram_heads_vocab_sizes"))?;
+    let offs_v = fq.decode_i64(&format!("{base}ngram_heads_offsets"))?;
     Ok(PleHashMeta {
         mult: mult_v
             .try_into()
@@ -144,27 +144,6 @@ pub fn load_ple_hash_meta(fq: &Fitq) -> Result<PleHashMeta, String> {
             .try_into()
             .map_err(|_| "ngram_heads_offsets len != 16")?,
     })
-}
-
-fn read_exact_i64(fq: &Fitq, name: &str) -> Result<Vec<i64>, String> {
-    let rec = fq.get(name)?;
-    let RecordKind::Exact { dtype, data } = &rec.kind else {
-        return Err(format!("{name}: expected exact"));
-    };
-    if dtype != "I64" {
-        return Err(format!("{name}: expected I64, got {dtype}"));
-    }
-    let raw = fq.read_span(*data).map_err(|e| format!("{name}: {e}"))?;
-    if !raw.len().is_multiple_of(8) {
-        return Err(format!(
-            "{name}: byte length {} not a multiple of 8",
-            raw.len()
-        ));
-    }
-    Ok(raw
-        .chunks_exact(8)
-        .map(|b| i64::from_le_bytes(b.try_into().expect("8-byte chunk")))
-        .collect())
 }
 
 fn bytes_to_u16(raw: &[u8]) -> Vec<u16> {
