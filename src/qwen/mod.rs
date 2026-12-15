@@ -12,42 +12,25 @@ mod spec;
 mod tests;
 pub mod weights;
 
-pub const N_LAYERS: usize = 40;
 pub const HIDDEN: usize = 2048;
-pub const HC_STREAMS: usize = 4;
-pub const HC_DIM: usize = HIDDEN * HC_STREAMS; // 8192
-pub const HC_RANK: usize = 256;
 pub const VOCAB: usize = 248_320;
-pub const EOS_ID: i64 = 248_046;
 pub const EPS: f32 = 1e-6;
-
-// PLE (Layer 1)
-pub const PLE_LAYER: usize = 1;
 pub const PLE_HEADS: usize = 16;
-pub const PLE_SHARD_ROWS: usize = 1_250_028;
 
-// GDN (30 layers: (l + 1) % 4 != 0)
-pub const GDN_HK: usize = 16;
-pub const GDN_HV: usize = 32;
-pub const GDN_D: usize = 128;
-
-// QSA (10 layers: (l + 1) % 4 == 0)
-pub const QSA_HQ: usize = 16;
-pub const QSA_HKV: usize = 2;
-pub const QSA_D: usize = 256;
-
-// QSA sparse indexer (config: indexer_budget=2048, compress_ratio=4, head_dim=128).
-pub const IDX_HEADS: usize = 4;
+#[cfg(test)]
+pub const N_LAYERS: usize = 40;
+#[cfg(test)]
+pub const HC_DIM: usize = HIDDEN * 4;
+#[cfg(test)]
+pub const PLE_LAYER: usize = 1;
+#[cfg(test)]
 pub const IDX_DIM: usize = 128;
 #[cfg(test)]
 pub const IDX_GROUP: usize = 4;
+#[cfg(test)]
 pub const IDX_BUDGET: usize = 2048;
 
-// MoE (every layer)
-pub const N_EXPERTS: usize = 256;
-pub const TOP_K: usize = 8;
-pub const MOE_INTER: usize = 512;
-
+#[cfg(test)]
 pub fn is_qsa_layer(layer: usize) -> bool {
     (layer + 1).is_multiple_of(4)
 }

@@ -43,7 +43,7 @@ pub enum CodeName {
     T6,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodeType {
     pub name: CodeName,
     pub v: usize,
