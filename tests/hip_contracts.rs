@@ -11,7 +11,7 @@ fn compile_probe(body: &str) -> std::process::Output {
         NEXT_PROBE.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir(&dir).unwrap();
-    let hip = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/hip.rs");
+    let hip = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/hip/mod.rs");
     let source = format!(
         "#![allow(dead_code)]\n#[path = {:?}] mod hip;\n{body}\n",
         hip

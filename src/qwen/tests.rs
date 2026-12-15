@@ -1,0 +1,708 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Instant;
+
+use crate::chat::ChatTemplate;
+use crate::qwen::engine::*;
+use crate::qwen::geom::{MoeShardMode, PlePlacement};
+use crate::qwen::{HC_DIM, IDX_BUDGET, IDX_DIM, IDX_GROUP, N_LAYERS, VOCAB, is_qsa_layer};
+use crate::tokenizer::Tokenizer;
+
+#[test]
+#[ignore = "requires 2x ROCm GPUs and Qwen4-35B-A3B-FITQ checkpoint on disk"]
+fn qwen4_prefill_vs_decode_state_parity() {
+    let dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
+    let tok = Tokenizer::from_qwen4_dir(dir).unwrap();
+    let tmpl = ChatTemplate::qwen4();
+    let msgs = serde_json::json!([{"role": "user", "content": "What is the capital of France? Answer in one word."}]);
+    let mut kw = serde_json::Map::new();
+    kw.insert("enable_thinking".into(), serde_json::Value::Bool(false));
+    let ids = tmpl.encode(&tok, &msgs, None, &kw).unwrap();
+
+    let mut eng = QwenEngine::load(dir, 512, 2, PlePlacement::Vram).unwrap();
+    let mut dumps_all = BTreeMap::new();
+    let (am_all, logits_all) = eng.forward_chunk(&ids, true, Some(&mut dumps_all)).unwrap();
+    let last_all = &logits_all[(ids.len() - 1) * VOCAB..];
+
+    // Now reset, prefill first 17 tokens, then step token-by-token for the rest.
+    eng.reset();
+    eng.forward_chunk(&ids[..17], false, None).unwrap();
+    let mut last_step = Vec::new();
+    let mut dumps_17 = BTreeMap::new();
+    let mut dumps_step = BTreeMap::new();
+    let mut step_am = 0u32;
+    for (idx, &t) in ids[17..].iter().enumerate() {
+        let is_first = idx == 0;
+        let is_last = 17 + idx + 1 == ids.len();
+        let dump_ref = if is_first {
+            Some(&mut dumps_17)
+        } else if is_last {
+            Some(&mut dumps_step)
+        } else {
+            None
+        };
+        let (am, lg) = eng.forward_chunk(&[t], is_last, dump_ref).unwrap();
+        step_am = am[0];
+        if is_last {
+            last_step = lg;
+        }
+    }
+
+    eprintln!("--- tok 17 (first single step) ---");
+    for (k, v_step) in &dumps_17 {
+        let v_all = &dumps_all[k];
+        let dim = v_step.len();
+        let slice = &v_all[17 * dim..18 * dim];
+        let mx = slice
+            .iter()
+            .zip(v_step.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("  {k:20}: max_abs={mx:.7}");
+    }
+    eprintln!("--- tok 34 (last single step) ---");
+
+    for (k, v_step) in &dumps_step {
+        let v_all = &dumps_all[k];
+        let dim = v_step.len();
+        let tail = &v_all[v_all.len() - dim..];
+        let (mut d, mut na, mut nb, mut mx) = (0.0f64, 0.0f64, 0.0f64, 0.0f32);
+        for (&a, &b) in tail.iter().zip(v_step.iter()) {
+            d += (a as f64) * (b as f64);
+            na += (a as f64) * (a as f64);
+            nb += (b as f64) * (b as f64);
+            mx = mx.max((a - b).abs());
+        }
+        let c = d / (na.sqrt() * nb.sqrt() + 1e-12);
+        eprintln!("  {k:20}: cos={c:.7} max_abs={mx:.6}");
+    }
+
+    assert_eq!(
+        step_am,
+        *am_all.last().unwrap(),
+        "top-1 mismatch between prefill and decode"
+    );
+    let mut dot = 0.0f64;
+    let mut na = 0.0f64;
+    let mut nb = 0.0f64;
+    let mut max_abs = 0.0f32;
+    for (&a, &b) in last_all.iter().zip(last_step.iter()) {
+        dot += (a as f64) * (b as f64);
+        na += (a as f64) * (a as f64);
+        nb += (b as f64) * (b as f64);
+        max_abs = max_abs.max((a - b).abs());
+    }
+    let cos = dot / (na.sqrt() * nb.sqrt());
+    eprintln!("prefill-vs-decode parity: top1={step_am} cos={cos:.7} max_abs={max_abs:.5}");
+    assert!(cos > 0.99999, "prefill vs decode cosine too low: {cos}");
+}
+
+#[test]
+#[ignore = "requires 2x ROCm GPUs, Qwen4-35B-A3B-FITQ and DFlash2 drafter on disk"]
+fn qwen4_dflash2_lossless_greedy_parity() {
+    let dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
+    let dr_dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-DFlash2-FITQ-t6");
+    let tok = Tokenizer::from_qwen4_dir(dir).unwrap();
+    let tmpl = ChatTemplate::qwen4();
+    let msgs = serde_json::json!([{"role": "user", "content": "Write a 3-line Python factorial function."}]);
+    let mut kw = serde_json::Map::new();
+    kw.insert("enable_thinking".into(), serde_json::Value::Bool(false));
+    let ids = tmpl.encode(&tok, &msgs, None, &kw).unwrap();
+
+    let mut eng = QwenEngine::load(dir, 512, 2, PlePlacement::Vram).unwrap();
+    // Baseline B=1 greedy
+    let mut next = eng.prefill(&ids).unwrap();
+    let mut base = vec![next];
+    while base.len() < 48 && next != tok.eos && next != tok.bos {
+        next = eng.forward_chunk(&[next], false, None).unwrap().0[0];
+        base.push(next);
+    }
+
+    // DFlash2 speculative greedy
+    eng.load_drafter(dr_dir).unwrap();
+    eng.reset();
+    let mut next = eng.prefill(&ids).unwrap();
+    let mut spec = vec![next];
+    while spec.len() < 48 && next != tok.eos && next != tok.bos {
+        let (acc, nxt) = eng.spec_step(next).unwrap();
+        for t in acc {
+            if spec.len() >= 48 {
+                break;
+            }
+            spec.push(t);
+            if t == tok.eos || t == tok.bos {
+                next = t;
+                break;
+            }
+        }
+        if next != tok.eos && next != tok.bos {
+            next = nxt;
+        }
+    }
+    assert_eq!(
+        spec, base,
+        "DFlash2 speculative output must match B=1 greedy token-for-token"
+    );
+}
+
+fn cos_sim(a: &[f32], b: &[f32]) -> f64 {
+    let (mut d, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+    for (&x, &y) in a.iter().zip(b) {
+        d += (x as f64) * (y as f64);
+        na += (x as f64) * (x as f64);
+        nb += (y as f64) * (y as f64);
+    }
+    d / (na.sqrt() * nb.sqrt() + 1e-12)
+}
+
+fn read_f32_le(path: &str) -> Vec<f32> {
+    let b = std::fs::read(path).unwrap_or_else(|e| {
+        panic!("read {path}: {e} — run `1337-engine qsa-oracle <model-dir> full 6000` first")
+    });
+    b.chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect()
+}
+
+fn read_i32_le(path: &str) -> Vec<i32> {
+    let b = std::fs::read(path).unwrap_or_else(|e| {
+        panic!("read {path}: {e} — run `1337-engine qsa-oracle <model-dir> full 6000` first")
+    });
+    b.chunks_exact(4)
+        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+        .collect()
+}
+
+fn read_u16_le(path: &str) -> Vec<u16> {
+    let b = std::fs::read(path).unwrap_or_else(|e| {
+        panic!("read {path}: {e} — run `1337-engine qsa-oracle <model-dir> full 6000` first")
+    });
+    b.chunks_exact(2)
+        .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
+        .collect()
+}
+
+fn half_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = (h >> 10) & 0x1f;
+    let frac = h & 0x3ff;
+    let v = if exp == 0 {
+        (frac as f32) / 1024.0 * 2f32.powi(-14)
+    } else if exp == 31 {
+        if frac == 0 { f32::INFINITY } else { f32::NAN }
+    } else {
+        (1.0 + (frac as f32) / 1024.0) * 2f32.powi(exp as i32 - 15)
+    };
+    sign * v
+}
+
+fn synthetic_ids(n: usize) -> Vec<u32> {
+    (0..n)
+        .map(|i| ((i as u64) * 2654435761 + 12345) % 200000 + 100)
+        .map(|v| v as u32)
+        .collect()
+}
+
+#[test]
+#[ignore = "requires 2x ROCm GPUs, Qwen4-35B-A3B-FITQ checkpoint, and /tmp/qsa_oracle dumps from `1337-engine qsa-oracle <model-dir> full 6000`"]
+fn qwen4_qsa_indexer_oracle_match() {
+    let dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
+    let meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string("/tmp/qsa_oracle/meta.json").unwrap())
+            .unwrap();
+    let ids: Vec<u32> = meta["ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap() as u32)
+        .collect();
+    let n = ids.len();
+    assert!(
+        n > IDX_BUDGET,
+        "oracle prompt must cross the indexer budget"
+    );
+
+    let mut eng = QwenEngine::load(dir, n + 8, 2, PlePlacement::Vram).unwrap();
+    let chunks: Vec<&[u32]> = ids.chunks(MAX_BATCH).collect();
+    let mut lg = Vec::new();
+    let mut dumps = BTreeMap::new();
+    for (i, c) in chunks.iter().enumerate() {
+        let last = i + 1 == chunks.len();
+        let d = if last { Some(&mut dumps) } else { None };
+        let (_, l) = eng.forward_chunk(c, last, d).unwrap();
+        lg = l;
+    }
+
+    let last_len = chunks.last().unwrap().len();
+    let n_groups = n.div_ceil(4);
+
+    // Every QSA layer is checked where the indexer acts: selected group set at the final
+    // position, compressed indexer keys, and the post-attention hidden. Layer 3 (the first QSA
+    // layer) is the sharp check. Later layers inherit the engine-vs-oracle hidden drift
+    // (~0.4 % rms after layer 3 from fp16 KV and quantised activations) and the model
+    // amplifies it: perturbing the oracle's own hidden by 0.4 % rms after layer 3 reproduces
+    // this profile (selection flips growing 2 -> 106 across the QSA layers, same argmax, final
+    // logits cos 0.951), so set equality is asserted at layer 3 and sanity bounds elsewhere.
+    let mut sel_mismatch_layers = Vec::new();
+    let mut layer3 = (false, 0.0f64, 0.0f64);
+    let mut min_hidden_cos = 1.0f64;
+    let mut min_kc_cos = 1.0f64;
+    for l in (0..N_LAYERS).filter(|&l| is_qsa_layer(l)) {
+        let (sel, nsel) = eng.qsa_sel_debug(l, last_len - 1);
+        let orow = read_i32_le(&format!("/tmp/qsa_oracle/layer{l}_topk_groups_last.i32"));
+        let mut eng_set: Vec<i32> = sel[..nsel as usize].to_vec();
+        eng_set.sort_unstable();
+        let mut or_set: Vec<i32> = orow.iter().copied().filter(|&g| g >= 0).collect();
+        or_set.sort_unstable();
+        let missing = or_set.iter().filter(|g| !eng_set.contains(g)).count();
+        let extra = eng_set.iter().filter(|g| !or_set.contains(g)).count();
+        let order_mm = sel[..nsel as usize]
+            .iter()
+            .zip(&orow[..nsel as usize])
+            .filter(|(a, b)| a != b)
+            .count();
+        eprintln!(
+            "qsa oracle: layer {l} selection nsel={nsel} oracle_n={} missing={missing} extra={extra} order_mm={order_mm}",
+            or_set.len()
+        );
+        if missing > 0 || extra > 0 {
+            sel_mismatch_layers.push(l);
+        }
+
+        let or_hidden = read_f32_le(&format!("/tmp/qsa_oracle/layer{l}_after_attn_last.f32"));
+        let eng_after = &dumps[&format!("layer_{l}_after_attn")];
+        let hidden_cos = cos_sim(&eng_after[(last_len - 1) * HC_DIM..], &or_hidden);
+        min_hidden_cos = min_hidden_cos.min(hidden_cos);
+        eprintln!("qsa oracle: layer {l} after-attn cos={hidden_cos:.7}");
+
+        let eng_kc = eng.qsa_idx_kc_debug(l, n_groups);
+        let or_kc: Vec<f32> = read_u16_le(&format!("/tmp/qsa_oracle/layer{l}_idx_kc.f16"))
+            .iter()
+            .map(|&h| half_to_f32(h))
+            .collect();
+        let eng_f32: Vec<f32> = eng_kc.iter().map(|&h| half_to_f32(h)).collect();
+        let kc_cos = cos_sim(&eng_f32, &or_kc);
+        min_kc_cos = min_kc_cos.min(kc_cos);
+        eprintln!("qsa oracle: layer {l} idx_kc cos={kc_cos:.7} ({n_groups} groups)");
+        if l == 3 {
+            layer3 = (missing == 0 && extra == 0, hidden_cos, kc_cos);
+        }
+    }
+
+    let oracle_logits = read_f32_le("/tmp/qsa_oracle/logits_last.f32");
+    let eng_last = &lg[(last_len - 1) * VOCAB..];
+    let logits_cos = cos_sim(eng_last, &oracle_logits);
+    let argmax = |v: &[f32]| {
+        v.iter()
+            .enumerate()
+            .fold((0usize, f32::NEG_INFINITY), |b, (i, &x)| {
+                if x > b.1 { (i, x) } else { b }
+            })
+            .0
+    };
+    let eng_top1 = argmax(eng_last);
+    let oracle_top1 = argmax(&oracle_logits);
+    eprintln!(
+        "qsa oracle: top1 eng={eng_top1} oracle={oracle_top1} final-logits cos={logits_cos:.7}"
+    );
+
+    eprintln!("qsa oracle: selection mismatch layers={sel_mismatch_layers:?}");
+    assert!(
+        layer3.0,
+        "selected group set differs from the oracle at QSA layer 3"
+    );
+    assert!(
+        layer3.2 > 0.999,
+        "layer-3 idx_kc cosine vs oracle too low: {}",
+        layer3.2
+    );
+    assert!(
+        layer3.1 > 0.999,
+        "layer-3 post-attn hidden cosine vs oracle too low: {}",
+        layer3.1
+    );
+    assert!(
+        min_kc_cos > 0.9,
+        "idx_kc cosine vs oracle too low: {min_kc_cos}"
+    );
+    assert!(
+        min_hidden_cos > 0.85,
+        "post-attn hidden cosine vs oracle too low: {min_hidden_cos}"
+    );
+    assert_eq!(
+        eng_top1, oracle_top1,
+        "final argmax token differs from the oracle"
+    );
+}
+
+#[test]
+#[ignore = "requires 2x ROCm GPUs and Qwen4-35B-A3B-FITQ checkpoint on disk"]
+fn qwen4_qsa_budget_boundary_parity() {
+    let dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
+    let split = IDX_BUDGET - 6; // non-multiple of 4, starts before budget
+    let step_n = 20usize; // crosses IDX_BUDGET mid-streaming
+    let total = split + step_n;
+    let ids = synthetic_ids(total);
+
+    let mut eng = QwenEngine::load(dir, total + 16, 2, PlePlacement::Vram).unwrap();
+
+    // Arm A: chunked prefill up to split, then one chunk covering the 20 tokens across budget.
+    eng.prefill(&ids[..split]).unwrap();
+    let mut dumps_a = BTreeMap::new();
+    let (_, lg_a) = eng
+        .forward_chunk(&ids[split..total], true, Some(&mut dumps_a))
+        .unwrap();
+    let (sel_a, nsel_a) = eng.qsa_sel_debug(3, 0);
+    let kc_a = eng.qsa_idx_kc_debug(3, total / IDX_GROUP);
+
+    // Arm B: same prefill up to split, then 1-token streaming across the budget boundary.
+    eng.reset();
+    eng.prefill(&ids[..split]).unwrap();
+    let mut lg_b = Vec::with_capacity(step_n * VOCAB);
+    let mut after_b: Vec<Vec<f32>> = Vec::new();
+    let mut dumps_b = BTreeMap::new();
+    for (i, &t) in ids[split..total].iter().enumerate() {
+        if i < 6 {
+            dumps_b.clear();
+            let (_, lg) = eng.forward_chunk(&[t], true, Some(&mut dumps_b)).unwrap();
+            lg_b.extend_from_slice(&lg);
+            after_b.push(dumps_b["layer_3_after_attn"].clone());
+        } else {
+            let (_, lg) = eng.forward_chunk(&[t], true, None).unwrap();
+            lg_b.extend_from_slice(&lg);
+        }
+    }
+    let mut sel_sorted = sel_a[..nsel_a as usize].to_vec();
+    sel_sorted.sort_unstable();
+    let want: Vec<i32> = (0..(split + 1) as i32 / 4).collect();
+    assert_eq!(
+        sel_sorted, want,
+        "arm A row 0 must select every complete group (nsel={nsel_a})"
+    );
+    let kc_b = eng.qsa_idx_kc_debug(3, total / IDX_GROUP);
+
+    let kc_a_f: Vec<f32> = kc_a.iter().map(|&h| half_to_f32(h)).collect();
+    let kc_b_f: Vec<f32> = kc_b.iter().map(|&h| half_to_f32(h)).collect();
+    let kc_cos = cos_sim(&kc_a_f, &kc_b_f);
+    eprintln!("qsa boundary parity idx_kc cos={kc_cos:.7}");
+    assert!(
+        kc_cos > 0.99999,
+        "boundary parity idx_kc cosine too low: {kc_cos}"
+    );
+
+    // Rows 0..5 (positions 2042..2047) are dense in arm B while arm A's chunk of 20 sends them
+    // down the sparse path with every complete group selected. The sparse split-K sum matches
+    // the dense output to fp32 rounding (<1e-7) at the first QSA layer; the MoE's int8
+    // activation quantisation turns that rounding into a ~1e-4 jump and routing flips grow it
+    // to ~1e-1 cosine loss by the logits, so parity is asserted on the QSA output and the
+    // logit cosines are reported only.
+    let after_a = &dumps_a["layer_3_after_attn"];
+    let mut worst = (0usize, 0.0f32);
+    for (r, vb) in after_b.iter().enumerate() {
+        let va = &after_a[r * HC_DIM..(r + 1) * HC_DIM];
+        let mx = va
+            .iter()
+            .zip(vb)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!(
+            "qsa boundary parity pos={} sparse-vs-dense layer-3 after-attn max_abs={mx:.3e}",
+            split + r
+        );
+        if mx > worst.1 {
+            worst = (r, mx);
+        }
+    }
+    assert!(
+        worst.1 < 1e-5,
+        "boundary row {} sparse QSA output differs from dense by {}",
+        worst.0,
+        worst.1
+    );
+
+    for r in 0..step_n {
+        let c = cos_sim(
+            &lg_a[r * VOCAB..(r + 1) * VOCAB],
+            &lg_b[r * VOCAB..(r + 1) * VOCAB],
+        );
+        eprintln!("qsa boundary logits row={r}: cos={c:.7}");
+    }
+}
+
+#[test]
+#[ignore = "requires 2x ROCm GPUs, Qwen4-35B-A3B-FITQ and DFlash2-FITQ-t6 checkpoints on disk"]
+fn qwen4_qsa_verify_rollback_parity() {
+    let dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
+    let dr_dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-DFlash2-FITQ-t6");
+    let ids = synthetic_ids(5024);
+    let cut = 4992;
+
+    let mut eng = QwenEngine::load(dir, 5120, 2, PlePlacement::Vram).unwrap();
+
+    // Part 1: verify_block + partial commit_verify(3) across a 4-token group boundary.
+    eng.prefill(&ids[..cut]).unwrap();
+    let (_, lg_a) = eng.forward_chunk(&ids[cut..cut + 8], true, None).unwrap();
+    let kc_a = eng.qsa_idx_kc_debug(3, (cut + 8) / IDX_GROUP);
+
+    eng.reset();
+    eng.prefill(&ids[..cut]).unwrap();
+    eng.verify_block(&ids[cut..cut + 8]).unwrap();
+    eng.commit_verify(&ids[cut..cut + 8], 3);
+    let (_, lg_b) = eng
+        .forward_chunk(&ids[cut + 3..cut + 8], true, None)
+        .unwrap();
+    let kc_b = eng.qsa_idx_kc_debug(3, (cut + 8) / IDX_GROUP);
+
+    let g = cut / IDX_GROUP;
+    let kc_a_g: Vec<f32> = kc_a[g * IDX_DIM..(g + 1) * IDX_DIM]
+        .iter()
+        .map(|&h| half_to_f32(h))
+        .collect();
+    let kc_b_g: Vec<f32> = kc_b[g * IDX_DIM..(g + 1) * IDX_DIM]
+        .iter()
+        .map(|&h| half_to_f32(h))
+        .collect();
+    let kc_cos = cos_sim(&kc_a_g, &kc_b_g);
+    eprintln!("qsa verify-rollback group {g} idx_kc cos={kc_cos:.7}");
+    assert!(
+        kc_cos > 0.99999,
+        "verify-rollback idx_kc group {g} corrupted: cos={kc_cos}"
+    );
+
+    for r in 0..5 {
+        let c = cos_sim(
+            &lg_a[(r + 3) * VOCAB..(r + 4) * VOCAB],
+            &lg_b[r * VOCAB..(r + 1) * VOCAB],
+        );
+        eprintln!("qsa verify-rollback row {r}: cos={c:.7}");
+        assert!(c > 0.99999, "verify-rollback row {r} cosine too low: {c}");
+    }
+
+    // Part 2: DFlash2 speculative decoding lossless greedy parity at pos = 5000.
+    let n_gen = 32usize;
+    eng.reset();
+    let mut cur = eng.prefill(&ids[..5000]).unwrap();
+    let mut greedy = Vec::with_capacity(n_gen);
+    for _ in 0..n_gen {
+        greedy.push(cur);
+        cur = eng.forward_chunk(&[cur], false, None).unwrap().0[0];
+    }
+
+    eng.load_drafter(dr_dir).unwrap();
+    eng.reset();
+    let mut last = eng.prefill(&ids[..5000]).unwrap();
+    let mut spec = Vec::with_capacity(n_gen);
+    let mut steps = 0usize;
+    while spec.len() < n_gen {
+        spec.push(last);
+        let (emitted, next_anchor) = eng.spec_step(last).unwrap();
+        steps += 1;
+        for &t in &emitted[..emitted.len() - 1] {
+            if spec.len() < n_gen {
+                spec.push(t);
+            }
+        }
+        last = next_anchor;
+    }
+    eprintln!(
+        "qsa dflash2 @ pos=5000: {n_gen} tokens in {steps} steps ({:.2} tok/step)",
+        n_gen as f64 / steps as f64
+    );
+    assert_eq!(
+        spec, greedy,
+        "DFlash2 spec_step diverged from greedy at pos=5000"
+    );
+}
+
+#[test]
+#[ignore = "requires 2x ROCm GPUs and Qwen4-35B-A3B-FITQ checkpoint on disk"]
+fn qwen4_qsa_decode_latency_flat() {
+    let dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
+    let max_ctx = 65536 + 512;
+    let ids = synthetic_ids(max_ctx);
+    let mut eng = QwenEngine::load(dir, max_ctx, 2, PlePlacement::Vram).unwrap();
+    let mut tps_at = Vec::new();
+    let mut attn_ms_at = Vec::new();
+    for &ctx in &[1024usize, 8192, 32768, 65536] {
+        let have = eng.pos;
+        if ctx > have {
+            eng.prefill(&ids[have..ctx]).unwrap();
+        }
+        // Profile 1 decode step to inspect QSA indexer + sparse-attn ms/layer.
+        let prof = eng.profile_chunk(&[ids[ctx]]).unwrap();
+        let qsa_idx_ms: f64 = prof
+            .iter()
+            .filter(|(k, _)| *k == "07b_qsa_idx_prep" || *k == "07c_qsa_idx_sel")
+            .map(|(_, v)| *v)
+            .sum();
+        let qsa_attn_ms = prof
+            .iter()
+            .find(|(k, _)| *k == "07d_qsa_attn")
+            .map(|(_, v)| *v)
+            .unwrap_or(0.0);
+        let t0 = Instant::now();
+        let mut next = ids[ctx + 1];
+        for _ in 0..32 {
+            next = eng.forward_chunk(&[next], false, None).unwrap().0[0];
+        }
+        let tps = 32.0 / t0.elapsed().as_secs_f64();
+        eprintln!(
+            "qsa latency ctx={ctx}: {tps:.1} tok/s (idx={:.3} ms/layer, attn={:.3} ms/layer)",
+            qsa_idx_ms / 10.0,
+            qsa_attn_ms / 10.0,
+        );
+        tps_at.push((ctx, tps));
+        attn_ms_at.push((ctx, qsa_attn_ms / 10.0));
+    }
+    // The sparse attention itself is flat past the budget (8K and 64K both attend 512 groups +
+    // tail). Whole-step throughput still drops with context because the indexer scores every
+    // complete group and top-k tile-sorts them: idx goes 0.079 -> 0.42 ms/layer from 8K to 64K,
+    // which is the entire 81.5 -> 63.2 tok/s difference. Gate the budget guarantee (attention
+    // cost) tightly and the end-to-end ratio loosely.
+    let (attn8, attn64) = (attn_ms_at[1].1, attn_ms_at[3].1);
+    assert!(
+        attn64 <= attn8 * 1.5 + 0.02,
+        "sparse attention cost grew with context: 8K={attn8:.3} 64K={attn64:.3} ms/layer"
+    );
+    let t8 = tps_at[1].1;
+    let t64 = tps_at[3].1;
+    assert!(
+        t64 > t8 / 1.4,
+        "decode throughput dropped too far past the budget: 8K={t8:.1} 64K={t64:.1} tok/s"
+    );
+}
+
+#[test]
+#[ignore = "requires 2x ROCm GPUs and Qwen4-35B-A3B-FITQ checkpoint on disk"]
+fn qwen4_owned_experts_matches_intra_expert_exact() {
+    let dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
+    let tok = Tokenizer::from_qwen4_dir(dir).unwrap();
+    let tmpl = ChatTemplate::qwen4();
+    let msgs = serde_json::json!([{"role": "user", "content": "Explain why tensor parallelism requires an allreduce after row-parallel projections."}]);
+    let mut kw = serde_json::Map::new();
+    kw.insert("enable_thinking".into(), serde_json::Value::Bool(false));
+    let ids = tmpl.encode(&tok, &msgs, None, &kw).unwrap();
+
+    struct ModeOut {
+        prefill: BTreeMap<String, Vec<f32>>,
+        decode: BTreeMap<String, Vec<f32>>,
+        logits: Vec<f32>,
+    }
+    let run_mode = |mode: MoeShardMode| -> ModeOut {
+        let mut eng =
+            QwenEngine::load_with_moe_override(dir, 512, 2, PlePlacement::HostMapped, Some(mode))
+                .unwrap();
+        let mut prefill = BTreeMap::new();
+        let (_, logits) = eng.forward_chunk(&ids, true, Some(&mut prefill)).unwrap();
+        eng.reset();
+        let mut decode = BTreeMap::new();
+        eng.forward_chunk(&ids[..1], false, Some(&mut decode))
+            .unwrap();
+        ModeOut {
+            prefill,
+            decode,
+            logits,
+        }
+    };
+
+    let intra = run_mode(MoeShardMode::IntraExpert);
+    let owned = run_mode(MoeShardMode::OwnedExperts);
+
+    let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+        assert_eq!(a.len(), b.len(), "dump lengths differ");
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+
+    let mut diffs: BTreeMap<(&str, String), f32> = BTreeMap::new();
+    for (tag, a, b) in [
+        ("prefill", &intra.prefill, &owned.prefill),
+        ("decode", &intra.decode, &owned.decode),
+    ] {
+        assert_eq!(
+            a.keys().collect::<Vec<_>>(),
+            b.keys().collect::<Vec<_>>(),
+            "{tag}: dump keys differ"
+        );
+        let mut rows: Vec<(&String, f32)> = a
+            .iter()
+            .map(|(key, va)| (key, max_diff(va, &b[key])))
+            .collect();
+        rows.sort_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(std::cmp::Ordering::Equal));
+        for (key, d) in rows {
+            eprintln!("{tag} {key}: max_abs={d:.3e}");
+            diffs.insert((tag, key.clone()), d);
+        }
+    }
+    let diff = |tag: &str, key: &str| -> f32 {
+        *diffs
+            .get(&(tag, key.to_string()))
+            .unwrap_or_else(|| panic!("{tag} {key}: missing dump"))
+    };
+
+    // The two shard plans reduce the MoE in a different order, so their int8
+    // quantizer inputs differ in the last bits. Up to the first rounding
+    // boundary that is ~1e-7 (layer 0 agrees to 1.8e-7); once one element lands
+    // a quantum apart, the residual stream amplifies it (~1.3x per layer, ~5.0
+    // by layer 39) and the logits drift with it. The tight assertions therefore
+    // sit on the states before the first flip, and the semantic one on the
+    // greedy token.
+    assert_eq!(
+        diff("prefill", "embed"),
+        0.0,
+        "embedding must be bit-identical"
+    );
+    assert!(
+        diff("prefill", "layer_0_after_attn") < 1e-6,
+        "attention path must agree to FP precision"
+    );
+    assert!(
+        diff("prefill", "layer_0") < 1e-5,
+        "routed + shared MoE must agree to FP precision"
+    );
+    assert!(
+        diff("decode", "layer_0") < 1e-5,
+        "single-token MoE must agree to FP precision"
+    );
+
+    let argmax = |v: &[f32]| -> usize {
+        v.iter()
+            .enumerate()
+            .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &x)| {
+                if x > bv { (i, x) } else { (bi, bv) }
+            })
+            .0
+    };
+    let dot: f64 = intra
+        .logits
+        .iter()
+        .zip(&owned.logits)
+        .map(|(&x, &y)| (x as f64) * (y as f64))
+        .sum();
+    let na: f64 = intra
+        .logits
+        .iter()
+        .map(|&x| (x as f64).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    let nb: f64 = owned
+        .logits
+        .iter()
+        .map(|&x| (x as f64).powi(2))
+        .sum::<f64>()
+        .sqrt();
+    let cos = dot / (na * nb);
+    let li = argmax(&intra.logits);
+    let lo = argmax(&owned.logits);
+    eprintln!(
+        "OwnedExperts vs IntraExpert: logits cos={cos:.6}, top1 {li} vs {lo}, max_abs={:.3e}",
+        max_diff(&intra.logits, &owned.logits)
+    );
+    assert_eq!(
+        li, lo,
+        "greedy top-1 must not change with the MoE shard plan"
+    );
+    assert!(cos > 0.99, "logits cosine too low: {cos}");
+}
