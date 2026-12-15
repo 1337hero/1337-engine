@@ -1,13 +1,10 @@
-//! Parallel TP=2 weight loader for `Qwen4-35B-A3B-FITQ/model.fitq`.
+//! Parallel tensor-parallel weight loader, driven by `QwenGeom` + `ShardPlan`.
 
 use crate::fitq::codec::CodeName;
 use crate::fitq::{Fitq, RecordKind, Span};
 use crate::hip::{self, DevBuf, Stream};
-use crate::qwen4::{
-    GDN_D, GDN_HK, GDN_HV, HC_DIM, HC_RANK, HIDDEN, MOE_INTER, N_EXPERTS, N_LAYERS, PLE_HEADS,
-    PLE_LAYER, PLE_SHARD_ROWS, PLE_SHARDS, QSA_D, QSA_HKV, QSA_HQ, SHARED_INTER, VOCAB,
-    is_qsa_layer,
-};
+use crate::qwen::geom::{AttnKind, FfnKind, MoeShardMode, QwenGeom, ShardPlan};
+use crate::qwen::{PLE_HEADS, PLE_LAYER, PLE_SHARD_ROWS, PLE_SHARDS};
 
 pub struct Plain8Dev {
     pub u8_w: DevBuf<u8>,
@@ -82,6 +79,12 @@ pub enum AttnWeights {
 
 pub struct MoeWeights {
     pub router: DevBuf<u16>, // [256, 2048] BF16
+    /// First global expert id held by this rank under `OwnedExperts`.
+    #[allow(dead_code)] // consumed by the OwnedExperts routing path
+    pub expert_offset: usize,
+    /// Number of experts held by this rank.
+    #[allow(dead_code)] // consumed by the OwnedExperts routing path
+    pub n_local_experts: usize,
     // Routed experts (TP-sharded: gate_up [512, 2048], down [2048, 256] per rank)
     pub gu_sign_in: DevBuf<u32>,  // [64] u32 (shared 2048-bit input sign)
     pub gu_streams: DevBuf<u32>,  // packed streams for all 256 experts concatenated
@@ -556,26 +559,28 @@ fn upload_bf16_concat_rows(
 fn load_gdn(
     fq: &Fitq,
     l: usize,
-    rank: usize,
-    n_ranks: usize,
+    geom: &QwenGeom,
+    plan: &ShardPlan,
     s: Stream,
 ) -> Result<GdnWeights, String> {
     let p = format!("model.language_model.layers.{l}.linear_attn.");
-    let hk_local = GDN_HK / n_ranks;
-    let hv_local = GDN_HV / n_ranks;
-    let k0 = rank * hk_local * GDN_D;
-    let k1 = k0 + hk_local * GDN_D;
-    let v0 = rank * hv_local * GDN_D;
-    let v1 = v0 + hv_local * GDN_D;
+    let hk = geom.gdn_key_heads;
+    let hd = geom.gdn_head_dim;
+    let hk_local = plan.gdn_key_heads;
+    let hv_local = plan.gdn_value_heads;
+    let k0 = plan.gdn_key_head_start * hd;
+    let k1 = k0 + hk_local * hd;
+    let v0 = plan.gdn_value_head_start * hd;
+    let v1 = v0 + hv_local * hd;
 
     let qkv_ranges = [
         (k0, k1),
-        (GDN_HK * GDN_D + k0, GDN_HK * GDN_D + k1),
-        (2 * GDN_HK * GDN_D + v0, 2 * GDN_HK * GDN_D + v1),
+        (hk * hd + k0, hk * hd + k1),
+        (2 * hk * hd + v0, 2 * hk * hd + v1),
     ];
     let z_ranges = [(v0, v1)];
 
-    let vh0 = rank * hv_local;
+    let vh0 = plan.gdn_value_head_start;
     let vh1 = vh0 + hv_local;
 
     let qkv_name = format!("{p}in_proj_qkv.weight");
@@ -589,16 +594,22 @@ fn load_gdn(
         in_proj_qkvz: load_plain8_concat_rows(
             fq,
             &[(&qkv_name, &qkv_ranges), (&z_name, &z_ranges)],
-            HIDDEN,
+            geom.hidden,
             s,
         )?,
         in_proj_ab: upload_bf16_concat_rows(
             fq,
             &[(&a_name, vh0, vh1), (&b_name, vh0, vh1)],
-            HIDDEN,
+            geom.hidden,
             s,
         )?,
-        conv1d: upload_bf16_rows(fq, &format!("{p}conv1d.weight"), &qkv_ranges, 4, s)?,
+        conv1d: upload_bf16_rows(
+            fq,
+            &format!("{p}conv1d.weight"),
+            &qkv_ranges,
+            geom.gdn_conv_kernel,
+            s,
+        )?,
         a_log: upload_bf16_rows(fq, &format!("{p}A_log"), &[(vh0, vh1)], 1, s)?,
         dt_bias: upload_bf16_rows(fq, &format!("{p}dt_bias"), &[(vh0, vh1)], 1, s)?,
         norm_w: upload_bf16(fq, &format!("{p}norm.weight"), s)?,
@@ -609,19 +620,20 @@ fn load_gdn(
 fn load_qsa(
     fq: &Fitq,
     l: usize,
-    rank: usize,
-    n_ranks: usize,
+    geom: &QwenGeom,
+    plan: &ShardPlan,
     s: Stream,
 ) -> Result<QsaWeights, String> {
     let p = format!("model.language_model.layers.{l}.self_attn.");
-    let hq_local = QSA_HQ / n_ranks;
-    let hkv_local = QSA_HKV / n_ranks;
-    let qg0 = rank * hq_local * (2 * QSA_D);
-    let qg1 = qg0 + hq_local * (2 * QSA_D);
-    let kv0 = rank * hkv_local * QSA_D;
-    let kv1 = kv0 + hkv_local * QSA_D;
-    let o0 = rank * hq_local * QSA_D;
-    let o1 = o0 + hq_local * QSA_D;
+    let d = geom.attn_head_dim;
+    let hq_local = plan.attn_heads;
+    let hkv_local = plan.attn_kv_heads;
+    let qg0 = plan.attn_head_start * (2 * d);
+    let qg1 = qg0 + hq_local * (2 * d);
+    let kv0 = plan.attn_kv_start * d;
+    let kv1 = kv0 + hkv_local * d;
+    let o0 = plan.attn_head_start * d;
+    let o1 = o0 + hq_local * d;
 
     let k_name = format!("{p}k_proj.weight");
     let v_name = format!("{p}v_proj.weight");
@@ -633,7 +645,7 @@ fn load_qsa(
             fq,
             &format!("{p}q_proj.weight"),
             &[(qg0, qg1)],
-            HIDDEN,
+            geom.hidden,
             true,
             true,
             s,
@@ -641,7 +653,7 @@ fn load_qsa(
         kv_proj: upload_bf16_concat_rows(
             fq,
             &[(&k_name, kv0, kv1), (&v_name, kv0, kv1)],
-            HIDDEN,
+            geom.hidden,
             s,
         )?,
         q_norm: upload_bf16(fq, &format!("{p}q_norm.weight"), s)?,
@@ -656,45 +668,72 @@ fn load_qsa(
 fn load_moe(
     fq: &Fitq,
     l: usize,
-    rank: usize,
-    n_ranks: usize,
+    geom: &QwenGeom,
+    plan: &ShardPlan,
     s: Stream,
 ) -> Result<MoeWeights, String> {
     let p = format!("model.language_model.layers.{l}.mlp.");
-    let inter_local = MOE_INTER / n_ranks; // 256 at TP=2
-    let i0 = rank * inter_local;
-    let i1 = i0 + inter_local;
+    let FfnKind::Moe {
+        n_experts,
+        moe_inter,
+        shared_inter,
+        ..
+    } = geom.ffn
+    else {
+        return Err(format!("layer {l}: expected MoE"));
+    };
+    let hidden = geom.hidden;
+    let owned = matches!(geom.moe_mode(plan.tp), MoeShardMode::OwnedExperts);
+
+    // IntraExpert splits each expert's intermediate dim across ranks; OwnedExperts gives
+    // each rank whole experts. `i0/i1` are the local intermediate rows (or full when owned).
+    let (i0, i1) = if owned {
+        (0, moe_inter)
+    } else {
+        let inter_local = moe_inter / plan.tp;
+        (
+            plan.rank * inter_local,
+            plan.rank * inter_local + inter_local,
+        )
+    };
     let tr_i0 = i0 / 16;
     let tr_i1 = i1 / 16;
-    let tr_u0 = (MOE_INTER + i0) / 16;
-    let tr_u1 = (MOE_INTER + i1) / 16;
-    let nt_c_gu = HIDDEN / 16; // 128
+    let tr_u0 = (moe_inter + i0) / 16;
+    let tr_u1 = (moe_inter + i1) / 16;
+    let nt_c_gu = hidden / 16;
 
     let tc_d0 = i0 / 16;
     let tc_d1 = i1 / 16;
-    let nt_c_dn = MOE_INTER / 16; // 32
-    let nt_r_dn = HIDDEN / 16; // 128
+    let nt_c_dn = moe_inter / 16;
+    let nt_r_dn = hidden / 16;
+
+    let expert_range = if owned {
+        plan.expert_start..plan.expert_end
+    } else {
+        0..n_experts
+    };
 
     let gu_sign_name = format!("L{l}.in.mlp.experts.gate_up");
     let gu_sign_in = DevBuf::from_slice(&read_signs_u32(fq, &gu_sign_name)?, s);
 
+    let n_local = expert_range.len();
     let mut gu_streams = Vec::<u32>::new();
-    let mut gu_word_off = Vec::<i64>::with_capacity(N_EXPERTS);
-    let mut gu_is_t6 = Vec::<u8>::with_capacity(N_EXPERTS);
-    let mut gu_srow = Vec::<u16>::with_capacity(N_EXPERTS * 2 * inter_local);
-    let mut gu_units = Vec::<f32>::with_capacity(N_EXPERTS);
-    let mut gu_out_signs = Vec::<u32>::with_capacity(N_EXPERTS * (2 * inter_local / 32));
+    let mut gu_word_off = Vec::<i64>::with_capacity(n_local);
+    let mut gu_is_t6 = Vec::<u8>::with_capacity(n_local);
+    let mut gu_srow = Vec::<u16>::with_capacity(n_local * 2 * (i1 - i0));
+    let mut gu_units = Vec::<f32>::with_capacity(n_local);
+    let mut gu_out_signs = Vec::<u32>::with_capacity(n_local * (2 * (i1 - i0) / 32));
 
-    let mut down_in_signs = Vec::<u32>::with_capacity(N_EXPERTS * (inter_local / 32));
+    let mut down_in_signs = Vec::<u32>::with_capacity(n_local * ((i1 - i0) / 32));
     let mut down_streams = Vec::<u32>::new();
-    let mut down_word_off = Vec::<i64>::with_capacity(N_EXPERTS);
-    let mut down_is_t6 = Vec::<u8>::with_capacity(N_EXPERTS);
-    let mut down_srow = Vec::<u16>::with_capacity(N_EXPERTS * HIDDEN);
-    let mut down_units = Vec::<f32>::with_capacity(N_EXPERTS);
-    let mut down_out_signs = Vec::<u32>::with_capacity(N_EXPERTS * (HIDDEN / 32));
+    let mut down_word_off = Vec::<i64>::with_capacity(n_local);
+    let mut down_is_t6 = Vec::<u8>::with_capacity(n_local);
+    let mut down_srow = Vec::<u16>::with_capacity(n_local * hidden);
+    let mut down_units = Vec::<f32>::with_capacity(n_local);
+    let mut down_out_signs = Vec::<u32>::with_capacity(n_local * (hidden / 32));
 
-    for e in 0..N_EXPERTS {
-        // gate_up: [1024, 2048] -> row-shard [i0..i1, 512+i0..512+i1]
+    for e in expert_range {
+        // gate_up: [2*moe_inter, hidden] -> row-shard [i0..i1, moe_inter+i0..moe_inter+i1]
         let gu_name = format!("{p}experts.{e}.gate_up");
         let rec = fq.get(&gu_name)?;
         let RecordKind::Packed {
@@ -725,7 +764,7 @@ fn load_moe(
 
         let sr = read_span_u16(fq, *s_row, &gu_name)?;
         gu_srow.extend_from_slice(&sr[i0..i1]);
-        gu_srow.extend_from_slice(&sr[MOE_INTER + i0..MOE_INTER + i1]);
+        gu_srow.extend_from_slice(&sr[moe_inter + i0..moe_inter + i1]);
 
         let os = read_span_u32(
             fq,
@@ -733,9 +772,9 @@ fn load_moe(
             &gu_name,
         )?;
         gu_out_signs.extend_from_slice(&os[i0 / 32..i1 / 32]);
-        gu_out_signs.extend_from_slice(&os[(MOE_INTER + i0) / 32..(MOE_INTER + i1) / 32]);
+        gu_out_signs.extend_from_slice(&os[(moe_inter + i0) / 32..(moe_inter + i1) / 32]);
 
-        // down: [2048, 512] -> col-shard [i0..i1]
+        // down: [hidden, moe_inter] -> col-shard [i0..i1]
         let dn_name = format!("{p}experts.{e}.down");
         let rec = fq.get(&dn_name)?;
         let RecordKind::Packed {
@@ -783,11 +822,22 @@ fn load_moe(
         down_in_signs.extend_from_slice(&sin[i0 / 32..i1 / 32]);
     }
 
-    let sh_local = SHARED_INTER / n_ranks;
-    let sh0 = rank * sh_local;
-    let sh1 = sh0 + sh_local;
+    // Shared expert: split across ranks under IntraExpert; under OwnedExperts it runs on
+    // rank 0 only, so other ranks load nothing for it.
+    let (sh0, sh1) = if owned {
+        if plan.rank == 0 {
+            (0, shared_inter)
+        } else {
+            (0, 0)
+        }
+    } else {
+        let sh_local = shared_inter / plan.tp;
+        (plan.rank * sh_local, plan.rank * sh_local + sh_local)
+    };
     Ok(MoeWeights {
         router: upload_bf16(fq, &format!("{p}gate.weight"), s)?,
+        expert_offset: if owned { plan.expert_start } else { 0 },
+        n_local_experts: n_local,
         gu_sign_in,
         gu_streams: DevBuf::from_slice(&gu_streams, s),
         gu_word_off: DevBuf::from_slice(&gu_word_off, s),
@@ -806,21 +856,21 @@ fn load_moe(
             fq,
             &format!("{p}shared_expert.gate_proj.weight"),
             &[(sh0, sh1)],
-            HIDDEN,
+            hidden,
             s,
         )?,
         shared_up: upload_bf16_rows(
             fq,
             &format!("{p}shared_expert.up_proj.weight"),
             &[(sh0, sh1)],
-            HIDDEN,
+            hidden,
             s,
         )?,
         shared_down: upload_bf16_cols(
             fq,
             &format!("{p}shared_expert.down_proj.weight"),
-            HIDDEN,
-            SHARED_INTER,
+            hidden,
+            shared_inter,
             sh0,
             sh1,
             s,
@@ -829,23 +879,23 @@ fn load_moe(
     })
 }
 
-/// Load all weights for `n_ranks` GPUs (TP=2 requires `n_ranks == 2`).
+/// Load all weights for one rank per GPU. `devs.len()` is the tensor-parallel size.
 pub fn load_all_ranks(
     fq: &Fitq,
+    geom: &QwenGeom,
     devs: &[usize],
 ) -> Result<Vec<(usize, Stream, Qwen4RankWeights)>, String> {
-    let n_ranks = devs.len();
-    if n_ranks != 2 {
-        return Err(format!(
-            "Qwen4 FITQ currently requires TP=2 (2 GPUs), got {n_ranks}"
-        ));
+    let tp = devs.len();
+    if tp == 0 {
+        return Err("no devices for weight loading".into());
     }
 
-    let mut out = Vec::with_capacity(n_ranks);
+    let mut out = Vec::with_capacity(tp);
     for (rank, &dev) in devs.iter().enumerate() {
         hip::set_device(dev);
         let s = hip::stream_create();
-        let w = load_one_rank(fq, rank, n_ranks, s)?;
+        let plan = ShardPlan::new(geom, tp, rank);
+        let w = load_one_rank(fq, geom, &plan, s)?;
         hip::sync(s);
         out.push((dev, s, w));
     }
@@ -854,11 +904,11 @@ pub fn load_all_ranks(
 
 fn load_one_rank(
     fq: &Fitq,
-    rank: usize,
-    n_ranks: usize,
+    geom: &QwenGeom,
+    plan: &ShardPlan,
     s: Stream,
 ) -> Result<Qwen4RankWeights, String> {
-    // Embed tokens (replicated int8row [248320, 2048])
+    // Embed tokens (replicated int8row [vocab, hidden]).
     let emb_rec = fq.get("model.language_model.embed_tokens.weight")?;
     let RecordKind::Int8Row { scale, u8_part } = &emb_rec.kind else {
         return Err("embed_tokens: expected int8row".into());
@@ -870,22 +920,35 @@ fn load_one_rank(
     );
     let embed_scale = DevBuf::from_slice(&read_span_u16(fq, *scale, "embed scale")?, s);
 
-    let mut layers = Vec::with_capacity(N_LAYERS);
-    for l in 0..N_LAYERS {
+    let mut layers = Vec::with_capacity(geom.n_layers);
+    for l in 0..geom.n_layers {
         let lp = format!("model.language_model.layers.{l}.");
-        let ple = if l == PLE_LAYER {
-            Some(load_ple(fq, rank, n_ranks, s)?)
+        let ple = if geom.ple_layer == Some(l) {
+            Some(load_ple(fq, plan.rank, plan.tp, s)?)
         } else {
             None
         };
         let attn_hc = load_hc(fq, &format!("{lp}attn_hyper_connection."), s)?;
-        let attn = if is_qsa_layer(l) {
-            AttnWeights::Qsa(load_qsa(fq, l, rank, n_ranks, s)?)
+        let attn = if geom.is_full_attn(l) {
+            match geom.attn_kind {
+                AttnKind::Qsa { .. } => AttnWeights::Qsa(load_qsa(fq, l, geom, plan, s)?),
+                _ => {
+                    return Err(format!(
+                        "layer {l}: {:#?} attention not supported yet",
+                        geom.attn_kind
+                    ));
+                }
+            }
         } else {
-            AttnWeights::Gdn(load_gdn(fq, l, rank, n_ranks, s)?)
+            AttnWeights::Gdn(load_gdn(fq, l, geom, plan, s)?)
         };
         let mlp_hc = load_hc(fq, &format!("{lp}mlp_hyper_connection."), s)?;
-        let moe = load_moe(fq, l, rank, n_ranks, s)?;
+        let moe = match geom.ffn {
+            FfnKind::Moe { .. } => load_moe(fq, l, geom, plan, s)?,
+            FfnKind::DenseSwiGlu { .. } => {
+                return Err(format!("layer {l}: dense SwiGLU weights not supported yet"));
+            }
+        };
         layers.push(LayerWeights {
             ple,
             attn_hc,
@@ -902,19 +965,16 @@ fn load_one_rank(
         w_up: upload_bf16(fq, &format!("{fhc}input_mix_weight_up.weight"), s)?,
     };
 
-    let vocab_n = VOCAB / n_ranks;
-    let vocab0 = rank * vocab_n;
+    let (vocab0, vocab_n) = plan.vocab_rows();
     let lm_head = load_plain8_rows(
         fq,
         "lm_head.weight",
         &[(vocab0, vocab0 + vocab_n)],
-        HIDDEN,
+        geom.hidden,
         true,
         true,
         s,
     )?;
-
-    let _ = (HC_DIM, HC_RANK, SHARED_INTER);
 
     Ok(Qwen4RankWeights {
         vocab0,
