@@ -231,9 +231,7 @@ pub enum NormScale {
     Plain,
 }
 
-pub const EPS: f32 = 1e-6;
-
-pub fn rms_norm(x: &mut [f32], w: &[f32], group: usize, scale: NormScale) {
+pub fn rms_norm_eps(x: &mut [f32], w: &[f32], group: usize, scale: NormScale, eps: f32) {
     assert!(
         group > 0 && w.len().is_multiple_of(group) && x.len().is_multiple_of(w.len()),
         "rms_norm: {} values, weight {}, group {group}",
@@ -243,7 +241,7 @@ pub fn rms_norm(x: &mut [f32], w: &[f32], group: usize, scale: NormScale) {
     for row in x.chunks_exact_mut(w.len()) {
         for g in row.chunks_exact_mut(group) {
             let var = g.iter().map(|v| v * v).sum::<f32>() / group as f32;
-            let inv = 1.0 / (var + EPS).sqrt();
+            let inv = 1.0 / (var + eps).sqrt();
             g.iter_mut().for_each(|v| *v *= inv);
         }
         for (v, &wv) in row.iter_mut().zip(w) {

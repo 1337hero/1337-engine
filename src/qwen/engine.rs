@@ -13,7 +13,8 @@ use crate::qwen::geom::{
     ShardPlan,
 };
 use crate::qwen::weights::{
-    HcWeights, Plain8Dev, QwenRankWeights, ResidualWeights, load_all_ranks, load_ple_hash_meta_at,
+    HcWeights, PairedProj, Plain8Dev, ProjDev, QwenRankWeights, ResidualWeights, load_all_ranks,
+    load_ple_hash_meta_at,
 };
 use crate::sched::{RowOut, ServeBackend};
 
@@ -421,6 +422,10 @@ impl QwenEngine {
         &self.geom
     }
 
+    pub fn tp(&self) -> usize {
+        self.ranks.len()
+    }
+
     pub fn load_drafter(&mut self, drafter_path: &Path) -> Result<(), String> {
         let dr =
             DFlash2Drafter::load(drafter_path, self.ranks[0].dev, self.ranks[0].s, &self.geom)?;
@@ -616,7 +621,21 @@ impl QwenEngine {
         b: usize,
         quantize: bool,
     ) {
+        Self::run_plain8_strided(r, w, x, y, w.rows, b, quantize);
+    }
+
+    pub(super) fn run_plain8_strided(
+        r: &RankState,
+        w: &Plain8Dev,
+        x: *const f32,
+        y: *mut f32,
+        y_stride: usize,
+        b: usize,
+        quantize: bool,
+    ) {
+        debug_assert!(y_stride >= w.rows);
         let xs = r.xs;
+        // SAFETY: `x`, `y`, `w`, and rank scratch buffers are allocated on `r.dev` for `MAX_BATCH`.
         unsafe {
             if quantize {
                 let sptr = w.sign_in.as_ref().map_or(std::ptr::null(), |b| b.ptr());
@@ -644,17 +663,148 @@ impl QwenEngine {
                     r.xd.ptr(),
                     xs,
                     b_off as i32,
-                    y.add(b_off * w.rows),
+                    y.add(b_off * y_stride),
                     w.rows as i64,
                     w.cols as i32,
                     n as i32,
-                    w.rows as i32,
+                    y_stride as i32,
                 );
                 b_off += n;
             }
             if w.rot_out == 128 {
                 let optr = w.out_signs.as_ref().map_or(std::ptr::null(), |b| b.ptr());
-                hip::fk_had_out128(r.s, y, optr, w.rows as i32, b as i32, w.rows as i32);
+                hip::fk_had_out128(r.s, y, optr, w.rows as i32, b as i32, y_stride as i32);
+            }
+        }
+    }
+
+    pub(super) fn run_proj(
+        r: &RankState,
+        w: &ProjDev,
+        x: *const f32,
+        y: *mut f32,
+        b: usize,
+        quantize: bool,
+    ) {
+        Self::run_proj_strided(r, w, x, y, w.rows(), b, quantize);
+    }
+
+    pub(super) fn run_proj_strided(
+        r: &RankState,
+        w: &ProjDev,
+        x: *const f32,
+        y: *mut f32,
+        y_stride: usize,
+        b: usize,
+        quantize: bool,
+    ) {
+        debug_assert!(y_stride >= w.rows());
+        match w {
+            // SAFETY: `x`, `y`, and `e.w` live on `r.dev` and hold `[b, e.cols]` / `[b, y_stride]`.
+            ProjDev::Exact(e) => unsafe {
+                hip::fk_bf16_gemm(
+                    r.s,
+                    e.w.ptr(),
+                    x,
+                    y,
+                    e.rows as i32,
+                    e.cols as i32,
+                    b as i32,
+                    y_stride as i32,
+                );
+            },
+            ProjDev::Plain8(p) => Self::run_plain8_strided(r, p, x, y, y_stride, b, quantize),
+            ProjDev::Packed(p) => {
+                let xs = r.xs;
+                // SAFETY: `x`, `y`, `p`, and rank scratch buffers live on `r.dev` for `MAX_BATCH`.
+                unsafe {
+                    if quantize {
+                        let sptr = p.sign_in.as_ref().map_or(std::ptr::null(), |b| b.ptr());
+                        hip::fk_had_quant(
+                            r.s,
+                            x,
+                            sptr,
+                            p.cols as i32,
+                            p.rot_in as i32,
+                            b as i32,
+                            r.xq.ptr(),
+                            r.xd.ptr(),
+                            r.xtot.ptr(),
+                            xs,
+                        );
+                    }
+                    let mut b_off = 0usize;
+                    while b_off < b {
+                        let n = (b - b_off).min(16);
+                        hip::fk_packed(
+                            r.s,
+                            i32::from(p.is_t6),
+                            p.streams.ptr(),
+                            p.s_row.ptr(),
+                            p.unit,
+                            r.xq.ptr(),
+                            r.xd.ptr(),
+                            r.xtot.ptr(),
+                            xs,
+                            b_off as i32,
+                            y.add(b_off * y_stride),
+                            p.rows as i64,
+                            p.cols as i32,
+                            n as i32,
+                            y_stride as i32,
+                        );
+                        b_off += n;
+                    }
+                    if p.rot_out == 128 {
+                        let optr = p.out_signs.as_ref().map_or(std::ptr::null(), |b| b.ptr());
+                        hip::fk_had_out128(r.s, y, optr, p.rows as i32, b as i32, y_stride as i32);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn run_paired_proj(
+        r: &RankState,
+        w: &PairedProj,
+        x: *const f32,
+        y: *mut f32,
+        half_rows: usize,
+        b: usize,
+    ) {
+        let stride = 2 * half_rows;
+        match w {
+            PairedProj::Concat(p) => {
+                assert_eq!(
+                    p.rows(),
+                    stride,
+                    "concat proj writes {} rows into a {stride}-row buffer",
+                    p.rows()
+                );
+                Self::run_proj_strided(r, p, x, y, stride, b, true);
+            }
+            PairedProj::Split { first, second } => {
+                // The kernels index `y[row * y_stride + col]`, so a mismatch here
+                // walks into the neighbouring batch row instead of faulting.
+                assert_eq!(
+                    first.rows(),
+                    half_rows,
+                    "split proj first half has {} rows, buffer holds {half_rows}",
+                    first.rows()
+                );
+                assert_eq!(
+                    second.rows(),
+                    half_rows,
+                    "split proj second half has {} rows, buffer holds {half_rows}",
+                    second.rows()
+                );
+                // Both halves share `x`, so the trailing Hadamard transform runs
+                // twice. k_proj and v_proj differ in `rot_out`, so their quantized
+                // inputs differ and the second pass cannot reuse the first.
+                Self::run_proj_strided(r, first, x, y, stride, b, true);
+                // SAFETY: `y` holds `[b, 2 * half_rows]`, so `y.add(half_rows)` is in-bounds for every row.
+                let y_second = unsafe { y.add(half_rows) };
+                Self::run_proj_strided(r, second, x, y_second, stride, b, true);
             }
         }
     }

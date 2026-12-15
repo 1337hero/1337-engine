@@ -2,7 +2,7 @@
 
 use crate::hip;
 use crate::qwen::geom::{FfnKind, GdnGateAct};
-use crate::qwen::weights::{AttnWeights, FfnWeights, ResidualWeights};
+use crate::qwen::weights::{AttnWeights, FfnWeights, Plain8Dev, ProjDev, ResidualWeights};
 
 use super::engine::QwenEngine;
 use super::forward::Tracer;
@@ -16,19 +16,24 @@ impl QwenEngine {
         Ok(tr.finish())
     }
 
-    pub fn microbench_layer0(&mut self) -> Vec<(&'static str, f64)> {
+    /// Layer-0 kernel timings for the HyperConn4 + GDN + MoE model this microbench
+    /// was written against. Other geometries get an error rather than an empty table.
+    pub fn microbench_layer0(&mut self) -> Result<Vec<(&'static str, f64)>, String> {
         let r = &self.ranks[0];
         let lw = &r.w.layers[0];
         let (ResidualWeights::HyperConn(hc), AttnWeights::Gdn(gdn), FfnWeights::Moe(moe)) =
             (&lw.attn_res, &lw.attn, &lw.ffn)
         else {
-            return Vec::new();
+            return Err("microbench only covers HyperConn4 + GDN + MoE layer 0".to_string());
         };
         let FfnKind::Moe {
             n_experts, top_k, ..
         } = self.geom.ffn
         else {
-            return Vec::new();
+            return Err(format!(
+                "microbench needs a MoE FFN, got {:?}",
+                self.geom.ffn
+            ));
         };
         hip::set_device(r.dev);
         let e0 = hip::event_create();
@@ -55,12 +60,27 @@ impl QwenEngine {
             }};
         }
 
-        let down_sin = hc.w_down.sign_in.as_ref().unwrap().ptr();
-        let down_sout = hc.w_down.out_signs.as_ref().unwrap().ptr();
-        let up_sin = hc.w_up.sign_in.as_ref().unwrap().ptr();
-        let up_sout = hc.w_up.out_signs.as_ref().unwrap().ptr();
+        // A Plain8 tensor may legitimately carry no sign table when its rotation is
+        // onesided, so the sign pointers are resolved here instead of unwrapped.
+        let signs = |w: &Plain8Dev, name: &str| -> Result<(*const u32, *const u32), String> {
+            let sin = w
+                .sign_in
+                .as_ref()
+                .ok_or(format!("{name}: no input sign table"))?;
+            let sout = w
+                .out_signs
+                .as_ref()
+                .ok_or(format!("{name}: no output sign table"))?;
+            Ok((sin.ptr(), sout.ptr()))
+        };
+        let (down_sin, down_sout) = signs(&hc.w_down, "hc input_mix_weight_down")?;
+        let (up_sin, up_sout) = signs(&hc.w_up, "hc input_mix_weight_up")?;
         let conv_dim = (2 * gdn.hk_local + gdn.hv_local) * self.geom.gdn_d;
-        let qkvz_rows = gdn.in_proj_qkvz.rows as i32;
+        let ProjDev::Plain8(qkvz) = &gdn.in_proj_qkvz else {
+            return Err("microbench needs a Plain8 gdn in_proj_qkvz".to_string());
+        };
+        let (qkvz_sin, qkvz_sout) = signs(qkvz, "gdn in_proj_qkvz")?;
+        let qkvz_rows = qkvz.rows as i32;
         let ab_stride = (2 * gdn.hv_local) as i32;
         let gu_rows = (2 * moe.inter_local) as i32;
         let inter_local = moe.inter_local as i32;
@@ -145,9 +165,9 @@ impl QwenEngine {
                     hip::fk_had_quant(
                         r.s,
                         r.mixed.ptr(),
-                        gdn.in_proj_qkvz.sign_in.as_ref().unwrap().ptr(),
+                        qkvz_sin,
                         hidden,
-                        gdn.in_proj_qkvz.rot_in as i32,
+                        qkvz.rot_in as i32,
                         1,
                         r.xq.ptr(),
                         r.xd.ptr(),
@@ -160,8 +180,8 @@ impl QwenEngine {
                 unsafe {
                     hip::fk_plain8_tiled(
                         r.s,
-                        gdn.in_proj_qkvz.u8_w.ptr(),
-                        gdn.in_proj_qkvz.s_row.ptr(),
+                        qkvz.u8_w.ptr(),
+                        qkvz.s_row.ptr(),
                         r.xq.ptr(),
                         r.xd.ptr(),
                         xs,
@@ -176,14 +196,7 @@ impl QwenEngine {
             }),
             measure!("gdn had_out128", {
                 unsafe {
-                    hip::fk_had_out128(
-                        r.s,
-                        r.qkv_in.ptr(),
-                        gdn.in_proj_qkvz.out_signs.as_ref().unwrap().ptr(),
-                        qkvz_rows,
-                        1,
-                        qkvz_rows,
-                    );
+                    hip::fk_had_out128(r.s, r.qkv_in.ptr(), qkvz_sout, qkvz_rows, 1, qkvz_rows);
                 }
             }),
             measure!("gdn step", {
@@ -354,6 +367,6 @@ impl QwenEngine {
         }
         hip::event_destroy(e0);
         hip::event_destroy(e1);
-        out
+        Ok(out)
     }
 }
