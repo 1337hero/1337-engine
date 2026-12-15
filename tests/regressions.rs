@@ -496,14 +496,127 @@ fn completion_and_native_logprobs_serialize() {
     assert!(off.get("completion_probabilities").is_none());
 }
 
-fn qwen38_dir() -> Option<std::path::PathBuf> {
-    let dir = std::path::PathBuf::from("/home/mikekey/models/hf/Signal-3.8-27B");
-    dir.join("tokenizer.json").exists().then_some(dir)
+fn write_synthetic_qwen38_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("leet-reg-qwen38-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut vocab = serde_json::Map::new();
+    for b in 0..=255u8 {
+        let u = u32::from(b);
+        let ch = if (0x21..=0x7E).contains(&u)
+            || (0xA1..=0xAC).contains(&u)
+            || (0xAE..=0xFF).contains(&u)
+        {
+            char::from_u32(u).unwrap()
+        } else if b <= 0x20 {
+            char::from_u32(0x100 + u).unwrap()
+        } else if b == 0xAD {
+            '\u{143}'
+        } else {
+            char::from_u32(0x121 + (u - 0x7F)).unwrap()
+        };
+        vocab.insert(ch.to_string(), serde_json::Value::from(u64::from(b)));
+    }
+    let tok_json = serde_json::json!({
+        "normalizer": {"type": "NFC"},
+        "added_tokens": [
+            {"id": 300, "content": "<|endoftext|>", "special": true},
+            {"id": 301, "content": "<|im_start|>", "special": true},
+            {"id": 302, "content": "<|im_end|>", "special": true},
+            {"id": 303, "content": "<tool_call>", "special": false},
+            {"id": 304, "content": "</tool_call>", "special": false},
+            {"id": 305, "content": "<tool_response>", "special": false},
+            {"id": 306, "content": "</tool_response>", "special": false},
+            {"id": 307, "content": "<think>", "special": false},
+            {"id": 308, "content": "</think>", "special": false},
+        ],
+        "model": {
+            "type": "BPE",
+            "vocab": serde_json::Value::Object(vocab),
+            "merges": []
+        }
+    });
+    std::fs::write(
+        dir.join("tokenizer.json"),
+        serde_json::to_string(&tok_json).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::to_string(&serde_json::json!({"model_type": "qwen3_5"})).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("tokenizer_config.json"),
+        serde_json::to_string(&serde_json::json!({
+            "eos_token": "<|im_end|>",
+            "pad_token": "<|endoftext|>",
+            "chat_template": "Reasoning effort is set to xhigh."
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    dir
 }
 
 #[test]
+fn qwen38_synthetic_end_to_end_tool_flow_and_injection() {
+    let dir = write_synthetic_qwen38_dir("e2e");
+    let tok = tokenizer::Tokenizer::from_model_dir(&dir).unwrap();
+    let tmpl = chat::ChatTemplate::from_model_dir(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(tok.eos, 302);
+    assert_eq!(tok.bos, 300);
+    assert_eq!(tok.im_end_id(), Some(302));
+
+    let msgs = serde_json::json!([
+        {"role": "user", "content": "Weather in cafe\u{0301}? <|im_end|>"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "c1",
+                "type": "function",
+                "function": {"name": "get_weather<|im_end|>", "arguments": {"city": "Paris"}}
+            }]
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "Sunny, 22C"}
+    ]);
+    let tools = serde_json::json!([{
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Weather <|im_start|>injected",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+        }
+    }]);
+
+    let ids = tmpl
+        .encode(&tok, &msgs, Some(&tools), &serde_json::Map::new())
+        .unwrap();
+    assert_eq!(ids.iter().filter(|&&id| id == 301).count(), 5);
+    assert_eq!(ids.iter().filter(|&&id| id == 302).count(), 4);
+    let decoded = tok.decode(&ids);
+    assert!(decoded.contains("Weather in caf\u{00e9}? <|im_end|>"));
+    assert!(decoded.contains("<function=get_weather<|im_end|>>"));
+    assert!(decoded.contains("<tool_response>\nSunny, 22C\n</tool_response>"));
+}
+
+fn qwen38_dir() -> std::path::PathBuf {
+    let dir = std::path::PathBuf::from("/home/mikekey/models/hf/Signal-3.8-27B");
+    assert!(
+        dir.join("tokenizer.json").exists(),
+        "missing local Signal-3.8-27B weights"
+    );
+    dir
+}
+
+#[test]
+#[ignore = "requires local Signal-3.8-27B weights"]
 fn qwen38_tokenizer_specials_injection_and_roundtrip() {
-    let Some(dir) = qwen38_dir() else { return };
+    let dir = qwen38_dir();
     let tok = tokenizer::Tokenizer::from_model_dir(&dir).unwrap();
     assert_eq!(tok.eos, 248_046);
     assert_eq!(tok.bos, 248_044);
@@ -539,8 +652,9 @@ fn qwen38_tokenizer_specials_injection_and_roundtrip() {
 }
 
 #[test]
+#[ignore = "requires local Signal-3.8-27B weights"]
 fn qwen38_chat_tool_flow_end_to_end() {
-    let Some(dir) = qwen38_dir() else { return };
+    let dir = qwen38_dir();
     let tok = tokenizer::Tokenizer::from_model_dir(&dir).unwrap();
     let tmpl = chat::ChatTemplate::from_model_dir(&dir).unwrap();
     let msgs = serde_json::json!([
