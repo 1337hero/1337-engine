@@ -1029,6 +1029,292 @@ __global__ void k_fitq_qsa_attn(const float * __restrict__ q_in, const float * _
     *(float4 *) (out + (int64_t) b * hq * 256 + h * 256 + d0 + 4) = o1;
 }
 
+// ===================== Qwen4 QSA sparse indexer =====================
+// Exact checkpoint semantics (modeling_qwen4_exp.py Qwen4ExpTextQSAIndexer):
+//   qk = index_qk_proj(mixed) [B, 640] -> q [B,4,128], k [B,128]
+//   q: zero-centered RMS norm + split-half partial RoPE (rot=64, theta=1e7) at pos0+b
+//   k: groups of 4 tokens -> mean -> zero-centered norm -> RoPE at group start -> fp16 idx_kc[g]
+//   score[b,g] = sum_h relu(dot(q[b,h], idx_kc[g])) / sqrt(128) over complete groups
+//   select top 512 groups (ties: lower group id first) + active tail tokens.
+
+// Indexer q/k prep from the qk GEMM output. Grid: (B, 5), Block: 32 (unit 0..3 = q heads, 4 = k).
+__global__ void k_fitq_qsa_idx_qk(const float * __restrict__ qk_in, const uint16_t * __restrict__ q_nw,
+                                  float * __restrict__ q_out, float * __restrict__ k_out, int pos0, int B) {
+    const int b = blockIdx.x, unit = blockIdx.y, lane = threadIdx.x;
+    if (b >= B) return;
+    const int d0 = lane * 4;
+    float x[4];
+    const float * src = qk_in + (int64_t) b * 640 + unit * 128 + d0;
+    #pragma unroll
+    for (int i = 0; i < 4; i++) x[i] = src[i];
+    if (unit == 4) {  // raw indexer k: norm+rope happen on the group mean in finalize
+        float * dst = k_out + (int64_t) b * 128 + d0;
+        #pragma unroll
+        for (int i = 0; i < 4; i++) dst[i] = x[i];
+        return;
+    }
+    float sq = x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3];
+    sq = fsum_wave(sq);
+    const float inv = rsqrtf(sq * (1.0f / 128.0f) + 1e-6f);
+    #pragma unroll
+    for (int i = 0; i < 4; i++) x[i] *= inv * (1.0f + bf16_to_f32(q_nw[d0 + i]));
+    // Split-half partial RoPE over dims 0..63: pairs (d, d+32) live on lanes l and l^8.
+    // All lanes execute the shuffle (divergence-safe); lanes with d >= 64 discard the result.
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        const int d = d0 + i;
+        const float p = __shfl_xor(x[i], 8, 32);
+        const float inv_f = powf(10000000.0f, -((float) (2 * (d & 31)) / 64.0f));
+        const float ang = (float) (pos0 + b) * inv_f;
+        const float cs = cosf(ang), sn = sinf(ang);
+        const float rot = d < 32 ? x[i] * cs - p * sn : x[i] * cs + p * sn;
+        x[i] = d < 64 ? rot : x[i];
+    }
+    float * dst = q_out + ((int64_t) b * 4 + unit) * 128 + d0;
+    #pragma unroll
+    for (int i = 0; i < 4; i++) dst[i] = x[i];
+}
+
+// Indexer group finalize: accumulate raw k into the 4-slot tail; on a group's 4th token take the
+// mean -> zero-centered norm -> RoPE at the group-start position -> fp16 idx_kc[g], clear tail.
+// When commit == 0 (verify mode), leaves `tail` intact and snapshots post-step tails into
+// `tail_steps[i, 0..4, 0..128]` so `commit_verify(n_accept)` can commit any prefix cleanly.
+// Rows are strictly sequential (positions pos0..pos0+B-1); one block, 128 threads.
+__global__ void k_fitq_qsa_idx_finalize(const float * __restrict__ k_raw, const uint16_t * __restrict__ k_nw,
+                                        float * __restrict__ tail, float * __restrict__ tail_steps,
+                                        _Float16 * __restrict__ kc_out, int pos0, int B, int commit) {
+    const int d = threadIdx.x;
+    __shared__ float stail[4][128];
+    __shared__ float mvals[128];
+    __shared__ float sh[4];
+    #pragma unroll
+    for (int s = 0; s < 4; s++) stail[s][d] = tail[s * 128 + d];
+    __syncthreads();
+    for (int i = 0; i < B; i++) {
+        const int p = pos0 + i;
+        const int slot = p & 3;
+        stail[slot][d] = k_raw[(int64_t) i * 128 + d];
+        if (slot == 3) {
+            const float mean = (stail[0][d] + stail[1][d] + stail[2][d] + stail[3][d]) * 0.25f;
+            float sq = mean * mean;
+            sq = fsum_wave(sq);
+            if ((d & 31) == 0) sh[d >> 5] = sq;
+            __syncthreads();
+            const float inv = rsqrtf((sh[0] + sh[1] + sh[2] + sh[3]) * (1.0f / 128.0f) + 1e-6f);
+            mvals[d] = mean * inv * (1.0f + bf16_to_f32(k_nw[d]));
+            __syncthreads();
+            float y = mvals[d];
+            if (d < 64) {
+                const float inv_f = powf(10000000.0f, -((float) (2 * (d & 31)) / 64.0f));
+                const float ang = (float) (p & ~3) * inv_f;
+                const float cs = cosf(ang), sn = sinf(ang);
+                const float partner = d < 32 ? -mvals[d + 32] : mvals[d - 32];
+                y = mvals[d] * cs + partner * sn;
+            }
+            kc_out[(int64_t) (p >> 2) * 128 + d] = (_Float16) y;
+            #pragma unroll
+            for (int s = 0; s < 4; s++) stail[s][d] = 0.0f;
+        }
+        if (tail_steps != nullptr) {
+            #pragma unroll
+            for (int s = 0; s < 4; s++) tail_steps[((int64_t) i * 4 + s) * 128 + d] = stail[s][d];
+        }
+        __syncthreads();
+    }
+    if (commit) {
+        #pragma unroll
+        for (int s = 0; s < 4; s++) tail[s * 128 + d] = stail[s][d];
+    }
+}
+
+// Indexer group scores: score[b,g] = sum_h relu(dot(q[b,h], kc[g])) / sqrt(128) for complete
+// groups g < (pos0+b+1)/4. Grid: (chunks, B), Block: 256 (4 threads per group, one per q head).
+__global__ void k_fitq_qsa_idx_score(const float * __restrict__ idx_q, const _Float16 * __restrict__ kc,
+                                     float * __restrict__ scores, int pos0, int B, int stride) {
+    const int b = blockIdx.y;
+    const int t = threadIdx.x;
+    const int g = blockIdx.x * 64 + (t >> 2);
+    const int h = t & 3;
+    const int ncand = (pos0 + b + 1) >> 2;
+    const bool active = g < ncand;
+    const int gg = active ? g : 0;
+    const _Float16 * krow = kc + (int64_t) gg * 128;
+    const float * qrow = idx_q + ((int64_t) b * 4 + h) * 128;
+    float dot = 0.0f;
+    for (int i = 0; i < 128; i++) dot += qrow[i] * (float) krow[i];
+    dot = fmaxf(dot, 0.0f);
+    dot += __shfl_xor(dot, 1, 32);
+    dot += __shfl_xor(dot, 2, 32);
+    if (active && (t & 3) == 0) scores[(int64_t) b * stride + g] = dot * (1.0f / sqrtf(128.0f));
+}
+
+// Indexer top-k: per row select the best min(512, ncand) complete groups by score, descending
+// (ties: lower group id first), via tile-bitonic sort + merge into a running top-512 list.
+// Grid: (B), Block: 512.
+__device__ __forceinline__ bool idx_key_better(float va, int ia, float vb, int ib) {
+    return va > vb || (va == vb && ia < ib);
+}
+
+__global__ void k_fitq_qsa_idx_topk(const float * __restrict__ scores, int32_t * __restrict__ sel,
+                                    int32_t * __restrict__ sel_n, int pos0, int B, int stride) {
+    const int b = blockIdx.x, t = threadIdx.x;
+    const int ncand = (pos0 + b + 1) >> 2;
+    const int nsel = ncand < 512 ? ncand : 512;
+    if (t == 0) sel_n[b] = nsel;
+    __shared__ float av[512];
+    __shared__ int ai[512];
+    __shared__ float tv[2048];
+    __shared__ int ti[2048];
+    __shared__ float mv[1024];
+    __shared__ int mi[1024];
+    #pragma unroll
+    for (int i = t; i < 512; i += 512) { av[i] = -1e30f; ai[i] = 0x7fffffff; }
+    __syncthreads();
+    for (int base = 0; base < ncand; base += 2048) {
+        #pragma unroll
+        for (int i = t; i < 2048; i += 512) {
+            const int g = base + i;
+            if (g < ncand) { tv[i] = scores[(int64_t) b * stride + g]; ti[i] = g; }
+            else { tv[i] = -1e30f; ti[i] = 0x7fffffff; }
+        }
+        __syncthreads();
+        // Bitonic sort the tile descending by (score, -group id).
+        for (int k = 2; k <= 2048; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                for (int i = t; i < 2048; i += 512) {
+                    const int ixj = i ^ j;
+                    if (ixj > i) {
+                        const bool up = (i & k) == 0;
+                        const bool sw = up ? !idx_key_better(tv[i], ti[i], tv[ixj], ti[ixj])
+                                           : idx_key_better(tv[i], ti[i], tv[ixj], ti[ixj]);
+                        if (sw) {
+                            const float v = tv[i]; tv[i] = tv[ixj]; tv[ixj] = v;
+                            const int x = ti[i]; ti[i] = ti[ixj]; ti[ixj] = x;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        // Merge: acc (descending) ++ reversed tile head (ascending) = bitonic; one merge pass.
+        #pragma unroll
+        for (int i = t; i < 512; i += 512) {
+            mv[i] = av[i]; mi[i] = ai[i];
+            mv[512 + i] = tv[511 - i]; mi[512 + i] = ti[511 - i];
+        }
+        __syncthreads();
+        for (int j = 512; j > 0; j >>= 1) {
+            for (int i = t; i < 1024; i += 512) {
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    const bool sw = !idx_key_better(mv[i], mi[i], mv[ixj], mi[ixj]);
+                    if (sw) {
+                        const float v = mv[i]; mv[i] = mv[ixj]; mv[ixj] = v;
+                        const int x = mi[i]; mi[i] = mi[ixj]; mi[ixj] = x;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        #pragma unroll
+        for (int i = t; i < 512; i += 512) { av[i] = mv[i]; ai[i] = mi[i]; }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int i = t; i < 512; i += 512) sel[(int64_t) b * 512 + i] = i < nsel ? ai[i] : -1;
+}
+
+// One online-softmax attention step against KV row p (8 dims per lane).
+__device__ __forceinline__ void qsa_attn_step(const _Float16 * __restrict__ krow,
+                                              const _Float16 * __restrict__ vrow, const float * __restrict__ qv,
+                                              float &m, float &l, float * __restrict__ a) {
+    v8h kv, vv;
+    memcpy(&kv, krow, 16);
+    memcpy(&vv, vrow, 16);
+    float dot = qv[0] * (float) kv[0] + qv[1] * (float) kv[1] + qv[2] * (float) kv[2] + qv[3] * (float) kv[3] +
+                qv[4] * (float) kv[4] + qv[5] * (float) kv[5] + qv[6] * (float) kv[6] + qv[7] * (float) kv[7];
+    const float score = fsum_wave(dot);
+    const float m_new = fmaxf(m, score);
+    const float alpha = expf(m - m_new);
+    const float p = expf(score - m_new);
+    #pragma unroll
+    for (int i = 0; i < 8; i++) a[i] = a[i] * alpha + p * (float) vv[i];
+    l = l * alpha + p;
+    m = m_new;
+}
+
+// Split-K sparse QSA attention: attend over the selected groups (4 tokens each) + the active
+// tail group's valid tokens. Grid: (hq, 8 splits, B), Block: 32 (1 wave, 8 dims/lane).
+__global__ void k_fitq_qsa_attn_sparse(const float * __restrict__ q_in, const int32_t * __restrict__ sel,
+                                       const int32_t * __restrict__ sel_n, const _Float16 * __restrict__ kc,
+                                       const _Float16 * __restrict__ vc, float * __restrict__ pm,
+                                       float * __restrict__ pl, float * __restrict__ pacc, int hq, int hkv,
+                                       int pos0, int B) {
+    const int h = blockIdx.x, s = blockIdx.y, b = blockIdx.z, lane = threadIdx.x;
+    if (b >= B) return;
+    const int kh = h / (hq / hkv);
+    const int nsel = sel_n[b];
+    const int chunk = (nsel + 7) / 8;
+    const int g_lo = s * chunk;
+    const int g_hi = g_lo + chunk < nsel ? g_lo + chunk : nsel;
+    const int d0 = lane * 8;
+    const float * qrow = q_in + (int64_t) b * hq * 256 + h * 256 + d0;
+    float qv[8];
+    #pragma unroll
+    for (int i = 0; i < 8; i++) qv[i] = qrow[i] * (1.0f / 16.0f);
+    float m = -1e30f, l = 0.0f, a[8] = {0};
+    const int64_t kv_stride = (int64_t) hkv * 256;
+    for (int gi = g_lo; gi < g_hi; gi++) {
+        const int g = sel[(int64_t) b * 512 + gi];
+        #pragma unroll
+        for (int t = 0; t < 4; t++) {
+            const int64_t p = (int64_t) g * 4 + t;
+            qsa_attn_step(kc + p * kv_stride + kh * 256 + d0, vc + p * kv_stride + kh * 256 + d0, qv, m, l, a);
+        }
+    }
+    if (s == 0) {  // active tail group: tokens [4*cg, pos] (never in idx_kc, always attended)
+        const int cg = (pos0 + b + 1) >> 2;
+        for (int j = 0; j < 3; j++) {
+            const int64_t p = (int64_t) cg * 4 + j;
+            if (p > pos0 + b) break;
+            qsa_attn_step(kc + p * kv_stride + kh * 256 + d0, vc + p * kv_stride + kh * 256 + d0, qv, m, l, a);
+        }
+    }
+    const int64_t sp = (int64_t) b * hq * 8 + h * 8 + s;
+    pm[sp] = m;
+    pl[sp] = l;
+    float * pab = pacc + sp * 256 + d0;
+    #pragma unroll
+    for (int i = 0; i < 8; i++) pab[i] = a[i];
+}
+
+// Merge split-K partials and fuse the sigmoid gate. Grid: (hq, B), Block: 256.
+__global__ void k_fitq_qsa_attn_merge(const float * __restrict__ pm, const float * __restrict__ pl,
+                                      const float * __restrict__ pacc, const float * __restrict__ qg_in,
+                                      float * __restrict__ out, int hq, int B) {
+    const int h = blockIdx.x, b = blockIdx.y, d = threadIdx.x;
+    if (b >= B) return;
+    float M = -1e30f;
+    #pragma unroll
+    for (int s = 0; s < 8; s++) {
+        const int64_t sp = (int64_t) b * hq * 8 + h * 8 + s;
+        if (pl[sp] > 0.0f) M = fmaxf(M, pm[sp]);
+    }
+    float l = 0.0f, acc = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < 8; s++) {
+        const int64_t sp = (int64_t) b * hq * 8 + h * 8 + s;
+        const float ls = pl[sp];
+        if (ls > 0.0f) {
+            const float w = expf(pm[sp] - M);
+            l += ls * w;
+            acc += pacc[sp * 256 + d] * w;
+        }
+    }
+    const float gate = qg_in[(int64_t) b * hq * 512 + h * 512 + 256 + d];
+    out[(int64_t) b * hq * 256 + h * 256 + d] = (l > 0.0f ? acc / l : 0.0f) * sigmoid_f(gate);
+}
+
 // MoE router: fp32 softmax over 256 experts -> parallel wave top-8 -> normalize. Grid: (B), Block: 256.
 __global__ void k_fitq_moe_route(const float * __restrict__ logits, int32_t * __restrict__ tok_idx,
                                  int32_t * __restrict__ exp_ids, float * __restrict__ exp_weights) {
@@ -2570,6 +2856,47 @@ void fk_qsa_attn(hipStream_t s, const float * q_in, const float * qg_in, const v
                  float * out, int hq, int hkv, int pos0, int B) {
     hipLaunchKernelGGL(k_fitq_qsa_attn, dim3((uint32_t) hq, (uint32_t) B), dim3(32), 0, s,
                        q_in, qg_in, (const _Float16 *) kc, (const _Float16 *) vc, out, hq, hkv, pos0);
+}
+
+void fk_qsa_idx_qk(hipStream_t s, const float * qk_in, const uint16_t * q_nw, float * q_out, float * k_out,
+                   int pos0, int B) {
+    hipLaunchKernelGGL(k_fitq_qsa_idx_qk, dim3((uint32_t) B, 5), dim3(32), 0, s, qk_in, q_nw, q_out, k_out,
+                       pos0, B);
+}
+
+void fk_qsa_idx_finalize(hipStream_t s, const float * k_raw, const uint16_t * k_nw, float * tail,
+                         float * tail_steps, void * kc_out, int pos0, int B, int commit) {
+    hipLaunchKernelGGL(k_fitq_qsa_idx_finalize, dim3(1), dim3(128), 0, s, k_raw, k_nw, tail, tail_steps,
+                       (_Float16 *) kc_out, pos0, B, commit);
+}
+
+void fk_qsa_idx_score(hipStream_t s, const float * idx_q, const void * kc, float * scores, int pos0, int B,
+                      int stride) {
+    const int maxg = (pos0 + B) >> 2;
+    if (maxg <= 0) return;
+    const int chunks = (maxg + 63) / 64;
+    hipLaunchKernelGGL(k_fitq_qsa_idx_score, dim3((uint32_t) chunks, (uint32_t) B), dim3(256), 0, s, idx_q,
+                       (const _Float16 *) kc, scores, pos0, B, stride);
+}
+
+void fk_qsa_idx_topk(hipStream_t s, const float * scores, int32_t * sel, int32_t * sel_n, int pos0, int B,
+                     int stride) {
+    hipLaunchKernelGGL(k_fitq_qsa_idx_topk, dim3((uint32_t) B), dim3(512), 0, s, scores, sel, sel_n, pos0, B,
+                       stride);
+}
+
+void fk_qsa_attn_sparse(hipStream_t s, const float * q_in, const int32_t * sel, const int32_t * sel_n,
+                        const void * kc, const void * vc, float * pm, float * pl, float * pacc, int hq,
+                        int hkv, int pos0, int B) {
+    hipLaunchKernelGGL(k_fitq_qsa_attn_sparse, dim3((uint32_t) hq, 8, (uint32_t) B), dim3(32), 0, s, q_in,
+                       sel, sel_n, (const _Float16 *) kc, (const _Float16 *) vc, pm, pl, pacc, hq, hkv, pos0,
+                       B);
+}
+
+void fk_qsa_attn_merge(hipStream_t s, const float * pm, const float * pl, const float * pacc,
+                       const float * qg_in, float * out, int hq, int B) {
+    hipLaunchKernelGGL(k_fitq_qsa_attn_merge, dim3((uint32_t) hq, (uint32_t) B), dim3(256), 0, s, pm, pl,
+                       pacc, qg_in, out, hq, B);
 }
 
 void fk_moe_route(hipStream_t s, const float * logits, int32_t * tok_idx, int32_t * exp_ids,
