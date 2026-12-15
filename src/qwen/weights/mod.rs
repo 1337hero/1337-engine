@@ -6,7 +6,7 @@ pub(super) mod ple;
 
 use moe::load_moe;
 use plain8::{
-    load_plain8_cols, load_plain8_concat_rows, load_plain8_full, load_plain8_rows,
+    load_paired_proj, load_plain8_full, load_proj_cols, load_proj_concat_rows, load_proj_rows,
     upload_bf16_concat_rows,
 };
 use ple::{load_ple, load_ple_host_table};
@@ -15,8 +15,14 @@ use std::sync::Arc;
 
 use crate::fitq::{Fitq, RecordKind, Span, TensorRec};
 use crate::hip::{self, DevBuf, HostMappedBuf, Stream};
+use crate::qwen::PLE_HEADS;
 use crate::qwen::geom::{AttnKind, FfnKind, PlePlacement, QwenGeom, ResidualKind, ShardPlan};
-use crate::qwen::{PLE_HEADS, PLE_LAYER};
+
+pub struct ExactDev {
+    pub w: DevBuf<u16>,
+    pub rows: usize,
+    pub cols: usize,
+}
 
 pub struct Plain8Dev {
     pub u8_w: DevBuf<u8>,
@@ -27,6 +33,43 @@ pub struct Plain8Dev {
     pub cols: usize,
     pub rot_in: usize,
     pub rot_out: usize,
+}
+
+pub struct PackedDev {
+    pub is_t6: bool,
+    pub streams: DevBuf<u32>,
+    pub s_row: DevBuf<u16>,
+    pub unit: f32,
+    pub sign_in: Option<DevBuf<u32>>,
+    pub out_signs: Option<DevBuf<u32>>,
+    pub rows: usize,
+    pub cols: usize,
+    pub rot_in: usize,
+    pub rot_out: usize,
+}
+
+pub enum ProjDev {
+    Exact(ExactDev),
+    Plain8(Plain8Dev),
+    Packed(PackedDev),
+}
+
+impl ProjDev {
+    pub fn rows(&self) -> usize {
+        match self {
+            Self::Exact(w) => w.rows,
+            Self::Plain8(w) => w.rows,
+            Self::Packed(w) => w.rows,
+        }
+    }
+}
+
+pub enum PairedProj {
+    Concat(ProjDev),
+    Split {
+        first: Box<ProjDev>,
+        second: Box<ProjDev>,
+    },
 }
 
 pub struct HcWeights {
@@ -87,13 +130,13 @@ pub struct PleWeights {
 pub struct GdnWeights {
     pub hk_local: usize,
     pub hv_local: usize,
-    pub in_proj_qkvz: Plain8Dev,
+    pub in_proj_qkvz: ProjDev,
     pub in_proj_ab: DevBuf<u16>,
     pub conv1d: DevBuf<u16>,
     pub a_log: DevBuf<u16>,
     pub dt_bias: DevBuf<u16>,
     pub norm_w: DevBuf<u16>,
-    pub out_proj: Plain8Dev,
+    pub out_proj: ProjDev,
 }
 
 pub struct QsaIndexerWeights {
@@ -108,11 +151,11 @@ pub struct FullAttnWeights {
     pub q_head_start: usize,
     pub kv_head_start: usize,
     pub kv_group_size: usize,
-    pub q_proj: Plain8Dev,
-    pub kv_proj: DevBuf<u16>,
+    pub q_proj: ProjDev,
+    pub kv_proj: PairedProj,
     pub q_norm: DevBuf<u16>,
     pub k_norm: DevBuf<u16>,
-    pub o_proj: Plain8Dev,
+    pub o_proj: ProjDev,
     pub indexer: Option<QsaIndexerWeights>,
 }
 
@@ -155,8 +198,8 @@ pub struct MoeWeights {
 
 pub struct DenseSwiGluWeights {
     pub inter_local: usize,
-    pub gate_up: Plain8Dev,
-    pub down: Plain8Dev,
+    pub gate_up: PairedProj,
+    pub down: ProjDev,
 }
 
 pub enum FfnWeights {
@@ -179,17 +222,13 @@ pub struct QwenRankWeights {
     pub embed_scale: DevBuf<u16>,
     pub layers: Vec<LayerWeights>,
     pub final_norm: FinalNormWeights,
-    pub lm_head: Plain8Dev,
+    pub lm_head: ProjDev,
 }
 
 pub struct PleHashMeta {
     pub mult: [i64; 3],
     pub sizes: [i64; PLE_HEADS],
     pub offs: [i64; PLE_HEADS],
-}
-
-pub fn load_ple_hash_meta(fq: &Fitq) -> Result<PleHashMeta, String> {
-    load_ple_hash_meta_at(fq, "model.language_model.", PLE_LAYER)
 }
 
 pub fn load_ple_hash_meta_at(
@@ -451,7 +490,7 @@ fn load_gdn(
     Ok(GdnWeights {
         hk_local,
         hv_local,
-        in_proj_qkvz: load_plain8_concat_rows(
+        in_proj_qkvz: load_proj_concat_rows(
             fq,
             &[(&qkv_name, &qkv_ranges), (&z_name, &z_ranges)],
             geom.hidden,
@@ -473,7 +512,7 @@ fn load_gdn(
         a_log: upload_bf16_rows(fq, &format!("{p}A_log"), &[(vh0, vh1)], 1, s)?,
         dt_bias: upload_bf16_rows(fq, &format!("{p}dt_bias"), &[(vh0, vh1)], 1, s)?,
         norm_w: upload_bf16(fq, &format!("{p}norm.weight"), s)?,
-        out_proj: load_plain8_cols(fq, &format!("{p}out_proj.weight"), v0, v1, true, s)?,
+        out_proj: load_proj_cols(fq, &format!("{p}out_proj.weight"), v0, v1, s)?,
     })
 }
 
@@ -513,24 +552,18 @@ fn load_full_attn(
         q_head_start: plan.hq_start,
         kv_head_start: plan.hkv_start,
         kv_group_size: plan.kv_group_size,
-        q_proj: load_plain8_rows(
+        q_proj: load_proj_rows(
             fq,
             &format!("{p}q_proj.weight"),
             &[(qg0, qg1)],
             geom.hidden,
             true,
-            true,
             s,
         )?,
-        kv_proj: upload_bf16_concat_rows(
-            fq,
-            &[(&k_name, kv0, kv1), (&v_name, kv0, kv1)],
-            geom.hidden,
-            s,
-        )?,
+        kv_proj: load_paired_proj(fq, &k_name, &v_name, kv0, kv1, geom.hidden, s)?,
         q_norm: upload_bf16(fq, &format!("{p}q_norm.weight"), s)?,
         k_norm: upload_bf16(fq, &format!("{p}k_norm.weight"), s)?,
-        o_proj: load_plain8_cols(fq, &format!("{p}o_proj.weight"), o0, o1, true, s)?,
+        o_proj: load_proj_cols(fq, &format!("{p}o_proj.weight"), o0, o1, s)?,
         indexer,
     })
 }
@@ -547,16 +580,10 @@ fn load_dense_swiglu(
     let i1 = plan.dense_inter_end;
     let gate_name = format!("{p}gate_proj.weight");
     let up_name = format!("{p}up_proj.weight");
-    let ranges = [(i0, i1)];
     Ok(DenseSwiGluWeights {
         inter_local: i1 - i0,
-        gate_up: load_plain8_concat_rows(
-            fq,
-            &[(&gate_name, &ranges), (&up_name, &ranges)],
-            geom.hidden,
-            s,
-        )?,
-        down: load_plain8_cols(fq, &format!("{p}down_proj.weight"), i0, i1, true, s)?,
+        gate_up: load_paired_proj(fq, &gate_name, &up_name, i0, i1, geom.hidden, s)?,
+        down: load_proj_cols(fq, &format!("{p}down_proj.weight"), i0, i1, s)?,
     })
 }
 
@@ -712,12 +739,11 @@ fn load_one_rank(
 
     let vocab0 = plan.vocab_start;
     let vocab_n = plan.vocab_len();
-    let lm_head = load_plain8_rows(
+    let lm_head = load_proj_rows(
         fq,
         "lm_head.weight",
         &[(vocab0, vocab0 + vocab_n)],
         geom.hidden,
-        true,
         true,
         s,
     )?;

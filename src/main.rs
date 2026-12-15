@@ -1,4 +1,4 @@
-//! 1337 Engine — FITQ-native inference engine for Qwen4-35B-A3B on ROCm/gfx1201.
+//! 1337 Engine — FITQ-native inference engine for Qwen models on ROCm/gfx1201.
 
 mod api;
 mod chat;
@@ -20,19 +20,20 @@ use std::time::Instant;
 
 fn usage() -> ExitCode {
     eprintln!(
-        "1337 Engine — FITQ-native Qwen4-35B-A3B engine (ROCm/gfx1201)
+        "1337 Engine — FITQ-native Qwen inference engine (ROCm/gfx1201)
 
 usage: 1337-engine <command> <model-dir|model.fitq> [args]
 
   inspect                         container summary (tensor counts, kinds, size)
-  encode   <text|->               tokenize with Qwen4 tiktoken.model
-  render   <text> [--no-think]    render Qwen4 chat prompt and print token ids
+  encode   <text|->               tokenize with model tokenizer
+  render   <text> [--no-think]    render chat prompt and print token ids
   score    <text|->               exact prompt NLL and perplexity
   gen      <prompt> [flags]       greedy generation (auto-loads sibling DFlash2 drafter)
              --n N --ctx N --raw --no-think --draft <dir> --no-draft --tp N --ple-host
   bench                           B=1 / B=8 decode benchmark + per-kernel profile
   qsa-oracle [full|parity] [N] [--out DIR] [--perturb R]
                                   fp32 CPU QSA indexer ground truth (default /tmp/qsa_oracle)
+  parity   <out-dir>              fp32 CPU oracle checkpoints, same layout as dump-oracle
   serve    [flags]                OpenAI / Anthropic / llama-native HTTP server
              --host H --port P --ctx N --alias NAME
              --draft <dir> --draft-n K --no-draft --no-think --tp N --ple-host"
@@ -142,6 +143,7 @@ fn dispatch(cmd: &str, dir: &Path, args: &[String]) -> ExitCode {
         "gen" => gen_cmd(dir, args),
         "bench" => bench_cmd(dir, args),
         "dump-oracle" => dump_oracle_cmd(dir, args),
+        "parity" => parity_cmd(dir, args),
         "qsa-oracle" => qsa_oracle_cmd(dir, args),
         "serve" => serve_cmd(dir, args),
         _ => usage(),
@@ -490,8 +492,13 @@ fn bench_cmd(dir: &Path, args: &[String]) -> ExitCode {
         println!("  {k:22}: {v:6.2} ms ({:5.1}%)", 100.0 * v / tot8);
     }
     println!("\n=== Layer-0 individual kernel microbench (B=1, avg 50x, µs) ===");
-    for (k, us) in eng.microbench_layer0() {
-        println!("  {k:28}: {us:6.2} µs");
+    match eng.microbench_layer0() {
+        Ok(rows) => {
+            for (k, us) in rows {
+                println!("  {k:28}: {us:6.2} µs");
+            }
+        }
+        Err(e) => eprintln!("microbench skipped: {e}"),
     }
     ExitCode::SUCCESS
 }
@@ -563,6 +570,74 @@ fn dump_oracle_cmd(dir: &Path, args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Runs the fp32 CPU oracle on the parity probe prompt and writes its
+/// checkpoints in the same layout `dump-oracle` writes the GPU's, so a mismatch
+/// can be diffed file by file.
+fn parity_cmd(dir: &Path, args: &[String]) -> ExitCode {
+    let Some(out_dir) = args.first() else {
+        eprintln!("usage: parity <model-dir> <out-dir>");
+        return ExitCode::FAILURE;
+    };
+    let tok = match tokenizer::Tokenizer::from_model_dir(dir) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("tokenizer: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let tmpl = match chat::ChatTemplate::from_model_dir(dir) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("chat: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let msgs = serde_json::json!([{"role": "user", "content": "What is the capital of France? Answer in one word."}]);
+    let mut kw = serde_json::Map::new();
+    kw.insert("enable_thinking".into(), serde_json::Value::Bool(false));
+    let ids = match tmpl.encode(&tok, &msgs, None, &kw) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("render: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let out = match oracle::forward_parity(dir, &ids) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("oracle: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let out_p = Path::new(out_dir);
+    if let Err(e) = std::fs::create_dir_all(out_p) {
+        eprintln!("{out_dir}: {e}");
+        return ExitCode::FAILURE;
+    }
+    let write = |name: &str, data: &[f32]| -> Result<(), String> {
+        let bytes: Vec<u8> = data.iter().flat_map(|f| f.to_le_bytes()).collect();
+        std::fs::write(out_p.join(format!("{name}.f32")), bytes)
+            .map_err(|e| format!("{out_dir}/{name}.f32: {e}"))
+    };
+    for (name, data) in &out.checkpoints {
+        if let Err(e) = write(name, data) {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    }
+    if let Err(e) = write("logits_last", &out.logits) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "dumped {} oracle checkpoints, top1={} ({:?})",
+        out.checkpoints.len(),
+        out.top1,
+        tok.decode(&[out.top1])
+    );
+    ExitCode::SUCCESS
+}
+
 fn serve_cmd(dir: &Path, args: &[String]) -> ExitCode {
     let num = |k: &str, d: usize| opt(args, k).and_then(|v| v.parse().ok()).unwrap_or(d);
     let port = num("--port", 8996);
@@ -622,8 +697,11 @@ fn serve_cmd(dir: &Path, args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let default_alias = dir.file_name().and_then(|s| s.to_str()).unwrap_or("qwen");
+    let model_type = eng.geom().model_type.clone();
+    let tp = eng.tp();
     let shared = Arc::new(server::Shared {
-        model: opt(args, "--alias").unwrap_or("qwen4-35b-a3b").to_string(),
+        model: opt(args, "--alias").unwrap_or(default_alias).to_string(),
         tok: tok_http,
         template,
         default_kwargs: think_kwargs(args),
@@ -640,7 +718,7 @@ fn serve_cmd(dir: &Path, args: &[String]) -> ExitCode {
         }
     };
     eprintln!(
-        "listening on http://{host}:{port} (qwen4 fitq tp=2, ctx {ctx}, slots 1, draft {effective_draft})"
+        "listening on http://{host}:{port} ({model_type} fitq tp={tp}, ctx {ctx}, slots 1, draft {effective_draft})"
     );
     std::thread::spawn(move || server::serve(listener, shared));
     sched::Driver::new(
