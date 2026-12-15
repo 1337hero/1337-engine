@@ -17,7 +17,6 @@ pub const EPS: f32 = 1e-6;
 // PLE (Layer 1)
 pub const PLE_LAYER: usize = 1;
 pub const PLE_HEADS: usize = 16;
-pub const PLE_SHARDS: usize = 128;
 pub const PLE_SHARD_ROWS: usize = 1_250_028;
 
 // GDN (30 layers: (l + 1) % 4 != 0)
@@ -31,18 +30,16 @@ pub const QSA_HKV: usize = 2;
 pub const QSA_D: usize = 256;
 
 // QSA sparse indexer (config: indexer_budget=2048, compress_ratio=4, head_dim=128).
-pub const IDX_HEADS: usize = 4; // indexer query heads
-pub const IDX_DIM: usize = 128; // indexer head dim
-pub const IDX_QK_OUT: usize = (IDX_HEADS + 1) * IDX_DIM; // 640 = 4 q heads + 1 k head
-pub const IDX_GROUP: usize = 4; // compress ratio: 4 tokens per group
-pub const IDX_BUDGET: usize = 2048; // token budget -> 512 selected groups + tail
-pub const IDX_NGROUPS: usize = IDX_BUDGET / IDX_GROUP;
+pub const IDX_HEADS: usize = 4;
+pub const IDX_DIM: usize = 128;
+#[cfg(test)]
+pub const IDX_GROUP: usize = 4;
+pub const IDX_BUDGET: usize = 2048;
 
 // MoE (every layer)
 pub const N_EXPERTS: usize = 256;
 pub const TOP_K: usize = 8;
 pub const MOE_INTER: usize = 512;
-pub const SHARED_INTER: usize = 512;
 
 pub fn is_qsa_layer(layer: usize) -> bool {
     (layer + 1).is_multiple_of(4)
