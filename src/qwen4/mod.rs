@@ -1,5 +1,6 @@
 //! Qwen4-35B-A3B FITQ TP=2 inference engine.
 
+pub mod dflash;
 pub mod engine;
 pub mod weights;
 

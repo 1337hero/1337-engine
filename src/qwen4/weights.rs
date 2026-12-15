@@ -52,26 +52,23 @@ pub struct PleWeights {
 pub struct GdnWeights {
     pub hk_local: usize,
     pub hv_local: usize,
-    pub in_proj_qkv: Plain8Dev, // [4096, 2048] local (1024+1024+2048)
-    pub in_proj_z: Plain8Dev,   // [2048, 2048] local (shares sign_in with in_proj_qkv)
-    pub in_proj_a: DevBuf<u16>, // [16, 2048] local BF16
-    pub in_proj_b: DevBuf<u16>, // [16, 2048] local BF16
-    pub conv1d: DevBuf<u16>,    // [4096, 4] local BF16
-    pub a_log: DevBuf<u16>,     // [16] local BF16
-    pub dt_bias: DevBuf<u16>,   // [16] local BF16
-    pub norm_w: DevBuf<u16>,    // [128] BF16 (plain, not zero-centered)
-    pub out_proj: Plain8Dev,    // [2048, 2048] local col-shard
+    pub in_proj_qkvz: Plain8Dev, // [6144, 2048] fused (4096 qkv + 2048 z)
+    pub in_proj_ab: DevBuf<u16>, // [32, 2048] fused BF16 (16 a + 16 b)
+    pub conv1d: DevBuf<u16>,     // [4096, 4] local BF16
+    pub a_log: DevBuf<u16>,      // [16] local BF16
+    pub dt_bias: DevBuf<u16>,    // [16] local BF16
+    pub norm_w: DevBuf<u16>,     // [128] BF16 (plain, not zero-centered)
+    pub out_proj: Plain8Dev,     // [2048, 2048] local col-shard
 }
 
 pub struct QsaWeights {
     pub hq_local: usize,
     pub hkv_local: usize,
-    pub q_proj: Plain8Dev,    // [4096, 2048] local (8 Q heads * 512)
-    pub k_proj: DevBuf<u16>,  // [256, 2048] local BF16
-    pub v_proj: DevBuf<u16>,  // [256, 2048] local BF16
-    pub q_norm: DevBuf<u16>,  // [256] BF16
-    pub k_norm: DevBuf<u16>,  // [256] BF16
-    pub o_proj: Plain8Dev,    // [2048, 2048] local col-shard
+    pub q_proj: Plain8Dev,     // [4096, 2048] local (8 Q heads * 512)
+    pub kv_proj: DevBuf<u16>,  // [512, 2048] fused BF16 (256 k + 256 v)
+    pub q_norm: DevBuf<u16>,   // [256] BF16
+    pub k_norm: DevBuf<u16>,   // [256] BF16
+    pub o_proj: Plain8Dev,     // [2048, 2048] local col-shard
 }
 
 pub enum AttnWeights {
@@ -112,7 +109,6 @@ pub struct LayerWeights {
 }
 
 pub struct Qwen4RankWeights {
-    pub rank: usize,
     pub vocab0: usize,
     pub vocab_n: usize,
     pub embed_u8: DevBuf<u8>,
@@ -204,6 +200,24 @@ fn upload_bf16_rows(
     Ok(DevBuf::from_slice(&out, s))
 }
 
+fn upload_bf16_cols(
+    fq: &Fitq,
+    name: &str,
+    rows: usize,
+    cols: usize,
+    c0: usize,
+    c1: usize,
+    s: Stream,
+) -> Result<DevBuf<u16>, String> {
+    let full = read_exact_bf16(fq, name)?;
+    let sub_c = c1 - c0;
+    let mut out = Vec::with_capacity(rows * sub_c);
+    for r in 0..rows {
+        out.extend_from_slice(&full[r * cols + c0..r * cols + c1]);
+    }
+    Ok(DevBuf::from_slice(&out, s))
+}
+
 fn read_signs_u32(fq: &Fitq, name: &str) -> Result<Vec<u32>, String> {
     let rec = fq.get(name)?;
     let RecordKind::Signs { bits, .. } = &rec.kind else {
@@ -223,10 +237,41 @@ fn read_span_u16(fq: &Fitq, span: Span, ctx: &str) -> Result<Vec<u16>, String> {
     Ok(bytes_to_u16(&raw))
 }
 
-fn load_plain8_full(fq: &Fitq, name: &str, load_sign_in: bool, s: Stream) -> Result<Plain8Dev, String> {
+/// Tile-pack row-major `u8 [rows, cols]` into `[rows/16, cols/32, 32 lanes, 16B]`
+/// for 100% coalesced `uint4` loads in `k_fitq_plain8_tiled`.
+fn pack_plain8_tiled(u8_rm: &[u8], rows: usize, cols: usize) -> Vec<u8> {
+    assert!(rows.is_multiple_of(16) && cols.is_multiple_of(32));
+    let ntr = rows / 16;
+    let nb = cols / 32;
+    let mut out = vec![0u8; rows * cols];
+    for tile in 0..ntr {
+        for blk in 0..nb {
+            let dst_base = (tile * nb + blk) * 512;
+            for lane in 0..32 {
+                let lo = lane & 15;
+                let hi = lane >> 4;
+                let src = (tile * 16 + lo) * cols + blk * 32 + hi * 8;
+                let dst = dst_base + lane * 16;
+                for i in 0..8 {
+                    out[dst + i] = u8_rm[src + i] ^ 0x80;
+                    out[dst + 8 + i] = u8_rm[src + 16 + i] ^ 0x80;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn load_plain8_full(
+    fq: &Fitq,
+    name: &str,
+    load_sign_in: bool,
+    tiled: bool,
+    s: Stream,
+) -> Result<Plain8Dev, String> {
     let rec = fq.get(name)?;
     let (rows, cols) = (rec.shape[0], rec.shape[1]);
-    load_plain8_rows(fq, name, &[(0, rows)], cols, load_sign_in, s)
+    load_plain8_rows(fq, name, &[(0, rows)], cols, load_sign_in, tiled, s)
 }
 
 fn load_plain8_rows(
@@ -235,6 +280,7 @@ fn load_plain8_rows(
     row_ranges: &[(usize, usize)],
     expected_cols: usize,
     load_sign_in: bool,
+    tiled: bool,
     s: Stream,
 ) -> Result<Plain8Dev, String> {
     let rec = fq.get(name)?;
@@ -274,6 +320,12 @@ fn load_plain8_rows(
         }
     }
 
+    let u8_final = if tiled {
+        pack_plain8_tiled(&u8_sub, total_rows, cols)
+    } else {
+        u8_sub
+    };
+
     let sign_in_dev = if load_sign_in {
         match sign_in {
             Some(sn) => Some(DevBuf::from_slice(&read_signs_u32(fq, sn)?, s)),
@@ -284,7 +336,7 @@ fn load_plain8_rows(
     };
 
     Ok(Plain8Dev {
-        u8_w: DevBuf::from_slice(&u8_sub, s),
+        u8_w: DevBuf::from_slice(&u8_final, s),
         s_row: DevBuf::from_slice(&sr_sub, s),
         sign_in: sign_in_dev,
         out_signs: os_sub.map(|v| DevBuf::from_slice(&v, s)),
@@ -300,6 +352,7 @@ fn load_plain8_cols(
     name: &str,
     col0: usize,
     col1: usize,
+    tiled: bool,
     s: Stream,
 ) -> Result<Plain8Dev, String> {
     let rec = fq.get(name)?;
@@ -323,6 +376,11 @@ fn load_plain8_cols(
     for r in 0..rows {
         u8_sub.extend_from_slice(&u8_all[r * cols + col0..r * cols + col1]);
     }
+    let u8_final = if tiled {
+        pack_plain8_tiled(&u8_sub, rows, sub_cols)
+    } else {
+        u8_sub
+    };
     let sr = read_span_u16(fq, *s_row, name)?;
     let os = match out_signs {
         Some(sp) => Some(DevBuf::from_slice(&read_span_u32(fq, *sp, name)?, s)),
@@ -337,7 +395,7 @@ fn load_plain8_cols(
     };
 
     Ok(Plain8Dev {
-        u8_w: DevBuf::from_slice(&u8_sub, s),
+        u8_w: DevBuf::from_slice(&u8_final, s),
         s_row: DevBuf::from_slice(&sr, s),
         sign_in: sign_in_dev,
         out_signs: os,
@@ -351,8 +409,8 @@ fn load_plain8_cols(
 fn load_hc(fq: &Fitq, prefix: &str, s: Stream) -> Result<HcWeights, String> {
     Ok(HcWeights {
         hc_norm: upload_bf16(fq, &format!("{prefix}hc_norm.weight"), s)?,
-        w_down: load_plain8_full(fq, &format!("{prefix}input_mix_weight_down.weight"), true, s)?,
-        w_up: load_plain8_full(fq, &format!("{prefix}input_mix_weight_up.weight"), true, s)?,
+        w_down: load_plain8_full(fq, &format!("{prefix}input_mix_weight_down.weight"), true, false, s)?,
+        w_up: load_plain8_full(fq, &format!("{prefix}input_mix_weight_up.weight"), true, false, s)?,
         w_inject: upload_bf16(fq, &format!("{prefix}block_inject_weight.weight"), s)?,
     })
 }
@@ -402,13 +460,94 @@ fn load_ple(fq: &Fitq, rank: usize, n_ranks: usize, s: Stream) -> Result<PleWeig
         _shard_scales: shard_scales,
         shard_streams_ptrs: DevBuf::from_slice(&stream_ptrs, s),
         shard_scales_ptrs: DevBuf::from_slice(&scale_ptrs, s),
-        key_proj: load_plain8_full(fq, &format!("{p}key_proj.weight"), true, s)?,
-        value_proj: load_plain8_full(fq, &format!("{p}value_proj.weight"), false, s)?,
+        key_proj: load_plain8_full(fq, &format!("{p}key_proj.weight"), true, true, s)?,
+        value_proj: load_plain8_full(fq, &format!("{p}value_proj.weight"), false, true, s)?,
         norm_key: upload_bf16(fq, &format!("{p}norm_key.weight"), s)?,
         norm_query: upload_bf16(fq, &format!("{p}norm_query.weight"), s)?,
         norm_conv: upload_bf16(fq, &format!("{p}norm_conv.weight"), s)?,
         conv1d: upload_bf16(fq, &format!("{p}conv1d.weight"), s)?,
     })
+}
+
+fn load_plain8_concat_rows(
+    fq: &Fitq,
+    specs: &[(&str, &[(usize, usize)])],
+    expected_cols: usize,
+    s: Stream,
+) -> Result<Plain8Dev, String> {
+    let mut u8_sub = Vec::new();
+    let mut sr_sub = Vec::new();
+    let mut os_sub = Vec::new();
+    let mut total_rows = 0usize;
+    let mut sign_in_dev = None;
+    let mut rot_in_v = 0usize;
+    let mut rot_out_v = 0usize;
+
+    for (idx, &(name, ranges)) in specs.iter().enumerate() {
+        let rec = fq.get(name)?;
+        let RecordKind::Plain8 {
+            rot_in,
+            rot_out,
+            sign_in,
+            s_row,
+            u8_part,
+            out_signs,
+        } = &rec.kind
+        else {
+            return Err(format!("{name}: expected plain8"));
+        };
+        let cols = rec.shape[1];
+        if cols != expected_cols {
+            return Err(format!("{name}: cols {cols} != {expected_cols}"));
+        }
+        if idx == 0 {
+            rot_in_v = *rot_in;
+            rot_out_v = *rot_out;
+            if let Some(sn) = sign_in {
+                sign_in_dev = Some(DevBuf::from_slice(&read_signs_u32(fq, sn)?, s));
+            }
+        }
+        let u8_all = fq.read_span(*u8_part).map_err(|e| format!("{name}: {e}"))?;
+        let sr_all = read_span_u16(fq, *s_row, name)?;
+        let os_all = read_span_u32(
+            fq,
+            out_signs.ok_or_else(|| format!("{name}: missing out_signs"))?,
+            name,
+        )?;
+        for &(r0, r1) in ranges {
+            assert!(r0.is_multiple_of(128) && r1.is_multiple_of(128));
+            u8_sub.extend_from_slice(&u8_all[r0 * cols..r1 * cols]);
+            sr_sub.extend_from_slice(&sr_all[r0..r1]);
+            os_sub.extend_from_slice(&os_all[r0 / 32..r1 / 32]);
+            total_rows += r1 - r0;
+        }
+    }
+
+    let u8_tiled = pack_plain8_tiled(&u8_sub, total_rows, expected_cols);
+    Ok(Plain8Dev {
+        u8_w: DevBuf::from_slice(&u8_tiled, s),
+        s_row: DevBuf::from_slice(&sr_sub, s),
+        sign_in: sign_in_dev,
+        out_signs: Some(DevBuf::from_slice(&os_sub, s)),
+        rows: total_rows,
+        cols: expected_cols,
+        rot_in: rot_in_v,
+        rot_out: rot_out_v,
+    })
+}
+
+fn upload_bf16_concat_rows(
+    fq: &Fitq,
+    specs: &[(&str, usize, usize)],
+    cols: usize,
+    s: Stream,
+) -> Result<DevBuf<u16>, String> {
+    let mut out = Vec::new();
+    for &(name, r0, r1) in specs {
+        let full = read_exact_bf16(fq, name)?;
+        out.extend_from_slice(&full[r0 * cols..r1 * cols]);
+    }
+    Ok(DevBuf::from_slice(&out, s))
 }
 
 fn load_gdn(fq: &Fitq, l: usize, rank: usize, n_ranks: usize, s: Stream) -> Result<GdnWeights, String> {
@@ -425,36 +564,36 @@ fn load_gdn(fq: &Fitq, l: usize, rank: usize, n_ranks: usize, s: Stream) -> Resu
         (GDN_HK * GDN_D + k0, GDN_HK * GDN_D + k1),
         (2 * GDN_HK * GDN_D + v0, 2 * GDN_HK * GDN_D + v1),
     ];
+    let z_ranges = [(v0, v1)];
 
     let vh0 = rank * hv_local;
     let vh1 = vh0 + hv_local;
 
+    let qkv_name = format!("{p}in_proj_qkv.weight");
+    let z_name = format!("{p}in_proj_z.weight");
+    let a_name = format!("{p}in_proj_a.weight");
+    let b_name = format!("{p}in_proj_b.weight");
+
     Ok(GdnWeights {
         hk_local,
         hv_local,
-        in_proj_qkv: load_plain8_rows(
+        in_proj_qkvz: load_plain8_concat_rows(
             fq,
-            &format!("{p}in_proj_qkv.weight"),
-            &qkv_ranges,
+            &[(&qkv_name, &qkv_ranges), (&z_name, &z_ranges)],
             HIDDEN,
-            true,
             s,
         )?,
-        in_proj_z: load_plain8_rows(
+        in_proj_ab: upload_bf16_concat_rows(
             fq,
-            &format!("{p}in_proj_z.weight"),
-            &[(v0, v1)],
+            &[(&a_name, vh0, vh1), (&b_name, vh0, vh1)],
             HIDDEN,
-            false,
             s,
         )?,
-        in_proj_a: upload_bf16_rows(fq, &format!("{p}in_proj_a.weight"), &[(vh0, vh1)], HIDDEN, s)?,
-        in_proj_b: upload_bf16_rows(fq, &format!("{p}in_proj_b.weight"), &[(vh0, vh1)], HIDDEN, s)?,
         conv1d: upload_bf16_rows(fq, &format!("{p}conv1d.weight"), &qkv_ranges, 4, s)?,
         a_log: upload_bf16_rows(fq, &format!("{p}A_log"), &[(vh0, vh1)], 1, s)?,
         dt_bias: upload_bf16_rows(fq, &format!("{p}dt_bias"), &[(vh0, vh1)], 1, s)?,
         norm_w: upload_bf16(fq, &format!("{p}norm.weight"), s)?,
-        out_proj: load_plain8_cols(fq, &format!("{p}out_proj.weight"), v0, v1, s)?,
+        out_proj: load_plain8_cols(fq, &format!("{p}out_proj.weight"), v0, v1, true, s)?,
     })
 }
 
@@ -469,6 +608,9 @@ fn load_qsa(fq: &Fitq, l: usize, rank: usize, n_ranks: usize, s: Stream) -> Resu
     let o0 = rank * hq_local * QSA_D;
     let o1 = o0 + hq_local * QSA_D;
 
+    let k_name = format!("{p}k_proj.weight");
+    let v_name = format!("{p}v_proj.weight");
+
     Ok(QsaWeights {
         hq_local,
         hkv_local,
@@ -478,13 +620,18 @@ fn load_qsa(fq: &Fitq, l: usize, rank: usize, n_ranks: usize, s: Stream) -> Resu
             &[(qg0, qg1)],
             HIDDEN,
             true,
+            true,
             s,
         )?,
-        k_proj: upload_bf16_rows(fq, &format!("{p}k_proj.weight"), &[(kv0, kv1)], HIDDEN, s)?,
-        v_proj: upload_bf16_rows(fq, &format!("{p}v_proj.weight"), &[(kv0, kv1)], HIDDEN, s)?,
+        kv_proj: upload_bf16_concat_rows(
+            fq,
+            &[(&k_name, kv0, kv1), (&v_name, kv0, kv1)],
+            HIDDEN,
+            s,
+        )?,
         q_norm: upload_bf16(fq, &format!("{p}q_norm.weight"), s)?,
         k_norm: upload_bf16(fq, &format!("{p}k_norm.weight"), s)?,
-        o_proj: load_plain8_cols(fq, &format!("{p}o_proj.weight"), o0, o1, s)?,
+        o_proj: load_plain8_cols(fq, &format!("{p}o_proj.weight"), o0, o1, true, s)?,
     })
 }
 
@@ -612,6 +759,9 @@ fn load_moe(fq: &Fitq, l: usize, rank: usize, n_ranks: usize, s: Stream) -> Resu
         down_in_signs.extend_from_slice(&sin[i0 / 32..i1 / 32]);
     }
 
+    let sh_local = SHARED_INTER / n_ranks;
+    let sh0 = rank * sh_local;
+    let sh1 = sh0 + sh_local;
     Ok(MoeWeights {
         router: upload_bf16(fq, &format!("{p}gate.weight"), s)?,
         gu_sign_in,
@@ -628,9 +778,9 @@ fn load_moe(fq: &Fitq, l: usize, rank: usize, n_ranks: usize, s: Stream) -> Resu
         down_srow: DevBuf::from_slice(&down_srow, s),
         down_units: DevBuf::from_slice(&down_units, s),
         down_out_signs: DevBuf::from_slice(&down_out_signs, s),
-        shared_gate: upload_bf16(fq, &format!("{p}shared_expert.gate_proj.weight"), s)?,
-        shared_up: upload_bf16(fq, &format!("{p}shared_expert.up_proj.weight"), s)?,
-        shared_down: upload_bf16(fq, &format!("{p}shared_expert.down_proj.weight"), s)?,
+        shared_gate: upload_bf16_rows(fq, &format!("{p}shared_expert.gate_proj.weight"), &[(sh0, sh1)], HIDDEN, s)?,
+        shared_up: upload_bf16_rows(fq, &format!("{p}shared_expert.up_proj.weight"), &[(sh0, sh1)], HIDDEN, s)?,
+        shared_down: upload_bf16_cols(fq, &format!("{p}shared_expert.down_proj.weight"), HIDDEN, SHARED_INTER, sh0, sh1, s)?,
         shared_gate_proj: upload_bf16(fq, &format!("{p}shared_expert_gate.weight"), s)?,
     })
 }
@@ -713,13 +863,13 @@ fn load_one_rank(
         &[(vocab0, vocab0 + vocab_n)],
         HIDDEN,
         true,
+        true,
         s,
     )?;
 
     let _ = (HC_DIM, HC_RANK, SHARED_INTER);
 
     Ok(Qwen4RankWeights {
-        rank,
         vocab0,
         vocab_n,
         embed_u8,

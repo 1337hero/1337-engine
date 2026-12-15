@@ -79,7 +79,10 @@ unsafe extern "C" {
     fn hipStreamCreate(s: *mut Stream) -> c_int;
     fn hipStreamSynchronize(s: Stream) -> c_int;
     fn hipEventCreate(e: *mut Event) -> c_int;
+    fn hipEventDestroy(e: Event) -> c_int;
     fn hipEventRecord(e: Event, s: Stream) -> c_int;
+    fn hipEventSynchronize(e: Event) -> c_int;
+    fn hipEventElapsedTime(ms: *mut f32, start: Event, stop: Event) -> c_int;
     fn hipStreamWaitEvent(s: Stream, e: Event, flags: u32) -> c_int;
     fn hipMemGetInfo(free: *mut usize, total: *mut usize) -> c_int;
     fn hipGetErrorString(e: c_int) -> *const c_char;
@@ -465,6 +468,7 @@ unsafe extern "C" {
         conv_state: *mut f32,
         qkv_out: *mut f32,
         conv_dim: i32,
+        in_stride: i32,
         b: i32,
         state_pos: i32,
         commit: i32,
@@ -473,6 +477,7 @@ unsafe extern "C" {
     pub fn fk_gdn_step(
         s: Stream,
         state: *mut f32,
+        snap_states: *mut f32,
         qkv: *const f32,
         z: *const f32,
         a_in: *const f32,
@@ -483,10 +488,124 @@ unsafe extern "C" {
         out: *mut f32,
         hk: i32,
         hv: i32,
+        z_stride: i32,
+        ab_stride: i32,
         b: i32,
         eps: f32,
         commit: i32,
     );
+    pub fn fk_commit_conv_ring(
+        s: Stream,
+        ring: *mut f32,
+        src: *const f32,
+        dim: i32,
+        src_stride: i32,
+        ring_len: i32,
+        pos0: i32,
+        n_accept: i32,
+    );
+    pub fn fk_df2_cat5(s: Stream, taps: *const f32, tap_stride_rows: i32, out: *mut f32, m: i32);
+    pub fn fk_df2_rms(
+        s: Stream,
+        x: *const f32,
+        gain: *const u16,
+        out: *mut f32,
+        d: i32,
+        rows: i32,
+        eps: f32,
+    );
+    pub fn fk_df2_hnr(
+        s: Stream,
+        x: *mut f32,
+        ld: i32,
+        gain: *const u16,
+        rows: i32,
+        heads: i32,
+        pos0: i32,
+        eps: f32,
+    );
+    pub fn fk_df2_ring_write(s: Stream, src: *const f32, ring: *mut u16, rows: i32, pos0: i32);
+    pub fn fk_df2_embed_block(
+        s: Stream,
+        u8_w: *const u8,
+        scale: *const u16,
+        anchor_id: i32,
+        mask_id: i32,
+        out: *mut f32,
+    );
+    pub fn fk_df2_conv(
+        s: Stream,
+        x: *const f32,
+        cf: *const f32,
+        base: *const u16,
+        side: i32,
+        out: *mut f32,
+        acc: i32,
+    );
+    pub fn fk_df2_attn(
+        s: Stream,
+        q: *const f32,
+        kr: *const u16,
+        vr: *const u16,
+        bk: *const f32,
+        bv: *const f32,
+        o: *mut f32,
+        pos0: i32,
+    );
+    pub fn fk_moe_group(
+        s: Stream,
+        tok_idx: *const i32,
+        exp_ids: *const i32,
+        n_pairs: i32,
+        n_groups: *mut i32,
+        grp_exp: *mut i32,
+        grp_cnt: *mut i32,
+        grp_pairs: *mut i32,
+        grp_toks: *mut i32,
+    );
+    pub fn fk_moe_grouped(
+        s: Stream,
+        all_streams: *const u32,
+        exp_word_off: *const i64,
+        exp_is_t6: *const u8,
+        all_srow: *const u16,
+        exp_units: *const f32,
+        rows: i32,
+        cols: i32,
+        max_groups: i32,
+        n_groups: *const i32,
+        grp_exp: *const i32,
+        grp_cnt: *const i32,
+        grp_pairs: *const i32,
+        grp_toks: *const i32,
+        xq: *const i8,
+        xd: *const f32,
+        xtot: *const f32,
+        xs: i32,
+        y: *mut f32,
+    );
+    pub fn fk_df2_top16(
+        s: Stream,
+        logits: *const f32,
+        rows: i32,
+        n: i32,
+        vocab0: i32,
+        part_i: *mut i32,
+        part_v: *mut f32,
+        cand_out: *mut i32,
+        unary_out: *mut f32,
+    );
+    pub fn fk_df2_selector_score(
+        s: Stream,
+        pred_cb: *const u16,
+        succ_cb: *const u16,
+        cand: *const i32,
+        unary: *const f32,
+        hidden: *const f32,
+        anchor_id: i32,
+        scores: *mut f32,
+    );
+    pub fn fk_df2_walk(s: Stream, scores: *const f32, cand: *const i32, draft_ids: *mut i32);
     #[allow(dead_code)]
     pub fn fk_qsa_prep(
         s: Stream,
@@ -500,6 +619,7 @@ unsafe extern "C" {
         vc: *mut u16,
         hq: i32,
         hkv: i32,
+        kv_stride: i32,
         pos0: i32,
         b: i32,
         eps: f32,
@@ -561,6 +681,105 @@ unsafe extern "C" {
         d: i32,
         b: i32,
     );
+    pub fn fk_hc_norm_quant_inject(
+        s: Stream,
+        x: *const f32,
+        hc_norm_w: *const u16,
+        w_inject: *const u16,
+        sign_in: *const u32,
+        normed: *mut f32,
+        inj_out: *mut f32,
+        xq: *mut i8,
+        xd: *mut f32,
+        xtot: *mut f32,
+        xs: i32,
+        b: i32,
+    );
+    pub fn fk_plain8_sdot4(
+        s: Stream,
+        u8_w: *const u8,
+        s_row: *const u16,
+        xq: *const i8,
+        xd: *const f32,
+        xs: i32,
+        y: *mut f32,
+        m: i32,
+        k: i32,
+        b: i32,
+        y_stride: i32,
+    );
+    pub fn fk_hc_lora_act_quant(
+        s: Stream,
+        lora_in: *const f32,
+        down_out_signs: *const u32,
+        up_in_signs: *const u32,
+        xq: *mut i8,
+        xd: *mut f32,
+        xtot: *mut f32,
+        xs: i32,
+        b: i32,
+    );
+    pub fn fk_hc_up_combine(
+        s: Stream,
+        u8_w: *const u8,
+        s_row: *const u16,
+        out_signs: *const u32,
+        xq: *const i8,
+        xd: *const f32,
+        xs: i32,
+        normed: *const f32,
+        mixed: *mut f32,
+        b: i32,
+    );
+    pub fn fk_shared_gate_up_swiglu(
+        s: Stream,
+        w_gate: *const u16,
+        w_up: *const u16,
+        w_gsc: *const u16,
+        x: *const f32,
+        act: *mut f32,
+        gsc_out: *mut f32,
+        sh_local: i32,
+        k: i32,
+        b: i32,
+    );
+    pub fn fk_shared_down_add(
+        s: Stream,
+        w: *const u16,
+        act: *const f32,
+        gsc: *const f32,
+        own_out: *mut f32,
+        m: i32,
+        k: i32,
+        b: i32,
+    );
+    pub fn fk_plain8_tiled(
+        s: Stream,
+        u8_tiled: *const u8,
+        s_row: *const u16,
+        xq: *const i8,
+        xd: *const f32,
+        xs: i32,
+        b_off: i32,
+        y: *mut f32,
+        rows: i64,
+        cols: i32,
+        n: i32,
+        y_stride: i32,
+    );
+    pub fn fk_xchg_hc_inject(
+        s: Stream,
+        own: *const f32,
+        host_out: *mut f32,
+        my_flags: *mut i64,
+        host_in: *const f32,
+        peer_flags: *const i64,
+        hidden: *mut f32,
+        inj_logits: *const f32,
+        n: i32,
+        seq: i64,
+        err: *mut i32,
+    );
 }
 
 #[track_caller]
@@ -598,9 +817,22 @@ pub fn event_create() -> Event {
     e
 }
 
+pub fn event_destroy(e: Event) {
+    unsafe { ck(hipEventDestroy(e)) };
+}
+
 /// Mark the current tail of stream s for another stream to wait on.
 pub fn event_record(e: Event, s: Stream) {
     unsafe { ck(hipEventRecord(e, s)) }
+}
+
+pub fn event_elapsed_ms(start: Event, stop: Event) -> f32 {
+    let mut ms = 0.0f32;
+    unsafe {
+        ck(hipEventSynchronize(stop));
+        ck(hipEventElapsedTime(&mut ms, start, stop));
+    }
+    ms
 }
 
 /// Make everything queued on `s` from now on wait for the point `e` marks (on any stream).
@@ -750,6 +982,30 @@ impl<T> DevBuf<T> {
 impl<T> Drop for DevBuf<T> {
     fn drop(&mut self) {
         unsafe { hipFree(self.ptr as *mut c_void) };
+    }
+}
+
+pub unsafe fn copy_d2d<T>(dst: *mut T, src: *const T, n: usize, s: Stream) {
+    unsafe {
+        ck(hipMemcpyAsync(
+            dst as *mut c_void,
+            src as *const c_void,
+            n * size_of::<T>(),
+            3, // hipMemcpyDeviceToDevice
+            s,
+        ))
+    }
+}
+
+pub unsafe fn download_ptr<T>(dst: &mut [T], src: *const T, s: Stream) {
+    unsafe {
+        ck(hipMemcpyAsync(
+            dst.as_mut_ptr() as *mut c_void,
+            src as *const c_void,
+            std::mem::size_of_val(dst),
+            2, // hipMemcpyDeviceToHost
+            s,
+        ))
     }
 }
 
