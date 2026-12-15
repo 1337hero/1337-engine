@@ -17,6 +17,14 @@ pub const VOCAB: usize = 248_320;
 pub const EPS: f32 = 1e-6;
 pub const PLE_HEADS: usize = 16;
 
+/// Layers the engine and the CPU oracle both checkpoint, plus the last layer.
+/// Both dump guards read this so the parity comparison cannot silently skip a key.
+pub const PARITY_LAYERS: [usize; 5] = [0, 1, 2, 3, 19];
+
+pub fn is_parity_layer(layer: usize, n_layers: usize) -> bool {
+    PARITY_LAYERS.contains(&layer) || layer + 1 == n_layers
+}
+
 #[cfg(test)]
 pub const N_LAYERS: usize = 40;
 #[cfg(test)]
