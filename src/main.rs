@@ -6,7 +6,7 @@ mod chat;
 mod fitq;
 mod hip;
 mod oracle;
-mod qwen4;
+mod qwen;
 mod sampler;
 mod sched;
 mod server;
@@ -29,13 +29,13 @@ usage: 1337-engine <command> <model-dir|model.fitq> [args]
   render   <text> [--no-think]    render Qwen4 chat prompt and print token ids
   score    <text|->               exact prompt NLL and perplexity
   gen      <prompt> [flags]       greedy generation (auto-loads sibling DFlash2 drafter)
-             --n N --ctx N --raw --no-think --draft <dir> --no-draft
+             --n N --ctx N --raw --no-think --draft <dir> --no-draft --tp N
   bench                           B=1 / B=8 decode benchmark + per-kernel profile
   qsa-oracle [full|parity] [N] [--out DIR] [--perturb R]
                                   fp32 CPU QSA indexer ground truth (default /tmp/qsa_oracle)
   serve    [flags]                OpenAI / Anthropic / llama-native HTTP server
              --host H --port P --ctx N --alias NAME
-             --draft <dir> --draft-n K --no-draft --no-think"
+             --draft <dir> --draft-n K --no-draft --no-think --tp N"
     );
     ExitCode::from(2)
 }
@@ -68,6 +68,11 @@ fn resolve_model_dir(path: &Path) -> Option<PathBuf> {
 
 fn opt<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
     args.windows(2).find(|w| w[0] == key).map(|w| w[1].as_str())
+}
+
+/// Tensor-parallel size from `--tp N` (default 2).
+fn tp_from(args: &[String]) -> usize {
+    opt(args, "--tp").and_then(|v| v.parse().ok()).unwrap_or(2)
 }
 
 fn think_kwargs(args: &[String]) -> serde_json::Map<String, serde_json::Value> {
@@ -103,7 +108,7 @@ fn dispatch(cmd: &str, dir: &Path, args: &[String]) -> ExitCode {
         "render" => render_cmd(dir, args),
         "score" => score_cmd(dir, args),
         "gen" => gen_cmd(dir, args),
-        "bench" => bench_cmd(dir),
+        "bench" => bench_cmd(dir, args),
         "dump-oracle" => dump_oracle_cmd(dir, args),
         "qsa-oracle" => qsa_oracle_cmd(dir, args),
         "serve" => serve_cmd(dir, args),
@@ -245,7 +250,7 @@ fn score_cmd(dir: &Path, args: &[String]) -> ExitCode {
         None => return usage(),
     };
     let ids = tok.encode_segment(&text, true);
-    let mut eng = match qwen4::engine::Qwen4Engine::load(dir, ids.len().max(4096)) {
+    let mut eng = match qwen::engine::Qwen4Engine::load(dir, ids.len().max(4096), tp_from(args)) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("load: {e}");
@@ -296,8 +301,11 @@ fn gen_cmd(dir: &Path, args: &[String]) -> ExitCode {
             }
         }
     };
-    let mut eng = match qwen4::engine::Qwen4Engine::load(dir, max_ctx.max(ids.len() + max_new + 32))
-    {
+    let mut eng = match qwen::engine::Qwen4Engine::load(
+        dir,
+        max_ctx.max(ids.len() + max_new + 32),
+        tp_from(args),
+    ) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("load: {e}");
@@ -388,8 +396,9 @@ fn gen_cmd(dir: &Path, args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn bench_cmd(dir: &Path) -> ExitCode {
-    let mut eng = match qwen4::engine::Qwen4Engine::load(dir, 4096) {
+fn bench_cmd(dir: &Path, args: &[String]) -> ExitCode {
+    let tp = tp_from(args);
+    let mut eng = match qwen::engine::Qwen4Engine::load(dir, 4096, tp) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("load: {e}");
@@ -465,7 +474,7 @@ fn dump_oracle_cmd(dir: &Path, args: &[String]) -> ExitCode {
     let mut kw = serde_json::Map::new();
     kw.insert("enable_thinking".into(), serde_json::Value::Bool(false));
     let ids = tmpl.encode(&tok, &msgs, None, &kw).unwrap();
-    let mut eng = match qwen4::engine::Qwen4Engine::load(dir, 4096) {
+    let mut eng = match qwen::engine::Qwen4Engine::load(dir, 4096, tp_from(args)) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("load: {e}");
@@ -486,13 +495,13 @@ fn dump_oracle_cmd(dir: &Path, args: &[String]) -> ExitCode {
         let bytes: Vec<u8> = vec.iter().flat_map(|f| f.to_le_bytes()).collect();
         std::fs::write(out_p.join(format!("{name}.f32")), bytes).unwrap();
     }
-    let last_logits = &logits[(ids.len() - 1) * qwen4::VOCAB..];
+    let last_logits = &logits[(ids.len() - 1) * qwen::VOCAB..];
     let lbytes: Vec<u8> = last_logits.iter().flat_map(|f| f.to_le_bytes()).collect();
     std::fs::write(out_p.join("logits_last.f32"), lbytes).unwrap();
 
     let mut total_nll = 0.0f64;
     for t in 0..ids.len() - 1 {
-        let row = &logits[t * qwen4::VOCAB..(t + 1) * qwen4::VOCAB];
+        let row = &logits[t * qwen::VOCAB..(t + 1) * qwen::VOCAB];
         let max_l = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let sum_exp: f64 = row.iter().map(|&v| ((v - max_l) as f64).exp()).sum();
         let lp = (row[ids[t + 1] as usize] - max_l) as f64 - sum_exp.ln();
@@ -538,7 +547,7 @@ fn serve_cmd(dir: &Path, args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let mut eng = match qwen4::engine::Qwen4Engine::load(dir, ctx) {
+    let mut eng = match qwen::engine::Qwen4Engine::load(dir, ctx, tp_from(args)) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("load: {e}");
