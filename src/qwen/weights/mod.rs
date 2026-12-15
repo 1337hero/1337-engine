@@ -226,27 +226,26 @@ fn bytes_to_u32(raw: &[u8]) -> Vec<u32> {
         .collect()
 }
 
-/// 2-D shape of a record, or an error when the container disagrees with the geometry.
-pub(super) fn shape2(rec: &TensorRec, name: &str) -> Result<(usize, usize), String> {
-    match rec.shape.as_slice() {
-        [r, c] => Ok((*r, *c)),
-        shape => Err(format!("{name}: expected a 2-D shape, got {shape:?}")),
+/// Row count and flattened column width of a `[rows, cols…]` record. Rank-3 tensors
+/// such as `conv1d.weight` `[channels, 1, k]` flatten to `[channels, k]`; a 1-D
+/// `[rows]` record such as `A_log` reads as `[rows, 1]`.
+fn shape2(rec: &TensorRec, name: &str) -> Result<(usize, usize), String> {
+    match rec.shape.split_first() {
+        Some((rows, rest)) => Ok((*rows, rest.iter().product::<usize>().max(1))),
+        None => Err(format!("{name}: empty shape")),
     }
 }
 
 /// Reject a record whose declared shape cannot supply the rows/cols a shard plan slices.
-pub(super) fn check_2d(
-    rec: &TensorRec,
-    name: &str,
-    need_rows: usize,
-    cols: usize,
-) -> Result<(), String> {
-    match rec.shape.as_slice() {
-        [r, c] if *c == cols && *r >= need_rows => Ok(()),
-        shape => Err(format!(
-            "{name}: shape {shape:?} cannot supply [{need_rows}, {cols}]"
-        )),
+fn check_2d(rec: &TensorRec, name: &str, need_rows: usize, cols: usize) -> Result<(), String> {
+    let (rows, got_cols) = shape2(rec, name)?;
+    if got_cols != cols || rows < need_rows {
+        return Err(format!(
+            "{name}: shape {:?} cannot supply [{need_rows}, {cols}]",
+            rec.shape
+        ));
     }
+    Ok(())
 }
 
 /// Bounds-checked slice so a malformed container returns an error, not a panic.
@@ -757,6 +756,22 @@ mod tests {
         assert!(pack_plain8_tiled(&[0u8; 16 * 30], 16, 30).is_err());
         let ok = pack_plain8_tiled(&[0u8; 16 * 32], 16, 32).unwrap();
         assert_eq!(ok.len(), 16 * 32);
+    }
+
+    #[test]
+    fn rank3_records_flatten_to_rows_and_cols() {
+        let rec = rec_with_shape(&[8192, 1, 4]);
+        check_2d(&rec, "conv1d", 6144, 4).unwrap();
+        assert!(check_2d(&rec, "conv1d", 8193, 4).is_err());
+        assert_eq!(shape2(&rec, "conv1d").unwrap(), (8192, 4));
+    }
+
+    #[test]
+    fn rank1_records_read_as_single_column() {
+        let rec = rec_with_shape(&[32]);
+        assert_eq!(shape2(&rec, "A_log").unwrap(), (32, 1));
+        check_2d(&rec, "A_log", 16, 1).unwrap();
+        assert!(check_2d(&rec, "A_log", 16, 4).is_err());
     }
 
     #[test]
