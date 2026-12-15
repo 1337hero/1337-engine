@@ -15,13 +15,11 @@ use crate::tokenizer::Tokenizer;
 
 use super::internal::{GenRequest, Thinking, logprob_json, openai_error, parse_top_logprobs};
 
-/// Parse a /completion request.
 pub fn parse_completion_request(
     req: &Value,
     tok: &Tokenizer,
     defaults: &SampleParams,
 ) -> Result<GenRequest, String> {
-    // Parse prompt: string, token array, or mixed
     let (prompt_text, prompt_ids) = match req.get("prompt") {
         Some(Value::String(s)) => (s.clone(), None),
         Some(Value::Array(arr)) => {
@@ -33,7 +31,6 @@ pub fn parse_completion_request(
                     .collect::<Result<Vec<_>, _>>()?;
                 (String::new(), Some(ids))
             } else {
-                // Mixed: concatenate strings and decode tokens
                 let mut text = String::new();
                 for item in arr {
                     match item {
@@ -51,7 +48,6 @@ pub fn parse_completion_request(
         _ => return Err("missing prompt".into()),
     };
 
-    // Sampling params (llama-native names)
     let f = |k: &str| req.get(k).and_then(Value::as_f64);
     let u = |k: &str| req.get(k).and_then(Value::as_u64);
     let i = |k: &str| req.get(k).and_then(Value::as_i64);
@@ -69,7 +65,6 @@ pub fn parse_completion_request(
         },
     };
 
-    // Stop sequences
     let stop = match req.get("stop") {
         Some(Value::String(s)) => vec![s.clone()],
         Some(Value::Array(a)) => a
@@ -79,7 +74,6 @@ pub fn parse_completion_request(
         _ => Vec::new(),
     };
 
-    // n_predict maps to max_tokens
     let max_tokens = match i("n_predict") {
         Some(n) if n >= 0 => n as usize,
         Some(-1) | None => usize::MAX,
@@ -111,7 +105,6 @@ pub fn parse_completion_request(
     })
 }
 
-/// Build timings object from Done.
 fn timings(d: &Done) -> Value {
     json!({
         "prompt_n": d.prompt_tokens - d.cached_tokens,
@@ -127,8 +120,7 @@ fn timings(d: &Done) -> Value {
     })
 }
 
-/// Handle non-streaming completion (llama-native format). `n_probs` is whether the request
-/// asked for `completion_probabilities`.
+/// `n_probs` is whether the request asked for `completion_probabilities`.
 pub fn handle_completion_sync(
     rx: Receiver<Event>,
     model: &str,
@@ -145,8 +137,6 @@ pub fn handle_completion_sync(
         match ev {
             Event::Text(t) => {
                 content.push_str(&t);
-                // TODO: return_tokens requires per-token ids from the driver
-                // For now, we re-encode the text (not perfectly accurate for streaming)
             }
             Event::Logprobs(l) => scored.extend(l.iter().map(|lp| logprob_json(lp, tok))),
             Event::Done(d) => done_info = Some(d),
@@ -157,7 +147,8 @@ pub fn handle_completion_sync(
         return openai_error("engine stopped", "server_error", None);
     };
 
-    // Re-encode for tokens if requested (ponytail: imperfect; proper impl needs driver change)
+    // TODO: exact return_tokens needs per-token ids from the driver; re-encoding
+    // the generated text is not perfectly accurate.
     if return_tokens {
         tokens = tok.encode(&content, false);
     }
@@ -185,7 +176,6 @@ pub fn handle_completion_sync(
     resp
 }
 
-/// Handle streaming completion (llama-native format).
 pub fn handle_completion_stream(
     mut conn: TcpStream,
     rx: Receiver<Event>,
@@ -251,7 +241,6 @@ pub fn handle_completion_stream(
     Ok(())
 }
 
-/// Handle /tokenize endpoint.
 pub fn tokenize(req: &Value, tok: &Tokenizer) -> Value {
     let content = req.get("content").and_then(Value::as_str).unwrap_or("");
     let add_special = req
@@ -284,7 +273,6 @@ pub fn tokenize(req: &Value, tok: &Tokenizer) -> Value {
     }
 }
 
-/// Handle /detokenize endpoint.
 pub fn detokenize(req: &Value, tok: &Tokenizer) -> Value {
     let tokens: Vec<u32> = req
         .get("tokens")
@@ -300,7 +288,6 @@ pub fn detokenize(req: &Value, tok: &Tokenizer) -> Value {
     json!({"content": content})
 }
 
-/// Handle /apply-template endpoint.
 pub fn apply_template(
     req: &Value,
     template: &ChatTemplate,
@@ -314,7 +301,6 @@ pub fn apply_template(
     Ok(json!({"prompt": prompt}))
 }
 
-/// Handle /props endpoint.
 pub fn props(model: &str, defaults: &SampleParams, n_slots: usize, ctx_size: usize) -> Value {
     json!({
         "default_generation_settings": {
@@ -330,10 +316,8 @@ pub fn props(model: &str, defaults: &SampleParams, n_slots: usize, ctx_size: usi
     })
 }
 
-/// Handle /slots endpoint (minimal stub showing slot state).
+/// `/slots`: real slot state needs driver cooperation, so every slot reports idle.
 pub fn slots(n_slots: usize) -> Value {
-    // ponytail: real implementation would need driver cooperation to report slot state
-    // This stub returns all slots as idle
     let slots: Vec<Value> = (0..n_slots)
         .map(|i| {
             json!({
@@ -346,7 +330,6 @@ pub fn slots(n_slots: usize) -> Value {
     Value::Array(slots)
 }
 
-/// Handle /health endpoint.
 pub fn health() -> Value {
     json!({"status": "ok"})
 }

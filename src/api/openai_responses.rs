@@ -25,7 +25,6 @@ pub fn parse_request(
     default_kwargs: &Map<String, Value>,
     defaults: &SampleParams,
 ) -> Result<GenRequest, String> {
-    // Reject unsupported features
     if req.get("previous_response_id").is_some() {
         return Err("previous_response_id is not supported; this is a stateless endpoint".into());
     }
@@ -33,10 +32,7 @@ pub fn parse_request(
         return Err("store: true is not supported; responses are not persisted".into());
     }
 
-    // Convert input to messages format
     let messages = convert_input_to_messages(req)?;
-
-    // Convert flat tools to OpenAI format
     let tools = convert_tools(req.get("tools"));
 
     let kwargs = merge_kwargs(default_kwargs, req.get("chat_template_kwargs"));
@@ -47,7 +43,6 @@ pub fn parse_request(
 
     let sampling = extract_sampling(req, defaults);
 
-    // Extract stop from stop_sequences (Responses API name)
     let stop = match req.get("stop_sequences") {
         Some(Value::Array(a)) => a
             .iter()
@@ -82,11 +77,10 @@ pub fn parse_request(
     })
 }
 
-/// Convert Responses API input to messages array.
+/// Responses API `input` (string or item list) as an OpenAI messages array.
 fn convert_input_to_messages(req: &Value) -> Result<Value, String> {
     let mut messages = Vec::new();
 
-    // Add system/instructions if present
     if let Some(instr) = req.get("instructions").and_then(Value::as_str) {
         messages.push(json!({"role": "system", "content": instr}));
     }
@@ -104,7 +98,6 @@ fn convert_input_to_messages(req: &Value) -> Result<Value, String> {
                         messages.push(json!({"role": role, "content": content}));
                     }
                     Some("function_call") => {
-                        // Assistant made a function call
                         let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or("");
                         let name = item.get("name").and_then(Value::as_str).unwrap_or("");
                         let args = item
@@ -121,7 +114,6 @@ fn convert_input_to_messages(req: &Value) -> Result<Value, String> {
                         }));
                     }
                     Some("function_call_output") => {
-                        // Tool result
                         let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or("");
                         let output = item.get("output").and_then(Value::as_str).unwrap_or("");
                         messages.push(json!({
@@ -133,9 +125,7 @@ fn convert_input_to_messages(req: &Value) -> Result<Value, String> {
                     Some("input_image") => {
                         return Err("image input is not supported; this model is text-only".into());
                     }
-                    _ => {
-                        // Skip unknown types
-                    }
+                    _ => {}
                 }
             }
         }
@@ -176,7 +166,7 @@ fn convert_message_content(item: &Value) -> Result<Value, String> {
     Ok(Value::String(String::new()))
 }
 
-/// Convert flat function tools to OpenAI format.
+/// Flat Responses-API function tools in the shape the chat template expects.
 fn convert_tools(tools: Option<&Value>) -> Option<Value> {
     let arr = tools?.as_array()?;
     let converted: Vec<Value> = arr
@@ -205,7 +195,6 @@ fn convert_tools(tools: Option<&Value>) -> Option<Value> {
     }
 }
 
-/// Generate response ID.
 fn gen_id() -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -213,7 +202,6 @@ fn gen_id() -> String {
     format!("resp_{:x}", now)
 }
 
-/// Build usage object.
 fn usage(d: &Done) -> Value {
     json!({
         "input_tokens": d.prompt_tokens,

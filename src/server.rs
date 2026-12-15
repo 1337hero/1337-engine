@@ -90,19 +90,15 @@ fn handle(mut conn: TcpStream, sh: &Shared) -> std::io::Result<()> {
     conn.set_nodelay(true)?;
     let req = parse_request(&mut conn)?;
 
-    // CORS preflight
     if req.method == "OPTIONS" {
         return respond_options(&mut conn);
     }
 
-    // Route the request
     match (req.method.as_str(), req.path.as_str()) {
-        // Health endpoints
         ("GET", "/health" | "/v1/health") => {
             respond_cors(&mut conn, "200 OK", &api::llama_native::health())
         }
 
-        // Model info
         ("GET", "/v1/models" | "/models") => respond_cors(
             &mut conn,
             "200 OK",
@@ -116,29 +112,22 @@ fn handle(mut conn: TcpStream, sh: &Shared) -> std::io::Result<()> {
             }),
         ),
 
-        // OpenAI Chat Completions
         ("POST", "/v1/chat/completions" | "/chat/completions") => {
             handle_chat_completions(conn, sh, &req.body)
         }
 
-        // OpenAI legacy Completions
         ("POST", "/v1/completions" | "/completions") => handle_completions(conn, sh, &req.body),
 
-        // OpenAI Responses API
         ("POST", "/v1/responses") => handle_responses(conn, sh, &req.body),
 
-        // Anthropic Messages
         ("POST", "/v1/messages") => handle_anthropic_messages(conn, sh, &req.body),
 
-        // Anthropic count_tokens
         ("POST", "/v1/messages/count_tokens") => {
             handle_anthropic_count_tokens(&mut conn, sh, &req.body)
         }
 
-        // llama-native /completion
         ("POST", "/completion") => handle_llama_completion(conn, sh, &req.body),
 
-        // llama-native /tokenize
         ("POST", "/tokenize") => match serde_json::from_slice::<Value>(&req.body) {
             Ok(r) => respond_cors(
                 &mut conn,
@@ -152,7 +141,6 @@ fn handle(mut conn: TcpStream, sh: &Shared) -> std::io::Result<()> {
             ),
         },
 
-        // llama-native /detokenize
         ("POST", "/detokenize") => match serde_json::from_slice::<Value>(&req.body) {
             Ok(r) => respond_cors(
                 &mut conn,
@@ -166,7 +154,6 @@ fn handle(mut conn: TcpStream, sh: &Shared) -> std::io::Result<()> {
             ),
         },
 
-        // llama-native /apply-template
         ("POST", "/apply-template") => match serde_json::from_slice::<Value>(&req.body) {
             Ok(r) => {
                 match api::llama_native::apply_template(&r, &sh.template, &sh.default_kwargs) {
@@ -181,19 +168,16 @@ fn handle(mut conn: TcpStream, sh: &Shared) -> std::io::Result<()> {
             ),
         },
 
-        // llama-native /props
         ("GET", "/props") => respond_cors(
             &mut conn,
             "200 OK",
             &api::llama_native::props(&sh.model, &sh.defaults, sh.n_slots, sh.ctx_size),
         ),
 
-        // llama-native /slots
         ("GET", "/slots") => {
             respond_cors(&mut conn, "200 OK", &api::llama_native::slots(sh.n_slots))
         }
 
-        // Image endpoints - return 501 Not Implemented
         ("POST", p) if p.starts_with("/v1/images") => respond_cors(
             &mut conn,
             "501 Not Implemented",
@@ -206,7 +190,6 @@ fn handle(mut conn: TcpStream, sh: &Shared) -> std::io::Result<()> {
             }),
         ),
 
-        // 404 for unknown routes
         _ => respond_cors(&mut conn, "404 Not Found", &openai_err("not found")),
     }
 }
@@ -218,8 +201,6 @@ fn openai_err(msg: &str) -> Value {
 fn anthropic_err(msg: &str) -> Value {
     json!({"type": "error", "error": {"type": "invalid_request_error", "message": msg}})
 }
-
-// --- Request handlers ---
 
 fn handle_chat_completions(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std::io::Result<()> {
     let req: Value = match serde_json::from_slice(body) {
@@ -233,7 +214,6 @@ fn handle_chat_completions(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std
         }
     };
 
-    // Check for image content
     if has_image_content(&req, "messages") {
         return respond_cors(
             &mut conn,
@@ -318,14 +298,12 @@ fn handle_completions(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std::io:
         Err(e) => return respond_cors(&mut conn, "400 Bad Request", &openai_err(&e)),
     };
 
-    // Handle prompt encoding
     let prompt = if let Some(ids) = &gen_req.prompt_ids {
         ids.clone()
     } else {
         sh.tok.encode(&gen_req.prompt_text, true)
     };
 
-    // For echo, we need the decoded prompt text
     let echo_prefix = if gen_req.echo {
         if gen_req.prompt_ids.is_some() {
             sh.tok.decode(&prompt)
@@ -382,7 +360,6 @@ fn handle_responses(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std::io::R
         }
     };
 
-    // Check for image input
     if has_image_in_responses_input(&req) {
         return respond_cors(
             &mut conn,
@@ -459,7 +436,6 @@ fn handle_anthropic_messages(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> s
         }
     };
 
-    // Check for image content
     if has_anthropic_image_content(&req) {
         return respond_cors(
             &mut conn,
@@ -614,8 +590,6 @@ fn handle_llama_completion(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std
         respond_cors(&mut conn, "200 OK", &resp)
     }
 }
-
-// --- Image detection helpers ---
 
 fn has_image_content(req: &Value, key: &str) -> bool {
     if let Some(Value::Array(msgs)) = req.get(key) {

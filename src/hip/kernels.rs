@@ -3,7 +3,6 @@
 use super::Stream;
 
 unsafe extern "C" {
-    // FITQ v1 RDNA4 kernels (kernels/fitq.cpp)
     pub fn fk_had_quant(
         s: Stream,
         x: *const f32,

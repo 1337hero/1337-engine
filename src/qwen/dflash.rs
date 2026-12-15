@@ -401,7 +401,6 @@ impl DFlash2Drafter {
         for i in 0..DF2_LAYERS {
             let l = &self.layers[i];
             unsafe {
-                // Attention block
                 hip::fk_df2_rms(
                     self.s,
                     self.h.ptr(),
@@ -478,7 +477,6 @@ impl DFlash2Drafter {
                     1,
                 );
 
-                // MLP block
                 hip::fk_df2_rms(
                     self.s,
                     self.h.ptr(),

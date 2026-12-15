@@ -15,12 +15,11 @@
 
 use serde_json::{Map, Value, json};
 
-/// A parsed tool call.
 #[derive(Debug, Clone)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,
-    pub arguments: Value, // object with parameter values
+    pub arguments: Value,
 }
 
 /// Incrementally parses tool calls from streamed text.
@@ -31,7 +30,6 @@ pub struct ToolCallParser {
     pending_text: String,
     /// Completed tool calls ready to emit.
     pending_calls: Vec<ToolCall>,
-    /// Are we inside a <tool_call> block?
     in_tool_call: bool,
 }
 
@@ -60,9 +58,7 @@ impl ToolCallParser {
     fn parse_buffer(&mut self, last: bool) {
         loop {
             if !self.in_tool_call {
-                // Look for <tool_call> start
                 if let Some(pos) = self.buf.find("<tool_call>") {
-                    // Everything before is safe text
                     self.pending_text.push_str(&self.buf[..pos]);
                     self.buf.drain(..pos + "<tool_call>".len());
                     self.in_tool_call = true;
@@ -75,7 +71,6 @@ impl ToolCallParser {
                     "<tool_call>".len().saturating_sub(1).min(self.buf.len())
                 };
                 let safe = self.buf.len().saturating_sub(hold);
-                // Ensure we don't split a char
                 let mut safe = safe;
                 while safe > 0 && !self.buf.is_char_boundary(safe) {
                     safe -= 1;
@@ -86,7 +81,6 @@ impl ToolCallParser {
                 }
                 break;
             } else {
-                // Inside a tool_call, look for </tool_call>
                 if let Some(end_pos) = self.buf.find("</tool_call>") {
                     let call_text = self.buf[..end_pos].to_string();
                     if let Some(call) = self.parse_tool_call(&call_text) {
@@ -107,7 +101,6 @@ impl ToolCallParser {
     }
 
     fn parse_tool_call(&mut self, text: &str) -> Option<ToolCall> {
-        // Extract function name from <function=NAME>
         let func_start = text.find("<function=")?;
         let name_start = func_start + "<function=".len();
         let name_end = text[name_start..].find('>')? + name_start;
@@ -117,13 +110,11 @@ impl ToolCallParser {
             return None;
         }
 
-        // Extract parameters
         let mut arguments = Map::new();
         let func_content_start = name_end + 1;
         let func_end = text[func_content_start..].find("</function>")? + func_content_start;
         let func_body = &text[func_content_start..func_end];
 
-        // Parse each <parameter=NAME>VALUE</parameter>
         let mut rest = func_body;
         while let Some(param_start) = rest.find("<parameter=") {
             let after_tag = param_start + "<parameter=".len();
@@ -138,7 +129,6 @@ impl ToolCallParser {
             };
             let value_text = rest[value_start..value_start + end_tag].trim();
 
-            // Try parsing as JSON; if that fails, it's a string
             let value: Value = serde_json::from_str(value_text)
                 .unwrap_or_else(|_| Value::String(value_text.to_string()));
 
@@ -155,11 +145,8 @@ impl ToolCallParser {
             arguments: Value::Object(arguments),
         })
     }
-
-    // ponytail: in_progress() removed - not currently needed, add back when streaming requires it
 }
 
-/// Format tool calls for OpenAI Chat Completions response.
 pub fn tool_calls_to_openai(calls: &[ToolCall]) -> Value {
     let arr: Vec<Value> = calls
         .iter()
@@ -177,7 +164,6 @@ pub fn tool_calls_to_openai(calls: &[ToolCall]) -> Value {
     Value::Array(arr)
 }
 
-/// Format tool calls for Anthropic Messages response (tool_use blocks).
 pub fn tool_calls_to_anthropic(calls: &[ToolCall]) -> Vec<Value> {
     calls
         .iter()
@@ -191,8 +177,6 @@ pub fn tool_calls_to_anthropic(calls: &[ToolCall]) -> Vec<Value> {
         })
         .collect()
 }
-
-// ponytail: tool_calls_to_responses removed - Responses API formats inline, add back if needed
 
 #[cfg(test)]
 mod tests {
