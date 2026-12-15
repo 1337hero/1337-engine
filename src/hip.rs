@@ -11,6 +11,8 @@ const HOST_TO_DEVICE: c_int = 1;
 const DEVICE_TO_HOST: c_int = 2;
 const DEVICE_TO_DEVICE: c_int = 3;
 const DEVICE_MALLOC_FINEGRAINED: u32 = 0x1;
+const HOST_MALLOC_PORTABLE: u32 = 0x1;
+const HOST_MALLOC_MAPPED: u32 = 0x2;
 const HIP_ERROR_PEER_ACCESS_ALREADY_ENABLED: c_int = 704;
 
 pub const P2P_MAX_BLOCKS: usize = 256;
@@ -26,6 +28,13 @@ unsafe extern "C" {
     fn hipMalloc(ptr: *mut *mut c_void, size: usize) -> c_int;
     fn hipExtMallocWithFlags(ptr: *mut *mut c_void, size: usize, flags: u32) -> c_int;
     fn hipFree(ptr: *mut c_void) -> c_int;
+    fn hipHostMalloc(ptr: *mut *mut c_void, size: usize, flags: u32) -> c_int;
+    fn hipHostFree(ptr: *mut c_void) -> c_int;
+    fn hipHostGetDevicePointer(
+        dev_ptr: *mut *mut c_void,
+        host_ptr: *mut c_void,
+        flags: u32,
+    ) -> c_int;
     fn hipMemcpyAsync(
         dst: *mut c_void,
         src: *const c_void,
@@ -155,6 +164,7 @@ unsafe extern "C" {
         tok_idx: *const i32,
         exp_ids: *const i32,
         n_pairs: i32,
+        n_local_experts: i32,
         n_groups: *mut i32,
         grp_exp: *mut i32,
         grp_cnt: *mut i32,
@@ -187,9 +197,10 @@ unsafe extern "C" {
         u8_w: *const u8,
         scale: *const u16,
         tokens: *const i32,
-        h4: *mut f32,
+        out: *mut f32,
         d: i32,
         b: i32,
+        n_streams: i32,
     );
     pub fn fk_bf16_gemm(
         s: Stream,
@@ -207,15 +218,28 @@ unsafe extern "C" {
         w: *const u16,
         normed: *mut f32,
         scaled: *mut f32,
+        h: i32,
         b: i32,
         eps: f32,
     );
+    pub fn fk_rmsnorm(
+        s: Stream,
+        x: *const f32,
+        w: *const u16,
+        out: *mut f32,
+        h: i32,
+        b: i32,
+        eps: f32,
+        zero_centered: i32,
+    );
+    pub fn fk_swiglu_split(s: Stream, gu: *const f32, out: *mut f32, inter: i32, b: i32);
     pub fn fk_silu_inplace(s: Stream, x: *mut f32, n: i32);
     pub fn fk_hc_mix_combine(
         s: Stream,
         mix_logits: *const f32,
         normed: *const f32,
         mixed: *mut f32,
+        h: i32,
         b: i32,
     );
     pub fn fk_hc_norm_quant_inject(
@@ -230,7 +254,10 @@ unsafe extern "C" {
         xd: *mut f32,
         xtot: *mut f32,
         xs: i32,
+        h: i32,
+        rot_in: i32,
         b: i32,
+        eps: f32,
     );
     pub fn fk_hc_lora_act_quant(
         s: Stream,
@@ -241,6 +268,9 @@ unsafe extern "C" {
         xd: *mut f32,
         xtot: *mut f32,
         xs: i32,
+        hc_rank: i32,
+        down_rot_out: i32,
+        up_rot_in: i32,
         b: i32,
     );
     pub fn fk_hc_up_combine(
@@ -253,6 +283,8 @@ unsafe extern "C" {
         xs: i32,
         normed: *const f32,
         mixed: *mut f32,
+        h: i32,
+        hc_rank: i32,
         b: i32,
     );
     pub fn fk_p2p_allreduce(
@@ -302,6 +334,7 @@ unsafe extern "C" {
         shard_base: i32,
         n_local_shards: i32,
         shard_rows: i32,
+        ple_heads: i32,
         unit: f32,
         b: i32,
     );
@@ -315,6 +348,7 @@ unsafe extern "C" {
         n_conv: *const u16,
         gated_val: *mut f32,
         gv_norm: *mut f32,
+        h: i32,
         b: i32,
         eps: f32,
     );
@@ -325,6 +359,7 @@ unsafe extern "C" {
         conv_w: *const u16,
         conv_state: *mut f32,
         hidden: *mut f32,
+        hc_dim: i32,
         b: i32,
         state_pos: i32,
         commit: i32,
@@ -360,6 +395,7 @@ unsafe extern "C" {
         b: i32,
         eps: f32,
         commit: i32,
+        gate_is_silu: i32,
     );
     pub fn fk_commit_conv_ring(
         s: Stream,
@@ -385,6 +421,8 @@ unsafe extern "C" {
         hkv: i32,
         kv_stride: i32,
         pos0: i32,
+        rotary_dim: i32,
+        rope_theta: f32,
         b: i32,
         eps: f32,
         commit: i32,
@@ -398,6 +436,9 @@ unsafe extern "C" {
         out: *mut f32,
         hq: i32,
         hkv: i32,
+        q_head_start: i32,
+        kv_head_start: i32,
+        kv_group_size: i32,
         pos0: i32,
         b: i32,
     );
@@ -451,6 +492,9 @@ unsafe extern "C" {
         pacc: *mut f32,
         hq: i32,
         hkv: i32,
+        q_head_start: i32,
+        kv_head_start: i32,
+        kv_group_size: i32,
         pos0: i32,
         b: i32,
     );
@@ -471,6 +515,10 @@ unsafe extern "C" {
         exp_ids: *mut i32,
         exp_weights: *mut f32,
         b: i32,
+        n_experts: i32,
+        top_k: i32,
+        expert_start: i32,
+        expert_end: i32,
     );
     pub fn fk_moe_swiglu_had_quant(
         s: Stream,
@@ -483,6 +531,8 @@ unsafe extern "C" {
         xtot: *mut f32,
         xs: i32,
         n_pairs: i32,
+        inter_local: i32,
+        down_rot_in: i32,
     );
     pub fn fk_moe_down_unrot_reduce(
         s: Stream,
@@ -491,6 +541,8 @@ unsafe extern "C" {
         exp_ids: *const i32,
         exp_weights: *const f32,
         mlp_out: *mut f32,
+        hidden: i32,
+        top_k: i32,
         b: i32,
     );
     pub fn fk_shared_swiglu(s: Stream, gate: *const f32, up: *const f32, act: *mut f32, n: i32);
@@ -957,6 +1009,63 @@ pub unsafe fn upload_raw(dst: *mut u8, src: *const u8, bytes: usize, s: Stream) 
 ///
 /// # Safety
 /// Both pointers must cover `bytes` valid memory until `s` completes.
+pub struct HostMappedBuf<T: DeviceScalar> {
+    ptr: *mut T,
+}
+
+impl<T: DeviceScalar> HostMappedBuf<T> {
+    pub fn from_slice(src: &[T]) -> Result<Self, String> {
+        let len = src.len();
+        let bytes = len
+            .checked_mul(size_of::<T>())
+            .ok_or("HostMappedBuf byte size overflow")?;
+        if bytes == 0 {
+            return Ok(Self {
+                ptr: ptr::null_mut(),
+            });
+        }
+        let mut raw = ptr::null_mut();
+        // SAFETY: raw is a valid out-pointer; flags request portable device-mapped pinned host memory.
+        let rc =
+            unsafe { hipHostMalloc(&mut raw, bytes, HOST_MALLOC_PORTABLE | HOST_MALLOC_MAPPED) };
+        if rc != 0 {
+            return Err(format!("hipHostMalloc({bytes}) failed with rc={rc}"));
+        }
+        let ptr = raw as *mut T;
+        // SAFETY: ptr is freshly allocated for `len` elements of `T: Copy` and non-overlapping with `src`.
+        unsafe { ptr::copy_nonoverlapping(src.as_ptr(), ptr, len) };
+        Ok(Self { ptr })
+    }
+
+    pub fn dev_ptr(&self) -> Result<*const T, String> {
+        if self.ptr.is_null() {
+            return Ok(ptr::null());
+        }
+        let mut dp = ptr::null_mut();
+        // SAFETY: self.ptr was allocated by hipHostMalloc with HOST_MALLOC_MAPPED and remains live.
+        let rc = unsafe { hipHostGetDevicePointer(&mut dp, self.ptr as *mut c_void, 0) };
+        if rc != 0 {
+            return Err(format!("hipHostGetDevicePointer failed with rc={rc}"));
+        }
+        Ok(dp as *const T)
+    }
+}
+
+impl<T: DeviceScalar> Drop for HostMappedBuf<T> {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            // SAFETY: self.ptr came from hipHostMalloc and is freed once in Drop.
+            let _ = unsafe { hipHostFree(self.ptr as *mut c_void) };
+        }
+    }
+}
+
+// SAFETY: HostMappedBuf owns an immutable pinned host allocation created with
+// hipHostMallocPortable | hipHostMallocMapped; sharing read-only device pointers across
+// ranks/threads never mutates the underlying memory.
+unsafe impl<T: DeviceScalar> Send for HostMappedBuf<T> {}
+unsafe impl<T: DeviceScalar> Sync for HostMappedBuf<T> {}
+
 #[allow(dead_code)]
 pub unsafe fn download_raw(dst: *mut u8, src: *const u8, bytes: usize, s: Stream) {
     unsafe {
@@ -1316,6 +1425,295 @@ mod tests {
             unsafe { err.download(&mut got_err, s) };
             sync(s);
             assert_eq!(got_err[0], 0, "error flag should clear after reset");
+        }
+        // SAFETY: `s` was synced above and all device allocations using it have dropped.
+        unsafe { stream_destroy(s) };
+    }
+
+    fn f32_to_bf16(v: f32) -> u16 {
+        (v.to_bits() >> 16) as u16
+    }
+
+    fn bf16_to_f32(u: u16) -> f32 {
+        f32::from_bits((u as u32) << 16)
+    }
+
+    #[test]
+    fn unpinned_kernels_match_cpu_reference() {
+        let n_dev = init();
+        if n_dev == 0 {
+            return;
+        }
+        set_device(0);
+        let s = stream_create();
+        {
+            // 1. fk_rmsnorm (H=5120, zero-centered and plain)
+            let h = 5120usize;
+            let b = 2usize;
+            let eps = 1e-6f32;
+            let hx: Vec<f32> = (0..b * h).map(|i| test_pattern(0, 1, i)).collect();
+            let hw: Vec<u16> = (0..h)
+                .map(|i| f32_to_bf16(test_pattern(1, 2, i) * 0.5))
+                .collect();
+            let dx = DevBuf::from_slice(&hx, s);
+            let dw = DevBuf::from_slice(&hw, s);
+            let dout = DevBuf::<f32>::new(b * h);
+            for zc in [0i32, 1] {
+                // SAFETY: device buffers match (b, h) dimensions on device 0 until `sync(s)`.
+                unsafe {
+                    fk_rmsnorm(
+                        s,
+                        dx.ptr(),
+                        dw.ptr(),
+                        dout.ptr(),
+                        h as i32,
+                        b as i32,
+                        eps,
+                        zc,
+                    )
+                };
+                let mut got = vec![0.0f32; b * h];
+                // SAFETY: `got` stays live until `sync(s)`.
+                unsafe { dout.download(&mut got, s) };
+                sync(s);
+                let bias = if zc != 0 { 1.0f32 } else { 0.0f32 };
+                for row in 0..b {
+                    let slice = &hx[row * h..(row + 1) * h];
+                    let ms = slice.iter().map(|v| v * v).sum::<f32>() / h as f32;
+                    let rs = 1.0f32 / (ms + eps).sqrt();
+                    for i in 0..h {
+                        let exp = slice[i] * rs * (bias + bf16_to_f32(hw[i]));
+                        assert!(
+                            (got[row * h + i] - exp).abs() < 1e-4,
+                            "rmsnorm zc={zc} row={row} i={i}: got {} exp {exp}",
+                            got[row * h + i]
+                        );
+                    }
+                }
+            }
+
+            // 2. fk_swiglu_split (inter=5888, B=2)
+            let inter = 5888usize;
+            let hgu: Vec<f32> = (0..b * 2 * inter).map(|i| test_pattern(2, 3, i)).collect();
+            let dgu = DevBuf::from_slice(&hgu, s);
+            let dact = DevBuf::<f32>::new(b * inter);
+            // SAFETY: dgu is [b, 2*inter], dact is [b, inter] on device 0.
+            unsafe { fk_swiglu_split(s, dgu.ptr(), dact.ptr(), inter as i32, b as i32) };
+            let mut got_act = vec![0.0f32; b * inter];
+            // SAFETY: `got_act` stays live until `sync(s)`.
+            unsafe { dact.download(&mut got_act, s) };
+            sync(s);
+            for row in 0..b {
+                for i in 0..inter {
+                    let g = hgu[row * 2 * inter + i];
+                    let u = hgu[row * 2 * inter + inter + i];
+                    let exp = (g / (1.0 + (-g).exp())) * u;
+                    assert!((got_act[row * inter + i] - exp).abs() < 1e-5);
+                }
+            }
+
+            // 3. fk_moe_route (512 experts, top-10, OwnedExperts [171..342))
+            let n_exp = 512usize;
+            let top_k = 10usize;
+            let hlog: Vec<f32> = (0..b * n_exp)
+                .map(|i| test_pattern(0, 7, i) * 3.0)
+                .collect();
+            let dlog = DevBuf::from_slice(&hlog, s);
+            let dtok = DevBuf::<i32>::new(b * top_k);
+            let dids = DevBuf::<i32>::new(b * top_k);
+            let dwts = DevBuf::<f32>::new(b * top_k);
+            // SAFETY: output buffers hold b * top_k elements on device 0.
+            unsafe {
+                fk_moe_route(
+                    s,
+                    dlog.ptr(),
+                    dtok.ptr(),
+                    dids.ptr(),
+                    dwts.ptr(),
+                    b as i32,
+                    n_exp as i32,
+                    top_k as i32,
+                    171,
+                    342,
+                );
+            }
+            let mut got_ids = vec![0i32; b * top_k];
+            let mut got_wts = vec![0.0f32; b * top_k];
+            // SAFETY: host vecs stay live until `sync(s)`.
+            unsafe {
+                dids.download(&mut got_ids, s);
+                dwts.download(&mut got_wts, s);
+            }
+            sync(s);
+            for row in 0..b {
+                let slice = &hlog[row * n_exp..(row + 1) * n_exp];
+                let mx = slice.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let exps: Vec<f32> = slice.iter().map(|&v| (v - mx).exp()).collect();
+                let sm: f32 = exps.iter().sum();
+                let mut probs: Vec<(f32, usize)> =
+                    exps.iter().enumerate().map(|(i, &e)| (e / sm, i)).collect();
+                probs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                let wsum: f32 = probs[..top_k].iter().map(|p| p.0).sum();
+                for k in 0..top_k {
+                    let (p, gid) = probs[k];
+                    if (171..342).contains(&gid) {
+                        assert_eq!(got_ids[row * top_k + k], (gid - 171) as i32);
+                        assert!((got_wts[row * top_k + k] - p / wsum).abs() < 1e-5);
+                    } else {
+                        assert_eq!(got_ids[row * top_k + k], -1);
+                        assert_eq!(got_wts[row * top_k + k], 0.0);
+                    }
+                }
+            }
+
+            // 4. fk_hc_norm_quant_inject general path (H=2560, rot_in=128)
+            let hf = 2560usize;
+            let hc_dim = 4 * hf;
+            let h_in: Vec<f32> = (0..hc_dim).map(|i| test_pattern(1, 5, i)).collect();
+            let h_nw: Vec<u16> = (0..hc_dim)
+                .map(|i| f32_to_bf16(0.1 * test_pattern(0, 2, i)))
+                .collect();
+            let h_wi: Vec<u16> = (0..4 * hc_dim)
+                .map(|i| f32_to_bf16(0.05 * test_pattern(2, 4, i)))
+                .collect();
+            let dh = DevBuf::from_slice(&h_in, s);
+            let dnw = DevBuf::from_slice(&h_nw, s);
+            let dwi = DevBuf::from_slice(&h_wi, s);
+            let dnormed = DevBuf::<f32>::new(hc_dim);
+            let dinj = DevBuf::<f32>::new(4);
+            let dxq = DevBuf::<i8>::new(hc_dim);
+            let dxd = DevBuf::<f32>::new(hc_dim / 32);
+            let dxtot = DevBuf::<f32>::new(1);
+            // SAFETY: all HC buffers are sized for H=2560, B=1, xs=1 on device 0.
+            unsafe {
+                fk_hc_norm_quant_inject(
+                    s,
+                    dh.ptr(),
+                    dnw.ptr(),
+                    dwi.ptr(),
+                    ptr::null(),
+                    dnormed.ptr(),
+                    dinj.ptr(),
+                    dxq.ptr(),
+                    dxd.ptr(),
+                    dxtot.ptr(),
+                    1,
+                    hf as i32,
+                    128,
+                    1,
+                    eps,
+                );
+            }
+            let mut got_normed = vec![0.0f32; hc_dim];
+            let mut got_inj = vec![0.0f32; 4];
+            // SAFETY: host vecs stay live until `sync(s)`.
+            unsafe {
+                dnormed.download(&mut got_normed, s);
+                dinj.download(&mut got_inj, s);
+            }
+            sync(s);
+            let mut ref_normed = vec![0.0f32; hc_dim];
+            for st in 0..4 {
+                let off = st * hf;
+                let ms = h_in[off..off + hf].iter().map(|v| v * v).sum::<f32>() / hf as f32;
+                let rs = 1.0 / (ms + eps).sqrt();
+                for i in 0..hf {
+                    ref_normed[off + i] = h_in[off + i] * rs * (1.0 + bf16_to_f32(h_nw[off + i]));
+                    assert!((got_normed[off + i] - ref_normed[off + i]).abs() < 1e-4);
+                }
+            }
+            for st in 0..4 {
+                let exp_inj: f32 = (0..hc_dim)
+                    .map(|g| ref_normed[g] * 0.25 * bf16_to_f32(h_wi[st * hc_dim + g]))
+                    .sum();
+                assert!((got_inj[st] - exp_inj).abs() < 2e-3);
+            }
+
+            // 5. fk_gdn_step (v_per_k=3: hk=6, hv=18) with both sigmoid and silu gates
+            let hk = 6usize;
+            let hv = 18usize;
+            let conv_dim = (2 * hk + hv) * 128;
+            let z_stride = hv * 128;
+            let ab_stride = 2 * hv;
+            let qkv_h: Vec<f32> = (0..conv_dim).map(|i| 0.1 * test_pattern(0, 9, i)).collect();
+            let z_h: Vec<f32> = (0..z_stride).map(|i| test_pattern(1, 9, i)).collect();
+            let ab_h: Vec<f32> = (0..ab_stride)
+                .map(|i| 0.2 * test_pattern(2, 9, i))
+                .collect();
+            let alog_h = vec![f32_to_bf16(-1.0); hv];
+            let dtb_h = vec![f32_to_bf16(0.0); hv];
+            let gnw_h = vec![f32_to_bf16(1.0); 128];
+            let dqkv = DevBuf::from_slice(&qkv_h, s);
+            let dz = DevBuf::from_slice(&z_h, s);
+            let dab = DevBuf::from_slice(&ab_h, s);
+            let dalog = DevBuf::from_slice(&alog_h, s);
+            let ddtb = DevBuf::from_slice(&dtb_h, s);
+            let dgnw = DevBuf::from_slice(&gnw_h, s);
+            let dstate = DevBuf::<f32>::zeroed(hv * 128 * 128, s);
+            let gout_sig = DevBuf::<f32>::new(hv * 128);
+            let gout_silu = DevBuf::<f32>::new(hv * 128);
+            // SAFETY: all GDN buffers match hk=6, hv=18, B=1 on device 0; commit=0 leaves state zeroed.
+            unsafe {
+                fk_gdn_step(
+                    s,
+                    dstate.ptr(),
+                    ptr::null_mut(),
+                    dqkv.ptr(),
+                    dz.ptr(),
+                    dab.ptr(),
+                    dab.ptr().add(hv),
+                    dalog.ptr(),
+                    ddtb.ptr(),
+                    dgnw.ptr(),
+                    gout_sig.ptr(),
+                    hk as i32,
+                    hv as i32,
+                    z_stride as i32,
+                    ab_stride as i32,
+                    1,
+                    eps,
+                    0,
+                    0,
+                );
+                fk_gdn_step(
+                    s,
+                    dstate.ptr(),
+                    ptr::null_mut(),
+                    dqkv.ptr(),
+                    dz.ptr(),
+                    dab.ptr(),
+                    dab.ptr().add(hv),
+                    dalog.ptr(),
+                    ddtb.ptr(),
+                    dgnw.ptr(),
+                    gout_silu.ptr(),
+                    hk as i32,
+                    hv as i32,
+                    z_stride as i32,
+                    ab_stride as i32,
+                    1,
+                    eps,
+                    0,
+                    1,
+                );
+            }
+            let mut o_sig = vec![0.0f32; hv * 128];
+            let mut o_silu = vec![0.0f32; hv * 128];
+            // SAFETY: host vecs stay live until `sync(s)`.
+            unsafe {
+                gout_sig.download(&mut o_sig, s);
+                gout_silu.download(&mut o_silu, s);
+            }
+            sync(s);
+            // silu(z) = z * sigmoid(z), so o_silu[i] == z_h[i] * o_sig[i] for every element!
+            for i in 0..hv * 128 {
+                assert!(
+                    (o_silu[i] - z_h[i] * o_sig[i]).abs() < 1e-4,
+                    "gdn silu vs sigmoid mismatch at {i}: {} vs {}",
+                    o_silu[i],
+                    z_h[i] * o_sig[i]
+                );
+            }
         }
         // SAFETY: `s` was synced above and all device allocations using it have dropped.
         unsafe { stream_destroy(s) };
