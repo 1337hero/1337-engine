@@ -5,6 +5,7 @@ mod chat;
 #[allow(dead_code)]
 mod fitq;
 mod hip;
+mod oracle;
 mod qwen4;
 mod sampler;
 mod sched;
@@ -30,6 +31,8 @@ usage: 1337-engine <command> <model-dir|model.fitq> [args]
   gen      <prompt> [flags]       greedy generation (auto-loads sibling DFlash2 drafter)
              --n N --ctx N --raw --no-think --draft <dir> --no-draft
   bench                           B=1 / B=8 decode benchmark + per-kernel profile
+  qsa-oracle [full|parity] [N] [--out DIR] [--perturb R]
+                                  fp32 CPU QSA indexer ground truth (default /tmp/qsa_oracle)
   serve    [flags]                OpenAI / Anthropic / llama-native HTTP server
              --host H --port P --ctx N --alias NAME
              --draft <dir> --draft-n K --no-draft --no-think"
@@ -102,6 +105,7 @@ fn dispatch(cmd: &str, dir: &Path, args: &[String]) -> ExitCode {
         "gen" => gen_cmd(dir, args),
         "bench" => bench_cmd(dir),
         "dump-oracle" => dump_oracle_cmd(dir, args),
+        "qsa-oracle" => qsa_oracle_cmd(dir, args),
         "serve" => serve_cmd(dir, args),
         _ => usage(),
     }
@@ -589,4 +593,47 @@ fn serve_cmd(dir: &Path, args: &[String]) -> ExitCode {
     )
     .run(rx);
     ExitCode::SUCCESS
+}
+
+fn report(result: Result<(), String>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn qsa_oracle_cmd(dir: &Path, args: &[String]) -> ExitCode {
+    report(parse_qsa_options(args).and_then(|opts| oracle::run_qsa(dir, &opts)))
+}
+
+fn parse_qsa_options(args: &[String]) -> Result<oracle::QsaOptions, String> {
+    let mut positional = Vec::new();
+    let mut rest = args.iter();
+    while let Some(a) = rest.next() {
+        if a.starts_with("--") {
+            rest.next();
+        } else {
+            positional.push(a.as_str());
+        }
+    }
+    let mode: oracle::QsaMode = positional.first().copied().unwrap_or("full").parse()?;
+    let n_tokens = match positional.get(1) {
+        Some(n) => n.parse().map_err(|e| format!("token count {n:?}: {e}"))?,
+        None => mode.default_tokens(),
+    };
+    let perturb = opt(args, "--perturb")
+        .map(|p| {
+            p.parse::<f32>()
+                .map_err(|e| format!("--perturb {p:?}: {e}"))
+        })
+        .transpose()?;
+    Ok(oracle::QsaOptions {
+        mode,
+        n_tokens,
+        out: PathBuf::from(opt(args, "--out").unwrap_or("/tmp/qsa_oracle")),
+        perturb,
+    })
 }

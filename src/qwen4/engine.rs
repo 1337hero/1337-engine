@@ -2659,24 +2659,27 @@ mod tests {
     }
 
     fn read_f32_le(path: &str) -> Vec<f32> {
-        let b = std::fs::read(path)
-            .unwrap_or_else(|e| panic!("read {path}: {e} — run /tmp/qwen4_qsa_oracle.py first"));
+        let b = std::fs::read(path).unwrap_or_else(|e| {
+            panic!("read {path}: {e} — run `1337-engine qsa-oracle <model-dir> full 6000` first")
+        });
         b.chunks_exact(4)
             .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
             .collect()
     }
 
     fn read_i32_le(path: &str) -> Vec<i32> {
-        let b = std::fs::read(path)
-            .unwrap_or_else(|e| panic!("read {path}: {e} — run /tmp/qwen4_qsa_oracle.py first"));
+        let b = std::fs::read(path).unwrap_or_else(|e| {
+            panic!("read {path}: {e} — run `1337-engine qsa-oracle <model-dir> full 6000` first")
+        });
         b.chunks_exact(4)
             .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
             .collect()
     }
 
     fn read_u16_le(path: &str) -> Vec<u16> {
-        let b = std::fs::read(path)
-            .unwrap_or_else(|e| panic!("read {path}: {e} — run /tmp/qwen4_qsa_oracle.py first"));
+        let b = std::fs::read(path).unwrap_or_else(|e| {
+            panic!("read {path}: {e} — run `1337-engine qsa-oracle <model-dir> full 6000` first")
+        });
         b.chunks_exact(2)
             .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
             .collect()
@@ -2704,7 +2707,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires 2x ROCm GPUs, Qwen4-35B-A3B-FITQ checkpoint, and /tmp/qsa_oracle dumps from tools/qwen4_qsa_oracle.py full 6000"]
+    #[ignore = "requires 2x ROCm GPUs, Qwen4-35B-A3B-FITQ checkpoint, and /tmp/qsa_oracle dumps from `1337-engine qsa-oracle <model-dir> full 6000`"]
     fn qwen4_qsa_indexer_oracle_match() {
         let dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
         let meta: serde_json::Value =
