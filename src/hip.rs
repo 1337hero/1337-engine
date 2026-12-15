@@ -421,10 +421,6 @@ unsafe extern "C" {
         b: i32,
         stride: i32,
     );
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "C FFI binding to HIP split-K sparse attention kernel"
-    )]
     pub fn fk_qsa_attn_sparse(
         s: Stream,
         q_in: *const f32,
