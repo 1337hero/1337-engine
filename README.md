@@ -82,4 +82,4 @@ cargo test --release --bin 1337-engine qwen4_dflash2_lossless_greedy_parity -- -
 cargo test --release --bin 1337-engine qwen4_qsa -- --ignored --nocapture
 ```
 
-The QSA oracle test reads dumps from `/tmp/qsa_oracle`, regenerated with `tools/qwen4_qsa_oracle.py full 6000` (see its docstring for the fitq venv, `QSA_OUT` and `QSA_PERTURB`).
+The QSA oracle test reads dumps from `/tmp/qsa_oracle`, regenerated on the CPU with `1337-engine qsa-oracle <model-dir> full 6000` (flags: `parity [N]`, `--out DIR`, `--perturb R`). It is an fp32 reference written from the transformers `qwen4_exp` code and shares only the FITQ decoder with the engine.
