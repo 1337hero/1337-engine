@@ -1,6 +1,3 @@
-//! fp32 CPU QSA indexer oracle for Qwen4-35B-A3B-FITQ: runs a long prompt across the
-//! indexer budget and writes the sidecar files `qwen4_qsa_indexer_oracle_match` reads.
-
 mod forward;
 mod math;
 
@@ -15,11 +12,11 @@ use serde_json::{Value, json};
 
 use crate::chat::ChatTemplate;
 use crate::fitq::Fitq;
-use crate::qwen4::{IDX_DIM, N_LAYERS, VOCAB, is_qsa_layer};
+use crate::qwen4::{IDX_BUDGET, IDX_DIM, N_LAYERS, VOCAB, is_qsa_layer};
 use crate::tokenizer::Tokenizer;
 
-use forward::{IDX_BUDGET, IDX_BUDGET_GROUPS, IDX_GROUP, Perturb, Tap, forward};
-use math::{Mat, argsort_desc, f32_to_f16_bits, linear};
+use forward::{IDX_BUDGET_GROUPS, IDX_GROUP, Perturb, Tap, forward};
+use math::{Mat, argsort_desc, f32_to_f16_rne_bits, linear};
 
 const QSA_DETAIL_LAYER: usize = 3;
 const PARITY_DECODE_STEPS: usize = 20;
@@ -42,7 +39,6 @@ tokens end. Benchmarks record prompt throughput and token latency separately, ho
 sampling temperature and seed fixed across arms, and compare builds only under an agreed \
 protocol so that measured differences reflect real kernel changes. ";
 
-/// A named output file: little-endian raw values, the extension names the type.
 enum Blob {
     F32(Vec<f32>),
     F16(Vec<u16>),
@@ -97,7 +93,6 @@ fn chat_ids(tok: &Tokenizer, content: &str) -> Result<Vec<u32>, String> {
     ChatTemplate::qwen4().encode(tok, &msgs, None, &kwargs)
 }
 
-/// First `n_tokens` of the chat prompt holding `QSA_BODY` repeated just often enough.
 fn qsa_prompt_ids(tok: &Tokenizer, n_tokens: usize) -> Result<Vec<u32>, String> {
     let per = chat_ids(tok, QSA_BODY)?.len().max(1);
     let mut reps = n_tokens / per + 1;
@@ -111,9 +106,8 @@ fn qsa_prompt_ids(tok: &Tokenizer, n_tokens: usize) -> Result<Vec<u32>, String> 
     }
 }
 
-/// LM-head logits of the given rows of the final mix, `[rows, VOCAB]`.
 fn lm_head(fq: &Fitq, final_mix: &Mat, first_row: usize) -> Result<Mat, String> {
-    let (_, w) = fq.decode_f32("lm_head.weight")?;
+    let w = fq.decode_unrotated_f32("lm_head.weight")?;
     let w = Mat::from_vec(VOCAB, final_mix.cols, w).map_err(|e| format!("lm_head.weight: {e}"))?;
     Ok(linear(&final_mix.tail_rows(first_row), &w))
 }
@@ -122,7 +116,10 @@ fn top_n(logits: &[f32]) -> Vec<(u32, f32)> {
     argsort_desc(logits)
         .into_iter()
         .take(TOP_N)
-        .map(|i| (i as u32, logits[i]))
+        .map(|i| {
+            let id = u32::try_from(i).expect("vocab index exceeds u32::MAX");
+            (id, logits[i])
+        })
         .collect()
 }
 
@@ -135,8 +132,9 @@ fn open(dir: &Path) -> Result<(Fitq, Tokenizer), String> {
 fn check_len(ids: &[u32], min: usize) -> Result<(), String> {
     if ids.len() < min || i32::try_from(ids.len()).is_err() {
         return Err(format!(
-            "prompt has {} tokens, need {min}..=i32::MAX",
-            ids.len()
+            "prompt has {} tokens, need {min}..={}",
+            ids.len(),
+            i32::MAX
         ));
     }
     Ok(())
@@ -144,9 +142,7 @@ fn check_len(ids: &[u32], min: usize) -> Result<(), String> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QsaMode {
-    /// One long prompt; dumps the final position.
     Full,
-    /// A prefill of `n - 20` tokens then 20 decode positions, run as one forward.
     Parity,
 }
 
@@ -155,6 +151,13 @@ impl QsaMode {
         match self {
             QsaMode::Full => 6000,
             QsaMode::Parity => 4110,
+        }
+    }
+
+    pub fn min_tokens(self) -> usize {
+        match self {
+            QsaMode::Full => 1,
+            QsaMode::Parity => PARITY_DECODE_STEPS + 1,
         }
     }
 }
@@ -180,6 +183,7 @@ impl fmt::Display for QsaMode {
     }
 }
 
+#[derive(Debug, PartialEq)]
 pub struct QsaOptions {
     pub mode: QsaMode,
     pub n_tokens: usize,
@@ -187,17 +191,15 @@ pub struct QsaOptions {
     pub perturb: Option<f32>,
 }
 
-/// QSA indexer ground truth over a long prompt: per-QSA-layer selections, compressed
-/// keys and post-attention hiddens at the last position, plus layer-3 detail and logits.
+fn group_id_to_i32(g: u32) -> i32 {
+    i32::try_from(g).expect("group index exceeds i32::MAX")
+}
+
 pub fn run_qsa(dir: &Path, opts: &QsaOptions) -> Result<(), String> {
     let start = Instant::now();
     let (fq, tok) = open(dir)?;
     let ids = qsa_prompt_ids(&tok, opts.n_tokens)?;
-    let min_tokens = match opts.mode {
-        QsaMode::Full => 1,
-        QsaMode::Parity => PARITY_DECODE_STEPS + 1,
-    };
-    check_len(&ids, min_tokens)?;
+    check_len(&ids, opts.mode.min_tokens())?;
     let t_len = ids.len();
     let parity_pos0 = t_len.saturating_sub(PARITY_DECODE_STEPS);
     println!("mode={} tokens={t_len}", opts.mode);
@@ -211,10 +213,15 @@ pub fn run_qsa(dir: &Path, opts: &QsaOptions) -> Result<(), String> {
         Tap::Indexer { layer, sel } => {
             let last = &sel.groups[t_len - 1];
             println!("layer {layer}: last-pos selected groups={}", last.len());
-            let mut row: Vec<i32> = last.iter().map(|&g| g as i32).collect();
+            let mut row: Vec<i32> = last.iter().copied().map(group_id_to_i32).collect();
             row.resize(IDX_BUDGET_GROUPS, -1);
             dumps.put(format!("layer{layer}_topk_groups_last"), Blob::I32(row));
-            let kc: Vec<u16> = sel.kc.data.iter().map(|&v| f32_to_f16_bits(v)).collect();
+            let kc: Vec<u16> = sel
+                .kc
+                .data
+                .iter()
+                .map(|&v| f32_to_f16_rne_bits(v))
+                .collect();
             println!("layer {layer} idx_kc shape (1, {}, {IDX_DIM})", sel.kc.rows);
             if layer == QSA_DETAIL_LAYER {
                 let topk: Vec<i32> = (0..t_len).flat_map(|t| sel.token_row(t)).collect();
@@ -222,7 +229,7 @@ pub fn run_qsa(dir: &Path, opts: &QsaOptions) -> Result<(), String> {
                     .groups
                     .iter()
                     .flat_map(|g| {
-                        let mut row: Vec<i32> = g.iter().map(|&g| g as i32).collect();
+                        let mut row: Vec<i32> = g.iter().copied().map(group_id_to_i32).collect();
                         row.resize(IDX_BUDGET_GROUPS, -1);
                         row
                     })
@@ -284,7 +291,11 @@ pub fn run_qsa(dir: &Path, opts: &QsaOptions) -> Result<(), String> {
     });
     if opts.mode == QsaMode::Parity {
         let tops: Vec<Vec<(u32, f32)>> = (0..logits.rows).map(|r| top_n(logits.row(r))).collect();
-        let ids_out = tops.iter().flatten().map(|&(id, _)| id as i32).collect();
+        let ids_out = tops
+            .iter()
+            .flatten()
+            .map(|&(id, _)| i32::try_from(id).expect("token id exceeds i32::MAX"))
+            .collect();
         let vals_out = tops.iter().flatten().map(|&(_, v)| v).collect();
         dumps.put("parity_top10_ids", Blob::I32(ids_out));
         dumps.put("parity_top10_vals", Blob::F32(vals_out));
