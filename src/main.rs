@@ -8,6 +8,7 @@ mod fitq;
 mod gguf;
 mod hip;
 mod model;
+mod qwen4;
 mod sampler;
 mod sched;
 mod server;
@@ -168,6 +169,171 @@ fn fitq_dispatch(cmd: &str, dir: &std::path::Path, args: &[String]) -> ExitCode 
                     ExitCode::FAILURE
                 }
             }
+        }
+        "score" => {
+            let tok = match tokenizer::Tokenizer::from_qwen4_dir(dir) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("tokenizer: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let text = match args.first().map(String::as_str) {
+                Some("-") => std::io::read_to_string(std::io::stdin()).unwrap_or_default(),
+                Some(s) => s.to_string(),
+                None => return usage(),
+            };
+            let ids = tok.encode_segment(&text, true);
+            let mut eng = match qwen4::engine::Qwen4Engine::load(dir, ids.len().max(4096)) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("load: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match eng.score(&ids) {
+                Ok((nll, n)) => {
+                    println!("tokens {n} nll {nll:.6} ppl {:.4}", nll.exp());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("score: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "gen" => {
+            let Some(prompt) = args.first() else {
+                return usage();
+            };
+            let max_new: usize = opt(args, "--n").and_then(|s| s.parse().ok()).unwrap_or(64);
+            let max_ctx: usize = opt(args, "--ctx").and_then(|s| s.parse().ok()).unwrap_or(4096);
+            let raw = args.iter().any(|a| a == "--raw");
+            let tok = match tokenizer::Tokenizer::from_qwen4_dir(dir) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("tokenizer: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let ids = if raw {
+                tok.encode_segment(prompt, true)
+            } else {
+                let tmpl = chat::ChatTemplate::qwen4();
+                let msgs = serde_json::json!([{"role": "user", "content": prompt}]);
+                let kw = think_kwargs(args);
+                match tmpl.encode(&tok, &msgs, None, &kw) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("chat: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            };
+            let mut eng = match qwen4::engine::Qwen4Engine::load(dir, max_ctx.max(ids.len() + max_new + 16)) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("load: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let t_pf = std::time::Instant::now();
+            let mut next = match eng.prefill(&ids) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("prefill: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let pf_s = t_pf.elapsed().as_secs_f64();
+            let mut gen_ids = Vec::with_capacity(max_new);
+            let t_dec = std::time::Instant::now();
+            for _ in 0..max_new {
+                gen_ids.push(next);
+                if next == tok.eos || next == tok.bos {
+                    break;
+                }
+                let (am, _) = match eng.forward_chunk(&[next], false, None) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("decode: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                next = am[0];
+            }
+            let dec_s = t_dec.elapsed().as_secs_f64();
+            println!("{}", tok.decode(&gen_ids));
+            let n_gen = gen_ids.len();
+            eprintln!(
+                "prefill {} tok in {:.3}s ({:.1} tok/s), decode {} tok in {:.3}s ({:.1} tok/s)",
+                ids.len(),
+                pf_s,
+                ids.len() as f64 / pf_s.max(1e-9),
+                n_gen,
+                dec_s,
+                n_gen.saturating_sub(1) as f64 / dec_s.max(1e-9),
+            );
+            ExitCode::SUCCESS
+        }
+        "dump-oracle" => {
+            let Some(out_dir) = args.first() else {
+                eprintln!("usage: dump-oracle <model> <out-dir>");
+                return ExitCode::FAILURE;
+            };
+            let tok = match tokenizer::Tokenizer::from_qwen4_dir(dir) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("tokenizer: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let tmpl = chat::ChatTemplate::qwen4();
+            let msgs = serde_json::json!([{"role": "user", "content": "What is the capital of France? Answer in one word."}]);
+            let mut kw = serde_json::Map::new();
+            kw.insert("enable_thinking".into(), serde_json::Value::Bool(false));
+            let ids = tmpl.encode(&tok, &msgs, None, &kw).unwrap();
+            let mut eng = match qwen4::engine::Qwen4Engine::load(dir, 4096) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("load: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut dumps = std::collections::BTreeMap::new();
+            let (am, logits) = match eng.forward_chunk(&ids, true, Some(&mut dumps)) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("forward: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let out_p = std::path::Path::new(out_dir);
+            std::fs::create_dir_all(out_p).unwrap();
+            for (name, vec) in &dumps {
+                let bytes: Vec<u8> = vec.iter().flat_map(|f| f.to_le_bytes()).collect();
+                std::fs::write(out_p.join(format!("{name}.f32")), bytes).unwrap();
+            }
+            let last_logits = &logits[(ids.len() - 1) * qwen4::VOCAB..];
+            let lbytes: Vec<u8> = last_logits.iter().flat_map(|f| f.to_le_bytes()).collect();
+            std::fs::write(out_p.join("logits_last.f32"), lbytes).unwrap();
+
+            let mut total_nll = 0.0f64;
+            for t in 0..ids.len() - 1 {
+                let row = &logits[t * qwen4::VOCAB..(t + 1) * qwen4::VOCAB];
+                let max_l = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let sum_exp: f64 = row.iter().map(|&v| ((v - max_l) as f64).exp()).sum();
+                let lp = (row[ids[t + 1] as usize] - max_l) as f64 - sum_exp.ln();
+                total_nll -= lp;
+            }
+            let nll = total_nll / (ids.len() - 1) as f64;
+            let last_id = *am.last().unwrap();
+            println!(
+                "dumped {} tensors, prompt_nll={nll:.6}, top1={last_id} ({:?})",
+                dumps.len(),
+                tok.decode(&[last_id])
+            );
+            ExitCode::SUCCESS
         }
         _ => {
             eprintln!("FITQ command {cmd:?} not wired yet");
