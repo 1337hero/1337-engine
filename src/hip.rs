@@ -366,6 +366,201 @@ unsafe extern "C" {
         xs: i32,
         y: *mut f32,
     );
+    #[allow(dead_code)]
+    pub fn fk_embed_int8row(
+        s: Stream,
+        u8_w: *const u8,
+        scale: *const u16,
+        tokens: *const i32,
+        h4: *mut f32,
+        d: i32,
+        b: i32,
+    );
+    #[allow(dead_code)]
+    pub fn fk_bf16_gemm(
+        s: Stream,
+        w: *const u16,
+        x: *const f32,
+        y: *mut f32,
+        m: i32,
+        k: i32,
+        b: i32,
+        y_stride: i32,
+    );
+    #[allow(dead_code)]
+    pub fn fk_hc_norm(
+        s: Stream,
+        x: *const f32,
+        w: *const u16,
+        normed: *mut f32,
+        scaled: *mut f32,
+        b: i32,
+        eps: f32,
+    );
+    #[allow(dead_code)]
+    pub fn fk_silu_inplace(s: Stream, x: *mut f32, n: i32);
+    #[allow(dead_code)]
+    pub fn fk_add_inplace(s: Stream, dst: *mut f32, src: *const f32, n: i32);
+    #[allow(dead_code)]
+    pub fn fk_hc_mix_combine(
+        s: Stream,
+        mix_logits: *const f32,
+        normed: *const f32,
+        mixed: *mut f32,
+        b: i32,
+    );
+    #[allow(dead_code)]
+    pub fn fk_hc_inject(
+        s: Stream,
+        hidden: *mut f32,
+        own: *const f32,
+        peer: *const f32,
+        inj_logits: *const f32,
+        b: i32,
+    );
+    #[allow(dead_code)]
+    pub fn fk_ple_gather_t4(
+        s: Stream,
+        shard_streams: *const *const u32,
+        shard_scales: *const *const u16,
+        row_ids: *const i64,
+        out: *mut f32,
+        shard_base: i32,
+        n_local_shards: i32,
+        shard_rows: i32,
+        unit: f32,
+        b: i32,
+    );
+    #[allow(dead_code)]
+    pub fn fk_ple_gate(
+        s: Stream,
+        key_raw: *const f32,
+        val: *const f32,
+        hidden: *const f32,
+        n_key: *const u16,
+        n_qry: *const u16,
+        n_conv: *const u16,
+        gated_val: *mut f32,
+        gv_norm: *mut f32,
+        b: i32,
+        eps: f32,
+    );
+    #[allow(dead_code)]
+    pub fn fk_ple_conv_add(
+        s: Stream,
+        gated_val: *const f32,
+        gv_norm: *const f32,
+        conv_w: *const u16,
+        conv_state: *mut f32,
+        hidden: *mut f32,
+        b: i32,
+        state_pos: i32,
+        commit: i32,
+    );
+    #[allow(dead_code)]
+    pub fn fk_gdn_conv(
+        s: Stream,
+        qkv_in: *const f32,
+        conv_w: *const u16,
+        conv_state: *mut f32,
+        qkv_out: *mut f32,
+        conv_dim: i32,
+        b: i32,
+        state_pos: i32,
+        commit: i32,
+    );
+    #[allow(dead_code)]
+    pub fn fk_gdn_step(
+        s: Stream,
+        state: *mut f32,
+        qkv: *const f32,
+        z: *const f32,
+        a_in: *const f32,
+        b_in: *const f32,
+        a_log: *const u16,
+        dt_bias: *const u16,
+        norm_w: *const u16,
+        out: *mut f32,
+        hk: i32,
+        hv: i32,
+        b: i32,
+        eps: f32,
+        commit: i32,
+    );
+    #[allow(dead_code)]
+    pub fn fk_qsa_prep(
+        s: Stream,
+        qg_in: *const f32,
+        k_in: *const f32,
+        v_in: *const f32,
+        q_nw: *const u16,
+        k_nw: *const u16,
+        q_out: *mut f32,
+        kc: *mut u16,
+        vc: *mut u16,
+        hq: i32,
+        hkv: i32,
+        pos0: i32,
+        b: i32,
+        eps: f32,
+        commit: i32,
+    );
+    #[allow(dead_code)]
+    pub fn fk_qsa_attn(
+        s: Stream,
+        q_in: *const f32,
+        qg_in: *const f32,
+        kc: *const u16,
+        vc: *const u16,
+        out: *mut f32,
+        hq: i32,
+        hkv: i32,
+        pos0: i32,
+        b: i32,
+    );
+    #[allow(dead_code)]
+    pub fn fk_moe_route(
+        s: Stream,
+        logits: *const f32,
+        tok_idx: *mut i32,
+        exp_ids: *mut i32,
+        exp_weights: *mut f32,
+        b: i32,
+    );
+    #[allow(dead_code)]
+    pub fn fk_moe_swiglu_had_quant(
+        s: Stream,
+        gu_y: *const f32,
+        gu_out_signs: *const u32,
+        down_in_signs: *const u32,
+        exp_ids: *const i32,
+        xq: *mut i8,
+        xd: *mut f32,
+        xtot: *mut f32,
+        xs: i32,
+        n_pairs: i32,
+    );
+    #[allow(dead_code)]
+    pub fn fk_moe_down_unrot_reduce(
+        s: Stream,
+        down_y: *const f32,
+        down_out_signs: *const u32,
+        exp_ids: *const i32,
+        exp_weights: *const f32,
+        mlp_out: *mut f32,
+        b: i32,
+    );
+    #[allow(dead_code)]
+    pub fn fk_shared_swiglu(s: Stream, gate: *const f32, up: *const f32, act: *mut f32, n: i32);
+    #[allow(dead_code)]
+    pub fn fk_shared_gate_add(
+        s: Stream,
+        mlp_out: *mut f32,
+        shared_out: *const f32,
+        gate_scalar: *const f32,
+        d: i32,
+        b: i32,
+    );
 }
 
 #[track_caller]
@@ -437,6 +632,9 @@ mod scalar {
     impl Sealed for i8 {}
     impl Sealed for u16 {}
     impl Sealed for i32 {}
+    impl Sealed for u32 {}
+    impl Sealed for i64 {}
+    impl Sealed for u64 {}
     impl Sealed for f32 {}
 }
 
@@ -446,6 +644,9 @@ impl DeviceScalar for u8 {}
 impl DeviceScalar for i8 {}
 impl DeviceScalar for u16 {}
 impl DeviceScalar for i32 {}
+impl DeviceScalar for u32 {}
+impl DeviceScalar for i64 {}
+impl DeviceScalar for u64 {}
 impl DeviceScalar for f32 {}
 
 impl<T> DevBuf<T> {
