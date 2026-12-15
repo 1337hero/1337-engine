@@ -209,6 +209,17 @@ fn fitq_dispatch(cmd: &str, dir: &std::path::Path, args: &[String]) -> ExitCode 
             let max_new: usize = opt(args, "--n").and_then(|s| s.parse().ok()).unwrap_or(64);
             let max_ctx: usize = opt(args, "--ctx").and_then(|s| s.parse().ok()).unwrap_or(4096);
             let raw = args.iter().any(|a| a == "--raw");
+            let no_draft = args.iter().any(|a| a == "--no-draft");
+            let draft_path = if no_draft {
+                None
+            } else if let Some(p) = opt(args, "--draft") {
+                Some(std::path::PathBuf::from(p))
+            } else {
+                let sibling = dir
+                    .parent()
+                    .map(|p| p.join("Qwen4-35B-A3B-DFlash2-FITQ-t6"));
+                sibling.filter(|p| p.join("drafter.fitq").exists())
+            };
             let tok = match tokenizer::Tokenizer::from_qwen4_dir(dir) {
                 Ok(t) => t,
                 Err(e) => {
@@ -230,13 +241,19 @@ fn fitq_dispatch(cmd: &str, dir: &std::path::Path, args: &[String]) -> ExitCode 
                     }
                 }
             };
-            let mut eng = match qwen4::engine::Qwen4Engine::load(dir, max_ctx.max(ids.len() + max_new + 16)) {
+            let mut eng = match qwen4::engine::Qwen4Engine::load(dir, max_ctx.max(ids.len() + max_new + 32)) {
                 Ok(e) => e,
                 Err(e) => {
                     eprintln!("load: {e}");
                     return ExitCode::FAILURE;
                 }
             };
+            if let Some(dp) = &draft_path
+                && let Err(e) = eng.load_drafter(dp)
+            {
+                eprintln!("drafter: {e}");
+                return ExitCode::FAILURE;
+            }
             let t_pf = std::time::Instant::now();
             let mut next = match eng.prefill(&ids) {
                 Ok(t) => t,
@@ -247,33 +264,204 @@ fn fitq_dispatch(cmd: &str, dir: &std::path::Path, args: &[String]) -> ExitCode 
             };
             let pf_s = t_pf.elapsed().as_secs_f64();
             let mut gen_ids = Vec::with_capacity(max_new);
+            let mut n_steps = 0usize;
             let t_dec = std::time::Instant::now();
-            for _ in 0..max_new {
+            if eng.has_drafter() {
                 gen_ids.push(next);
-                if next == tok.eos || next == tok.bos {
-                    break;
-                }
-                let (am, _) = match eng.forward_chunk(&[next], false, None) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        eprintln!("decode: {e}");
-                        return ExitCode::FAILURE;
+                while gen_ids.len() < max_new && next != tok.eos && next != tok.bos {
+                    n_steps += 1;
+                    let (accepted, nxt) = match eng.spec_step(next) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("spec_step: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    for t in accepted {
+                        if gen_ids.len() >= max_new {
+                            break;
+                        }
+                        gen_ids.push(t);
+                        if t == tok.eos || t == tok.bos {
+                            next = t;
+                            break;
+                        }
                     }
-                };
-                next = am[0];
+                    if next != tok.eos && next != tok.bos {
+                        next = nxt;
+                    }
+                }
+            } else {
+                for _ in 0..max_new {
+                    gen_ids.push(next);
+                    if next == tok.eos || next == tok.bos {
+                        break;
+                    }
+                    n_steps += 1;
+                    let (am, _) = match eng.forward_chunk(&[next], false, None) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!("decode: {e}");
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    next = am[0];
+                }
             }
             let dec_s = t_dec.elapsed().as_secs_f64();
             println!("{}", tok.decode(&gen_ids));
             let n_gen = gen_ids.len();
+            let dec_toks = n_gen.saturating_sub(1);
             eprintln!(
-                "prefill {} tok in {:.3}s ({:.1} tok/s), decode {} tok in {:.3}s ({:.1} tok/s)",
+                "prefill {} tok in {:.3}s ({:.1} tok/s), decode {} tok in {:.3}s ({:.1} tok/s, {} steps, {:.2} tok/step)",
                 ids.len(),
                 pf_s,
                 ids.len() as f64 / pf_s.max(1e-9),
                 n_gen,
                 dec_s,
-                n_gen.saturating_sub(1) as f64 / dec_s.max(1e-9),
+                dec_toks as f64 / dec_s.max(1e-9),
+                n_steps,
+                if n_steps > 0 { dec_toks as f64 / n_steps as f64 } else { 0.0 },
             );
+            ExitCode::SUCCESS
+        }
+        "serve" => {
+            let num = |k: &str, d: usize| opt(args, k).and_then(|v| v.parse().ok()).unwrap_or(d);
+            let port = num("--port", 8996);
+            let ctx = num("--ctx", 65536);
+            let host = opt(args, "--host").unwrap_or("127.0.0.1");
+            let no_draft = args.iter().any(|a| a == "--no-draft");
+            let draft_n = if no_draft { 0 } else { num("--draft-n", 7).min(7) };
+            let draft_path = if no_draft || draft_n == 0 {
+                None
+            } else if let Some(p) = opt(args, "--draft") {
+                Some(std::path::PathBuf::from(p))
+            } else {
+                dir.parent()
+                    .map(|p| p.join("Qwen4-35B-A3B-DFlash2-FITQ-t6"))
+                    .filter(|p| p.join("drafter.fitq").exists())
+            };
+            let tok_driver = match tokenizer::Tokenizer::from_qwen4_dir(dir) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("tokenizer: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let tok_http = match tokenizer::Tokenizer::from_qwen4_dir(dir) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("tokenizer: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut eng = match qwen4::engine::Qwen4Engine::load(dir, ctx) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("load: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Some(dp) = &draft_path
+                && let Err(e) = eng.load_drafter(dp)
+            {
+                eprintln!("drafter: {e}");
+                return ExitCode::FAILURE;
+            }
+            let effective_draft = if eng.has_drafter() { draft_n } else { 0 };
+            let defaults = sampler::SampleParams {
+                temperature: 1.0,
+                top_k: 20,
+                top_p: 0.95,
+                min_p: 0.0,
+                seed: 0,
+            };
+            let (jobs, rx) = std::sync::mpsc::channel();
+            let shared = std::sync::Arc::new(server::Shared {
+                model: opt(args, "--alias").unwrap_or("qwen4-35b-a3b").to_string(),
+                tok: tok_http,
+                template: chat::ChatTemplate::qwen4(),
+                default_kwargs: think_kwargs(args),
+                defaults,
+                jobs,
+                n_slots: 1,
+                ctx_size: ctx,
+            });
+            let listener = match std::net::TcpListener::bind((host, port as u16)) {
+                Ok(l) => l,
+                Err(e) => {
+                    eprintln!("bind {host}:{port}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            eprintln!(
+                "listening on http://{host}:{port} (qwen4 fitq tp=2, ctx {ctx}, slots 1, draft {effective_draft})"
+            );
+            std::thread::spawn(move || server::serve(listener, shared));
+            sched::Driver::new(
+                eng,
+                tok_driver,
+                1,
+                sched::Config {
+                    draft_n: effective_draft,
+                    ctx,
+                    chunk: 64,
+                },
+            )
+            .run(rx);
+            ExitCode::SUCCESS
+        }
+        "bench" => {
+            let mut eng = match qwen4::engine::Qwen4Engine::load(dir, 4096) {
+                Ok(e) => e,
+                Err(e) => {
+                    eprintln!("load: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            // Warmup + measure unprofiled steady-state B=1 and B=8
+            let prompt: Vec<u32> = vec![248045, 846, 198, 3710, 369, 279, 6511, 314, 9338, 30];
+            eng.prefill(&prompt).unwrap();
+            for _ in 0..5 {
+                eng.forward_chunk(&[57590], false, None).unwrap();
+            }
+            let t0 = std::time::Instant::now();
+            let n1 = 30;
+            for _ in 0..n1 {
+                eng.forward_chunk(&[57590], false, None).unwrap();
+            }
+            let b1_ms = t0.elapsed().as_secs_f64() * 1000.0 / n1 as f64;
+            println!("Unprofiled B=1: {:.2} ms/step ({:.1} tok/s)", b1_ms, 1000.0 / b1_ms);
+
+            let batch8 = [57590u32; 8];
+            for _ in 0..3 {
+                eng.forward_chunk(&batch8, false, None).unwrap();
+            }
+            let t1 = std::time::Instant::now();
+            let n8 = 15;
+            for _ in 0..n8 {
+                eng.forward_chunk(&batch8, false, None).unwrap();
+            }
+            let b8_ms = t1.elapsed().as_secs_f64() * 1000.0 / n8 as f64;
+            println!("Unprofiled B=8: {:.2} ms/step ({:.1} tok/s if 8 accepted)", b8_ms, 8000.0 / b8_ms);
+
+            // Profile one B=1 step and one B=8 step
+            let p1 = eng.profile_chunk(&[57590]).unwrap();
+            let tot1: f64 = p1.iter().map(|(_, v)| v).sum();
+            println!("\n=== Profile B=1 (sum={tot1:.2} ms) ===");
+            for (k, v) in &p1 {
+                println!("  {k:22}: {v:6.2} ms ({:5.1}%)", 100.0 * v / tot1);
+            }
+            let p8 = eng.profile_chunk(&batch8).unwrap();
+            let tot8: f64 = p8.iter().map(|(_, v)| v).sum();
+            println!("\n=== Profile B=8 (sum={tot8:.2} ms) ===");
+            for (k, v) in &p8 {
+                println!("  {k:22}: {v:6.2} ms ({:5.1}%)", 100.0 * v / tot8);
+            }
+            println!("\n=== Layer-0 individual kernel microbench (B=1, avg 50x, µs) ===");
+            for (k, us) in eng.microbench_layer0() {
+                println!("  {k:28}: {us:6.2} µs");
+            }
             ExitCode::SUCCESS
         }
         "dump-oracle" => {
