@@ -137,7 +137,7 @@ impl QwenEngine {
         for (ri, r) in self.ranks.iter().enumerate() {
             hip::set_device(r.dev);
             let x_ptr = if ri == 0 { h_draft_ptr0 } else { r.mixed.ptr() };
-            Self::run_plain8(r, &r.w.lm_head, x_ptr, r.logits.ptr(), DF2_DRAFT_K, true);
+            Self::run_proj(r, &r.w.lm_head, x_ptr, r.logits.ptr(), DF2_DRAFT_K, true);
             unsafe {
                 hip::fk_df2_top16(
                     r.s,

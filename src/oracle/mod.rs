@@ -12,10 +12,11 @@ use serde_json::{Value, json};
 
 use crate::chat::ChatTemplate;
 use crate::fitq::Fitq;
-use crate::qwen::{IDX_BUDGET, IDX_DIM, N_LAYERS, VOCAB, is_qsa_layer};
+use crate::qwen::geom::{AttnKind, PlePlacement, QwenGeom, idx_budget_groups};
+use crate::qwen::is_parity_layer;
 use crate::tokenizer::Tokenizer;
 
-use forward::{IDX_BUDGET_GROUPS, IDX_GROUP, Perturb, Tap, forward};
+use forward::{Perturb, Tap, forward};
 use math::{Mat, argsort_desc, f32_to_f16_rne_bits, linear};
 
 const QSA_DETAIL_LAYER: usize = 3;
@@ -86,18 +87,22 @@ impl Dumps {
     }
 }
 
-fn chat_ids(tok: &Tokenizer, content: &str) -> Result<Vec<u32>, String> {
+fn chat_ids(chat: &ChatTemplate, tok: &Tokenizer, content: &str) -> Result<Vec<u32>, String> {
     let msgs = json!([{"role": "user", "content": content}]);
     let mut kwargs = serde_json::Map::new();
     kwargs.insert("enable_thinking".into(), Value::Bool(false));
-    ChatTemplate::qwen4().encode(tok, &msgs, None, &kwargs)
+    chat.encode(tok, &msgs, None, &kwargs)
 }
 
-fn qsa_prompt_ids(tok: &Tokenizer, n_tokens: usize) -> Result<Vec<u32>, String> {
-    let per = chat_ids(tok, QSA_BODY)?.len().max(1);
+fn qsa_prompt_ids(
+    chat: &ChatTemplate,
+    tok: &Tokenizer,
+    n_tokens: usize,
+) -> Result<Vec<u32>, String> {
+    let per = chat_ids(chat, tok, QSA_BODY)?.len().max(1);
     let mut reps = n_tokens / per + 1;
     loop {
-        let mut ids = chat_ids(tok, &QSA_BODY.repeat(reps))?;
+        let mut ids = chat_ids(chat, tok, &QSA_BODY.repeat(reps))?;
         if ids.len() >= n_tokens {
             ids.truncate(n_tokens);
             return Ok(ids);
@@ -106,9 +111,10 @@ fn qsa_prompt_ids(tok: &Tokenizer, n_tokens: usize) -> Result<Vec<u32>, String> 
     }
 }
 
-fn lm_head(fq: &Fitq, final_mix: &Mat, first_row: usize) -> Result<Mat, String> {
+fn lm_head(fq: &Fitq, geom: &QwenGeom, final_mix: &Mat, first_row: usize) -> Result<Mat, String> {
     let w = fq.decode_unrotated_f32("lm_head.weight")?;
-    let w = Mat::from_vec(VOCAB, final_mix.cols, w).map_err(|e| format!("lm_head.weight: {e}"))?;
+    let w =
+        Mat::from_vec(geom.vocab, final_mix.cols, w).map_err(|e| format!("lm_head.weight: {e}"))?;
     Ok(linear(&final_mix.tail_rows(first_row), &w))
 }
 
@@ -123,10 +129,12 @@ fn top_n(logits: &[f32]) -> Vec<(u32, f32)> {
         .collect()
 }
 
-fn open(dir: &Path) -> Result<(Fitq, Tokenizer), String> {
+fn open(dir: &Path) -> Result<(Fitq, QwenGeom, Tokenizer, ChatTemplate), String> {
     let fq = Fitq::open(dir)?;
-    let tok = Tokenizer::from_qwen4_dir(dir)?;
-    Ok((fq, tok))
+    let geom = QwenGeom::from_config_and_fitq(dir, &fq, PlePlacement::Vram)?;
+    let tok = Tokenizer::from_model_dir(dir)?;
+    let chat = ChatTemplate::from_model_dir(dir)?;
+    Ok((fq, geom, tok, chat))
 }
 
 fn check_len(ids: &[u32], min: usize) -> Result<(), String> {
@@ -138,6 +146,49 @@ fn check_len(ids: &[u32], min: usize) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+pub struct ParityOutput {
+    pub checkpoints: BTreeMap<String, Vec<f32>>,
+    pub logits: Vec<f32>,
+    pub top1: u32,
+}
+
+/// CPU reference forward pass returning the same checkpoint keys as
+/// `QwenEngine::forward_chunk` (`embed`, `layer_{l}_after_ple`, `layer_{l}_after_attn`,
+/// `layer_{l}`, `final_mix`) plus the last-token logits and argmax token id.
+pub fn forward_parity(dir: &Path, ids: &[u32]) -> Result<ParityOutput, String> {
+    check_len(ids, 1)?;
+    let fq = Fitq::open(dir)?;
+    let geom = QwenGeom::from_config_and_fitq(dir, &fq, PlePlacement::Vram)?;
+    let mut checkpoints = BTreeMap::<String, Vec<f32>>::new();
+    let final_mix = forward(&fq, &geom, ids, None, &mut |tap| match tap {
+        Tap::Embed { hidden } => {
+            checkpoints.insert("embed".into(), hidden.data.clone());
+        }
+        Tap::AfterPle { layer, hidden } => {
+            checkpoints.insert(format!("layer_{layer}_after_ple"), hidden.data.clone());
+        }
+        Tap::AfterAttn { layer, hidden } if layer == 0 || geom.is_full_attn(layer) => {
+            checkpoints.insert(format!("layer_{layer}_after_attn"), hidden.data.clone());
+        }
+        Tap::LayerDone { layer, hidden } if is_parity_layer(layer, geom.n_layers) => {
+            checkpoints.insert(format!("layer_{layer}"), hidden.data.clone());
+        }
+        _ => {}
+    })?;
+    checkpoints.insert("final_mix".into(), final_mix.data.clone());
+    let logits_mat = lm_head(&fq, &geom, &final_mix, ids.len() - 1)?;
+    let logits = logits_mat.last_row().to_vec();
+    let top1 = top_n(&logits)
+        .first()
+        .map(|&(id, _)| id)
+        .ok_or_else(|| "empty logits".to_string())?;
+    Ok(ParityOutput {
+        checkpoints,
+        logits,
+        top1,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,8 +248,21 @@ fn group_id_to_i32(g: u32) -> i32 {
 
 pub fn run_qsa(dir: &Path, opts: &QsaOptions) -> Result<(), String> {
     let start = Instant::now();
-    let (fq, tok) = open(dir)?;
-    let ids = qsa_prompt_ids(&tok, opts.n_tokens)?;
+    let (fq, geom, tok, chat) = open(dir)?;
+    let AttnKind::Qsa {
+        budget: idx_budget,
+        idx_dim,
+        idx_group,
+        ..
+    } = geom.attn
+    else {
+        return Err(format!(
+            "qsa-oracle requires a QSA model, got {} ({:?})",
+            geom.model_type, geom.attn
+        ));
+    };
+    let budget_groups = idx_budget_groups(idx_budget, idx_group);
+    let ids = qsa_prompt_ids(&chat, &tok, opts.n_tokens)?;
     check_len(&ids, opts.mode.min_tokens())?;
     let t_len = ids.len();
     let parity_pos0 = t_len.saturating_sub(PARITY_DECODE_STEPS);
@@ -209,12 +273,12 @@ pub fn run_qsa(dir: &Path, opts: &QsaOptions) -> Result<(), String> {
         .perturb
         .filter(|&p| p > 0.0)
         .map(|rel_rms| Perturb { rel_rms });
-    let final_mix = forward(&fq, &ids, perturb, &mut |tap| match tap {
+    let final_mix = forward(&fq, &geom, &ids, perturb, &mut |tap| match tap {
         Tap::Indexer { layer, sel } => {
             let last = &sel.groups[t_len - 1];
             println!("layer {layer}: last-pos selected groups={}", last.len());
             let mut row: Vec<i32> = last.iter().copied().map(group_id_to_i32).collect();
-            row.resize(IDX_BUDGET_GROUPS, -1);
+            row.resize(budget_groups, -1);
             dumps.put(format!("layer{layer}_topk_groups_last"), Blob::I32(row));
             let kc: Vec<u16> = sel
                 .kc
@@ -222,7 +286,7 @@ pub fn run_qsa(dir: &Path, opts: &QsaOptions) -> Result<(), String> {
                 .iter()
                 .map(|&v| f32_to_f16_rne_bits(v))
                 .collect();
-            println!("layer {layer} idx_kc shape (1, {}, {IDX_DIM})", sel.kc.rows);
+            println!("layer {layer} idx_kc shape (1, {}, {idx_dim})", sel.kc.rows);
             if layer == QSA_DETAIL_LAYER {
                 let topk: Vec<i32> = (0..t_len).flat_map(|t| sel.token_row(t)).collect();
                 let groups: Vec<i32> = sel
@@ -230,12 +294,12 @@ pub fn run_qsa(dir: &Path, opts: &QsaOptions) -> Result<(), String> {
                     .iter()
                     .flat_map(|g| {
                         let mut row: Vec<i32> = g.iter().copied().map(group_id_to_i32).collect();
-                        row.resize(IDX_BUDGET_GROUPS, -1);
+                        row.resize(budget_groups, -1);
                         row
                     })
                     .collect();
                 if opts.mode == QsaMode::Parity {
-                    let width = IDX_BUDGET + IDX_GROUP - 1;
+                    let width = idx_budget + idx_group - 1;
                     dumps.put(
                         "parity_topk",
                         Blob::I32(topk[parity_pos0 * width..].to_vec()),
@@ -247,7 +311,7 @@ pub fn run_qsa(dir: &Path, opts: &QsaOptions) -> Result<(), String> {
             }
             dumps.put(format!("layer{layer}_idx_kc"), Blob::F16(kc));
         }
-        Tap::QsaAttnOut { layer, out } if layer == QSA_DETAIL_LAYER => {
+        Tap::AttnOut { layer, out } if layer == QSA_DETAIL_LAYER => {
             dumps.f32("layer3_attn_out", &out.data);
             if opts.mode == QsaMode::Parity {
                 dumps.f32("parity_attn", &out.tail_rows(parity_pos0).data);
@@ -263,11 +327,13 @@ pub fn run_qsa(dir: &Path, opts: &QsaOptions) -> Result<(), String> {
             if layer == QSA_DETAIL_LAYER {
                 dumps.f32("layer3_after_attn", &hidden.data);
             }
-            if is_qsa_layer(layer) {
+            if geom.is_full_attn(layer) {
                 dumps.f32(format!("layer{layer}_after_attn_last"), hidden.last_row());
             }
         }
-        Tap::LayerDone { layer } if [0, QSA_DETAIL_LAYER, N_LAYERS - 1].contains(&layer) => {
+        Tap::LayerDone { layer, .. }
+            if [0, QSA_DETAIL_LAYER, geom.n_layers - 1].contains(&layer) =>
+        {
             println!("L{layer:02} done ({:.1}s)", start.elapsed().as_secs_f64());
         }
         _ => {}
@@ -277,17 +343,17 @@ pub fn run_qsa(dir: &Path, opts: &QsaOptions) -> Result<(), String> {
         QsaMode::Full => t_len - 1,
         QsaMode::Parity => parity_pos0,
     };
-    let logits = lm_head(&fq, &final_mix, head_rows)?;
+    let logits = lm_head(&fq, &geom, &final_mix, head_rows)?;
     dumps.f32("logits_last", logits.last_row());
     let mut meta = json!({
         "mode": opts.mode.to_string(),
         "n_tokens": t_len,
         "ids": ids,
-        "qsa_layers": (0..N_LAYERS).filter(|&l| is_qsa_layer(l)).collect::<Vec<_>>(),
-        "budget": IDX_BUDGET,
-        "group": IDX_GROUP,
-        "n_groups_budget": IDX_BUDGET_GROUPS,
-        "head_dim": IDX_DIM,
+        "qsa_layers": (0..geom.n_layers).filter(|&l| geom.is_full_attn(l)).collect::<Vec<_>>(),
+        "budget": idx_budget,
+        "group": idx_group,
+        "n_groups_budget": budget_groups,
+        "head_dim": idx_dim,
     });
     if opts.mode == QsaMode::Parity {
         let tops: Vec<Vec<(u32, f32)>> = (0..logits.rows).map(|r| top_n(logits.row(r))).collect();
