@@ -774,8 +774,33 @@ impl QwenEngine {
     ) {
         let stride = 2 * half_rows;
         match w {
-            PairedProj::Concat(p) => Self::run_proj_strided(r, p, x, y, stride, b, true),
+            PairedProj::Concat(p) => {
+                assert_eq!(
+                    p.rows(),
+                    stride,
+                    "concat proj writes {} rows into a {stride}-row buffer",
+                    p.rows()
+                );
+                Self::run_proj_strided(r, p, x, y, stride, b, true);
+            }
             PairedProj::Split { first, second } => {
+                // The kernels index `y[row * y_stride + col]`, so a mismatch here
+                // walks into the neighbouring batch row instead of faulting.
+                assert_eq!(
+                    first.rows(),
+                    half_rows,
+                    "split proj first half has {} rows, buffer holds {half_rows}",
+                    first.rows()
+                );
+                assert_eq!(
+                    second.rows(),
+                    half_rows,
+                    "split proj second half has {} rows, buffer holds {half_rows}",
+                    second.rows()
+                );
+                // Both halves share `x`, so the trailing Hadamard transform runs
+                // twice. k_proj and v_proj differ in `rot_out`, so their quantized
+                // inputs differ and the second pass cannot reuse the first.
                 Self::run_proj_strided(r, first, x, y, stride, b, true);
                 // SAFETY: `y` holds `[b, 2 * half_rows]`, so `y.add(half_rows)` is in-bounds for every row.
                 let y_second = unsafe { y.add(half_rows) };
