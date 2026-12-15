@@ -339,6 +339,7 @@ __global__ void k_fitq_moe_pairs(const uint32_t * __restrict__ all_streams, cons
     const int p = blockIdx.y;
     const int b = tok_idx[p];
     const int e_id = exp_ids[p];
+    if (e_id < 0) return;
     const bool is_t6 = exp_is_t6[e_id] != 0;
     const int w_words = is_t6 ? 48 : 32;
     const float centre = is_t6 ? (28800.0f / 256.0f) : (7296.0f / 256.0f);
@@ -427,19 +428,19 @@ static __device__ __forceinline__ void wave_had128_signs(float &v0, float &v1, f
     }
 }
 
-// int8row embedding lookup + broadcast into 4 HC streams: h4[B, 4*D].
 __global__ void k_fitq_embed_int8row(const uint8_t * __restrict__ u8_w, const _Float16 * __restrict__ scale,
-                                     const int32_t * __restrict__ tokens, float * __restrict__ h4, int D) {
+                                     const int32_t * __restrict__ tokens, float * __restrict__ out,
+                                     int D, int n_streams) {
     const int d = blockIdx.x * 128 + threadIdx.x;
+    if (d >= D) return;
     const int b = blockIdx.y;
     const int tok = tokens[b];
     const float sc = (float) scale[tok];
     const float v = ((float) u8_w[(int64_t) tok * D + d] - 128.0f) * sc;
-    float * dst = h4 + (int64_t) b * 4 * D + d;
-    dst[0 * D] = v;
-    dst[1 * D] = v;
-    dst[2 * D] = v;
-    dst[3 * D] = v;
+    float * dst = out + (int64_t) b * n_streams * D + d;
+    for (int s = 0; s < n_streams; s++) {
+        dst[(int64_t) s * D] = v;
+    }
 }
 
 // Vectorized BF16 dense GEMM: y[B, y_stride] = x[B, K] @ W[M, K]^T (K multiple of 256).
@@ -545,15 +546,15 @@ __global__ void k_fitq_bf16_gemm_smallm(const uint16_t * __restrict__ w, const f
     }
 }
 
-// Per-stream zero-centered RMSNorm on [B, 4, 2048], outputting normed and scaled (= normed * 0.25).
 __global__ void k_fitq_hc_norm(const float * __restrict__ x, const uint16_t * __restrict__ w,
-                               float * __restrict__ normed, float * __restrict__ scaled, float eps) {
+                               float * __restrict__ normed, float * __restrict__ scaled, int H, float eps) {
     const int s = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
-    const int off = s * 2048;
-    const float * xrow = x + (int64_t) b * 8192 + off;
+    const int off = s * H;
+    const int hc_dim = 4 * H;
+    const float * xrow = x + (int64_t) b * hc_dim + off;
     const uint16_t * wrow = w + off;
     float ss = 0.0f;
-    for (int i = t; i < 2048; i += 256) {
+    for (int i = t; i < H; i += 256) {
         const float v = xrow[i];
         ss += v * v;
     }
@@ -565,17 +566,56 @@ __global__ void k_fitq_hc_norm(const float * __restrict__ x, const uint16_t * __
     if (t == 0) {
         float tot = 0.0f;
         for (int i = 0; i < 8; i++) tot += sh[i];
-        rs_sh = rsqrtf(tot * (1.0f / 2048.0f) + eps);
+        rs_sh = rsqrtf(tot / (float) H + eps);
     }
     __syncthreads();
     const float rs = rs_sh;
-    float * ndst = normed + (int64_t) b * 8192 + off;
-    float * sdst = scaled + (int64_t) b * 8192 + off;
-    for (int i = t; i < 2048; i += 256) {
+    float * ndst = normed + (int64_t) b * hc_dim + off;
+    float * sdst = scaled + (int64_t) b * hc_dim + off;
+    for (int i = t; i < H; i += 256) {
         const float nv = xrow[i] * rs * (1.0f + bf16_to_f32(wrow[i]));
         ndst[i] = nv;
         sdst[i] = nv * 0.25f;
     }
+}
+
+__global__ void k_fitq_rmsnorm(const float * __restrict__ x, const uint16_t * __restrict__ w,
+                               float * __restrict__ out, int H, float eps, int zero_centered) {
+    const int b = blockIdx.x, t = threadIdx.x;
+    const float * xrow = x + (int64_t) b * H;
+    float * yrow = out + (int64_t) b * H;
+    float ss = 0.0f;
+    for (int i = t; i < H; i += 256) {
+        const float v = xrow[i];
+        ss += v * v;
+    }
+    ss = fsum_wave(ss);
+    __shared__ float sh[8];
+    if ((t & 31) == 0) sh[t >> 5] = ss;
+    __syncthreads();
+    __shared__ float rs_sh;
+    if (t == 0) {
+        float tot = 0.0f;
+        for (int i = 0; i < 8; i++) tot += sh[i];
+        rs_sh = rsqrtf(tot / (float) H + eps);
+    }
+    __syncthreads();
+    const float rs = rs_sh;
+    const float bias = zero_centered ? 1.0f : 0.0f;
+    for (int i = t; i < H; i += 256) {
+        yrow[i] = xrow[i] * rs * (bias + bf16_to_f32(w[i]));
+    }
+}
+
+__global__ void k_fitq_swiglu_split(const float * __restrict__ gu, float * __restrict__ out,
+                                    int inter, int B) {
+    const int64_t idx = (int64_t) blockIdx.x * 256 + threadIdx.x;
+    const int64_t total = (int64_t) B * inter;
+    if (idx >= total) return;
+    const int b = (int) (idx / inter);
+    const int i = (int) (idx - (int64_t) b * inter);
+    const float * row = gu + (int64_t) b * (2 * inter);
+    out[idx] = silu_f(row[i]) * row[inter + i];
 }
 
 __global__ void k_fitq_silu_inplace(float * __restrict__ x, int n) {
@@ -584,30 +624,31 @@ __global__ void k_fitq_silu_inplace(float * __restrict__ x, int n) {
 }
 
 __global__ void k_fitq_hc_mix_combine(const float * __restrict__ mix_logits, const float * __restrict__ normed,
-                                      float * __restrict__ mixed) {
+                                      float * __restrict__ mixed, int H) {
     const int d = blockIdx.x * 256 + threadIdx.x;
+    if (d >= H) return;
     const int b = blockIdx.y;
-    const float * lrow = mix_logits + (int64_t) b * 8192 + d;
-    const float * nrow = normed + (int64_t) b * 8192 + d;
+    const int hc_dim = 4 * H;
+    const float * lrow = mix_logits + (int64_t) b * hc_dim + d;
+    const float * nrow = normed + (int64_t) b * hc_dim + d;
     float acc = 0.0f;
     #pragma unroll
     for (int s = 0; s < 4; s++) {
-        acc += sigmoid_f(lrow[s * 2048]) * nrow[s * 2048];
+        acc += sigmoid_f(lrow[s * H]) * nrow[s * H];
     }
-    mixed[(int64_t) b * 2048 + d] = acc * 0.25f;
+    mixed[(int64_t) b * H + d] = acc * 0.25f;
 }
 
-// PLE packedrow t4 (d=128) GPU gather across local shards on this rank.
-// Grid: (16, B), Block: 32 (1 wave decodes 128 floats = 32 steps x 4 values).
 __global__ void k_fitq_ple_gather_t4(const uint32_t * const * __restrict__ shard_streams,
                                      const _Float16 * const * __restrict__ shard_scales,
                                      const int64_t * __restrict__ row_ids, float * __restrict__ out,
-                                     int shard_base, int n_local_shards, int shard_rows, float unit) {
+                                     int shard_base, int n_local_shards, int shard_rows,
+                                     int ple_heads, float unit) {
     const int h = blockIdx.x, b = blockIdx.y, lane = threadIdx.x;
-    const int64_t rid = row_ids[b * 16 + h];
+    const int64_t rid = row_ids[(int64_t) b * ple_heads + h];
     const int sh = (int) (rid / shard_rows);
     const int lo = (int) (rid - (int64_t) sh * shard_rows);
-    float * dst = out + (int64_t) b * 2048 + h * 128 + 4 * lane;
+    float * dst = out + (int64_t) b * (ple_heads * 128) + h * 128 + 4 * lane;
 
     if (sh < shard_base || sh >= shard_base + n_local_shards) {
         dst[0] = 0.0f; dst[1] = 0.0f; dst[2] = 0.0f; dst[3] = 0.0f;
@@ -642,23 +683,24 @@ __global__ void k_fitq_ple_gather_t4(const uint32_t * const * __restrict__ shard
     dst[3] = ((float) ((r >> 24) & 0xFFu) - CENTRE) * mult;
 }
 
-// PLE per-stream norms + signed-sqrt gate + gated_value + norm_conv. Grid: (4, B), Block: 256.
 __global__ void k_fitq_ple_gate(const float * __restrict__ key_raw, const float * __restrict__ val,
                                 const float * __restrict__ hidden,
                                 const uint16_t * __restrict__ n_key, const uint16_t * __restrict__ n_qry,
                                 const uint16_t * __restrict__ n_conv,
-                                float * __restrict__ gated_val, float * __restrict__ gv_norm, float eps) {
+                                float * __restrict__ gated_val, float * __restrict__ gv_norm,
+                                int H, float eps) {
     const int s = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
-    const int off = s * 2048;
-    const float * krow = key_raw + (int64_t) b * 8192 + off;
-    const float * hrow = hidden + (int64_t) b * 8192 + off;
-    const float * vrow = val + (int64_t) b * 2048;
+    const int off = s * H;
+    const int hc_dim = 4 * H;
+    const float * krow = key_raw + (int64_t) b * hc_dim + off;
+    const float * hrow = hidden + (int64_t) b * hc_dim + off;
+    const float * vrow = val + (int64_t) b * H;
     const uint16_t * nk = n_key + off;
     const uint16_t * nq = n_qry + off;
     const uint16_t * nc = n_conv + off;
 
     float sk = 0.0f, sq = 0.0f;
-    for (int i = t; i < 2048; i += 256) {
+    for (int i = t; i < H; i += 256) {
         const float kv = krow[i], hv = hrow[i];
         sk += kv * kv;
         sq += hv * hv;
@@ -670,14 +712,14 @@ __global__ void k_fitq_ple_gate(const float * __restrict__ key_raw, const float 
     if (t == 0) {
         float tk = 0.0f, tq = 0.0f;
         for (int i = 0; i < 8; i++) { tk += shk[i]; tq += shq[i]; }
-        rsk_s = rsqrtf(tk * (1.0f / 2048.0f) + eps);
-        rsq_s = rsqrtf(tq * (1.0f / 2048.0f) + eps);
+        rsk_s = rsqrtf(tk / (float) H + eps);
+        rsq_s = rsqrtf(tq / (float) H + eps);
     }
     __syncthreads();
     const float rsk = rsk_s, rsq = rsq_s;
 
     float dot = 0.0f;
-    for (int i = t; i < 2048; i += 256) {
+    for (int i = t; i < H; i += 256) {
         const float kn = krow[i] * rsk * (1.0f + bf16_to_f32(nk[i]));
         const float qn = hrow[i] * rsq * (1.0f + bf16_to_f32(nq[i]));
         dot += kn * qn;
@@ -689,7 +731,7 @@ __global__ void k_fitq_ple_gate(const float * __restrict__ key_raw, const float 
     if (t == 0) {
         float td = 0.0f;
         for (int i = 0; i < 8; i++) td += shk[i];
-        float g = td * rsqrtf(2048.0f);
+        float g = td * rsqrtf((float) H);
         const float sgn = g > 0.0f ? 1.0f : (g < 0.0f ? -1.0f : 0.0f);
         g = sqrtf(fmaxf(fabsf(g), 1e-6f)) * sgn;
         sg_s = sigmoid_f(g);
@@ -698,8 +740,8 @@ __global__ void k_fitq_ple_gate(const float * __restrict__ key_raw, const float 
     const float sg = sg_s;
 
     float sc = 0.0f;
-    float * gvdst = gated_val + (int64_t) b * 8192 + off;
-    for (int i = t; i < 2048; i += 256) {
+    float * gvdst = gated_val + (int64_t) b * hc_dim + off;
+    for (int i = t; i < H; i += 256) {
         const float gv = sg * vrow[i];
         gvdst[i] = gv;
         sc += gv * gv;
@@ -710,42 +752,41 @@ __global__ void k_fitq_ple_gate(const float * __restrict__ key_raw, const float 
     if (t == 0) {
         float tc = 0.0f;
         for (int i = 0; i < 8; i++) tc += shk[i];
-        rsk_s = rsqrtf(tc * (1.0f / 2048.0f) + eps);
+        rsk_s = rsqrtf(tc / (float) H + eps);
     }
     __syncthreads();
     const float rsc = rsk_s;
-    float * gndst = gv_norm + (int64_t) b * 8192 + off;
-    for (int i = t; i < 2048; i += 256) {
+    float * gndst = gv_norm + (int64_t) b * hc_dim + off;
+    for (int i = t; i < H; i += 256) {
         gndst[i] = gvdst[i] * rsc * (1.0f + bf16_to_f32(nc[i]));
     }
 }
 
-// PLE dilated (d=3, k=4) causal depthwise conv1d + silu + residual add into hidden[B, 8192].
-// conv_state holds [9, 8192] ring buffer of past gv_norm rows. Grid: (8192 / 256), Block: 256.
 __global__ void k_fitq_ple_conv_add(const float * __restrict__ gated_val, const float * __restrict__ gv_norm,
                                     const uint16_t * __restrict__ conv_w, float * __restrict__ conv_state,
-                                    float * __restrict__ hidden, int B, int state_pos, int commit) {
+                                    float * __restrict__ hidden, int hc_dim, int B, int state_pos, int commit) {
     const int c = blockIdx.x * 256 + threadIdx.x;
+    if (c >= hc_dim) return;
     const float w0 = bf16_to_f32(conv_w[c * 4 + 0]);
     const float w1 = bf16_to_f32(conv_w[c * 4 + 1]);
     const float w2 = bf16_to_f32(conv_w[c * 4 + 2]);
     const float w3 = bf16_to_f32(conv_w[c * 4 + 3]);
 
     auto read_tap = [&](int b, int shift) -> float {
-        if (b >= shift) return gv_norm[(int64_t) (b - shift) * 8192 + c];
+        if (b >= shift) return gv_norm[(int64_t) (b - shift) * hc_dim + c];
         const int gpos = state_pos + b - shift;
-        if (gpos >= 0) return conv_state[(int64_t) (gpos % 9) * 8192 + c];
+        if (gpos >= 0) return conv_state[(int64_t) (gpos % 9) * hc_dim + c];
         return 0.0f;
     };
 
     for (int b = 0; b < B; b++) {
         const float acc = read_tap(b, 9) * w0 + read_tap(b, 6) * w1 + read_tap(b, 3) * w2 + read_tap(b, 0) * w3;
-        hidden[(int64_t) b * 8192 + c] += gated_val[(int64_t) b * 8192 + c] + silu_f(acc);
+        hidden[(int64_t) b * hc_dim + c] += gated_val[(int64_t) b * hc_dim + c] + silu_f(acc);
     }
     if (commit) {
         const int b0 = B > 9 ? B - 9 : 0;
         for (int b = b0; b < B; b++) {
-            conv_state[(int64_t) ((state_pos + b) % 9) * 8192 + c] = gv_norm[(int64_t) b * 8192 + c];
+            conv_state[(int64_t) ((state_pos + b) % 9) * hc_dim + c] = gv_norm[(int64_t) b * hc_dim + c];
         }
     }
 }
@@ -790,7 +831,7 @@ __global__ void k_fitq_gdn_step(float * __restrict__ state, float * __restrict__
                                 const float * __restrict__ b_in, const uint16_t * __restrict__ a_log,
                                 const uint16_t * __restrict__ dt_bias, const uint16_t * __restrict__ norm_w,
                                 float * __restrict__ out, int hk, int hv, int z_stride, int ab_stride,
-                                int B, float eps, int commit) {
+                                int B, float eps, int commit, int gate_is_silu) {
     const int h = blockIdx.x;
     const int tid = threadIdx.x;
     const int j = tid & 127;
@@ -886,7 +927,8 @@ __global__ void k_fitq_gdn_step(float * __restrict__ state, float * __restrict__
         __syncthreads();
         if (half == 0) {
             const float zv = z[(int64_t) b * z_stride + h * 128 + j];
-            out[(int64_t) b * hv * 128 + h * 128 + j] = (red_sh[0][j] * wred[0] * nw) * sigmoid_f(zv);
+            const float gv = gate_is_silu ? silu_f(zv) : sigmoid_f(zv);
+            out[(int64_t) b * hv * 128 + h * 128 + j] = (red_sh[0][j] * wred[0] * nw) * gv;
         }
         if (snap_states) {
             float * s_snap = snap_states + ((int64_t) b * hv + h) * 16384;
@@ -924,14 +966,15 @@ __global__ void k_fitq_qsa_prep(const float * __restrict__ qg_in, const float * 
                                 const float * __restrict__ v_in,
                                 const uint16_t * __restrict__ q_nw, const uint16_t * __restrict__ k_nw,
                                 float * __restrict__ q_out, _Float16 * __restrict__ kc, _Float16 * __restrict__ vc,
-                                int hq, int hkv, int kv_stride, int pos0, float eps, int commit) {
+                                int hq, int hkv, int kv_stride, int pos0, int rotary_dim, float rope_theta,
+                                float eps, int commit) {
     const int h = blockIdx.x, b = blockIdx.y, d = threadIdx.x;
     const bool is_q = h < hq;
     const int kh = h - hq;
     const float x = is_q ? qg_in[(int64_t) b * hq * 512 + h * 512 + d]
                          : k_in[(int64_t) b * kv_stride + kh * 256 + d];
     float sq = fsum_wave(x * x);
-    __shared__ float sh[8], vec[64], rs_s;
+    __shared__ float sh[8], vec[128], rs_s;
     if ((d & 31) == 0) sh[d >> 5] = sq;
     __syncthreads();
     if (d == 0) {
@@ -942,14 +985,15 @@ __global__ void k_fitq_qsa_prep(const float * __restrict__ qg_in, const float * 
     __syncthreads();
     const float w = 1.0f + bf16_to_f32((is_q ? q_nw : k_nw)[d]);
     float val = x * rs_s * w;
-    if (d < 64) vec[d] = val;
+    if (d < rotary_dim) vec[d] = val;
     __syncthreads();
-    if (d < 64) {
-        const int half_i = d & 31;
-        const float inv_f = powf(10000000.0f, -((float) (2 * half_i) / 64.0f));
+    if (d < rotary_dim) {
+        const int half_r = rotary_dim >> 1;
+        const int half_i = d < half_r ? d : (d - half_r);
+        const float inv_f = powf(rope_theta, -((float) (2 * half_i) / (float) rotary_dim));
         const float ang = (float) (pos0 + b) * inv_f;
         const float cs = cosf(ang), sn = sinf(ang);
-        const float partner = d < 32 ? -vec[d + 32] : vec[d - 32];
+        const float partner = d < half_r ? -vec[d + half_r] : vec[d - half_r];
         val = val * cs + partner * sn;
     }
     if (is_q) {
@@ -965,9 +1009,10 @@ __global__ void k_fitq_qsa_prep(const float * __restrict__ qg_in, const float * 
 // Grid: (hq, B), Block: 32 (1 wave; each lane holds 8 dims = 16 bytes of fp16 KV!).
 __global__ void k_fitq_qsa_attn(const float * __restrict__ q_in, const float * __restrict__ qg_in,
                                 const _Float16 * __restrict__ kc, const _Float16 * __restrict__ vc,
-                                float * __restrict__ out, int hq, int hkv, int pos0) {
+                                float * __restrict__ out, int hq, int hkv, int q_head_start,
+                                int kv_head_start, int kv_group_size, int pos0) {
     const int h = blockIdx.x, b = blockIdx.y, lane = threadIdx.x;
-    const int kh = h / (hq / hkv);
+    const int kh = (q_head_start + h) / kv_group_size - kv_head_start;
     const int kv_len = pos0 + b + 1;
     const int d0 = lane * 8;
     const float4 q0 = *(const float4 *) (q_in + (int64_t) b * hq * 256 + h * 256 + d0);
@@ -1233,10 +1278,11 @@ __global__ void k_fitq_qsa_attn_sparse(const float * __restrict__ q_in, const in
                                        const int32_t * __restrict__ sel_n, const _Float16 * __restrict__ kc,
                                        const _Float16 * __restrict__ vc, float * __restrict__ pm,
                                        float * __restrict__ pl, float * __restrict__ pacc, int hq, int hkv,
+                                       int q_head_start, int kv_head_start, int kv_group_size,
                                        int pos0, int B) {
     const int h = blockIdx.x, s = blockIdx.y, b = blockIdx.z, lane = threadIdx.x;
     if (b >= B) return;
-    const int kh = h / (hq / hkv);
+    const int kh = (q_head_start + h) / kv_group_size - kv_head_start;
     const int nsel = sel_n[b];
     const int chunk = (nsel + 7) / 8;
     const int g_lo = s * chunk;
@@ -1299,37 +1345,38 @@ __global__ void k_fitq_qsa_attn_merge(const float * __restrict__ pm, const float
     out[(int64_t) b * hq * 256 + h * 256 + d] = (l > 0.0f ? acc / l : 0.0f) * sigmoid_f(gate);
 }
 
-// MoE router: fp32 softmax over 256 experts -> parallel wave top-8 -> normalize. Grid: (B), Block: 256.
 __global__ void k_fitq_moe_route(const float * __restrict__ logits, int32_t * __restrict__ tok_idx,
-                                 int32_t * __restrict__ exp_ids, float * __restrict__ exp_weights) {
+                                 int32_t * __restrict__ exp_ids, float * __restrict__ exp_weights,
+                                 int n_experts, int top_k, int expert_start, int expert_end) {
     const int b = blockIdx.x, t = threadIdx.x;
     const int wid = t >> 5, lane = t & 31;
-    const float x = logits[(int64_t) b * 256 + t];
+    const int nwaves = blockDim.x >> 5;
+    const float x = t < n_experts ? logits[(int64_t) b * n_experts + t] : -1e30f;
 
-    __shared__ float sh_v[8], w_sel[8];
-    __shared__ int sh_i[8], i_sel[8];
+    __shared__ float sh_v[16], w_sel[16];
+    __shared__ int sh_i[16], i_sel[16];
     float mx = fmax_wave(x);
     if (lane == 0) sh_v[wid] = mx;
     __syncthreads();
     if (t == 0) {
         float m = sh_v[0];
-        for (int i = 1; i < 8; i++) m = fmaxf(m, sh_v[i]);
+        for (int i = 1; i < nwaves; i++) m = fmaxf(m, sh_v[i]);
         sh_v[0] = m;
     }
     __syncthreads();
-    const float ex = expf(x - sh_v[0]);
+    const float ex = t < n_experts ? expf(x - sh_v[0]) : 0.0f;
     float sm = fsum_wave(ex);
     if (lane == 0) sh_v[wid] = sm;
     __syncthreads();
     if (t == 0) {
         float tot = 0.0f;
-        for (int i = 0; i < 8; i++) tot += sh_v[i];
+        for (int i = 0; i < nwaves; i++) tot += sh_v[i];
         sh_v[0] = 1.0f / tot;
     }
     __syncthreads();
-    float pval = ex * sh_v[0];
+    float pval = t < n_experts ? (ex * sh_v[0]) : -1.0f;
 
-    for (int k = 0; k < 8; k++) {
+    for (int k = 0; k < top_k; k++) {
         float v = pval;
         int idx = t;
         #pragma unroll
@@ -1343,7 +1390,7 @@ __global__ void k_fitq_moe_route(const float * __restrict__ logits, int32_t * __
         if (t == 0) {
             float bv = sh_v[0];
             int bi = sh_i[0];
-            for (int w = 1; w < 8; w++) {
+            for (int w = 1; w < nwaves; w++) {
                 if (sh_v[w] > bv || (sh_v[w] == bv && sh_i[w] < bi)) {
                     bv = sh_v[w]; bi = sh_i[w];
                 }
@@ -1355,63 +1402,74 @@ __global__ void k_fitq_moe_route(const float * __restrict__ logits, int32_t * __
         if (t == i_sel[k]) pval = -1.0f;
     }
 
-    if (t < 8) {
+    if (t < top_k) {
         float wsum = 0.0f;
-        for (int k = 0; k < 8; k++) wsum += w_sel[k];
-        const int p = b * 8 + t;
+        for (int k = 0; k < top_k; k++) wsum += w_sel[k];
+        const int p = b * top_k + t;
+        const int gid = i_sel[t];
+        const bool owned = (gid >= expert_start && gid < expert_end);
         tok_idx[p] = b;
-        exp_ids[p] = i_sel[t];
-        exp_weights[p] = w_sel[t] / wsum;
+        exp_ids[p] = owned ? (gid - expert_start) : -1;
+        exp_weights[p] = owned ? (w_sel[t] / wsum) : 0.0f;
     }
 }
 
-// Fused MoE gate_up H_128 unrotation + SwiGLU + per-expert down sign_in + H_256 + int8 quant!
-// gu_y: [n_pairs, 512] (256 gate + 256 up per rank at TP=2).
-// gu_out_signs: [256, 16] u32 (512 bits per expert). down_in_signs: [256, 8] u32 (256 bits per expert).
-// Grid: (n_pairs), Block: 128 (4 waves).
 __global__ void k_fitq_moe_swiglu_had_quant(const float * __restrict__ gu_y,
                                             const uint32_t * __restrict__ gu_out_signs,
                                             const uint32_t * __restrict__ down_in_signs,
                                             const int32_t * __restrict__ exp_ids,
                                             int8_t * __restrict__ xq, float * __restrict__ xd,
-                                            float * __restrict__ xtot, int xs) {
+                                            float * __restrict__ xtot, int xs,
+                                            int inter_local, int down_rot_in) {
     const int p = blockIdx.x, t = threadIdx.x;
     const int wid = t >> 5, lane = t & 31;
     const int e = exp_ids[p];
-    const float * yrow = gu_y + (int64_t) p * 512 + wid * 128;
-    const uint32_t * gsigns = gu_out_signs + (int64_t) e * 16;
+    if (e < 0) return;
+    const int gu_rows = 2 * inter_local;
+    const uint32_t * gsigns = gu_out_signs + (int64_t) e * (gu_rows >> 5);
 
-    float v0 = yrow[4 * lane + 0], v1 = yrow[4 * lane + 1], v2 = yrow[4 * lane + 2], v3 = yrow[4 * lane + 3];
-    wave_had128_signs(v0, v1, v2, v3, gsigns, wid * 128, lane);
-
-    __shared__ float sh[512];
-    sh[wid * 128 + 4 * lane + 0] = v0;
-    sh[wid * 128 + 4 * lane + 1] = v1;
-    sh[wid * 128 + 4 * lane + 2] = v2;
-    sh[wid * 128 + 4 * lane + 3] = v3;
+    __shared__ float sh[2048];
+    const int n_groups = gu_rows >> 7;
+    for (int g = wid; g < n_groups; g += 4) {
+        const float * yrow = gu_y + (int64_t) p * gu_rows + g * 128;
+        float v0 = yrow[4 * lane + 0], v1 = yrow[4 * lane + 1], v2 = yrow[4 * lane + 2], v3 = yrow[4 * lane + 3];
+        wave_had128_signs(v0, v1, v2, v3, gsigns, g * 128, lane);
+        sh[g * 128 + 4 * lane + 0] = v0;
+        sh[g * 128 + 4 * lane + 1] = v1;
+        sh[g * 128 + 4 * lane + 2] = v2;
+        sh[g * 128 + 4 * lane + 3] = v3;
+    }
     __syncthreads();
 
-    // SwiGLU + down sign_in + 1/sqrt(256) into sh[0..256]
-    const uint32_t * dsigns = down_in_signs + (int64_t) e * 8;
-    for (int i = t; i < 256; i += 128) {
-        float act = silu_f(sh[i]) * sh[256 + i] * (1.0f / 16.0f);
+    const uint32_t * dsigns = down_in_signs + (int64_t) e * (inter_local >> 5);
+    const int bsize = down_rot_in > 1 ? down_rot_in : inter_local;
+    const float inv_s = down_rot_in > 1 ? rsqrtf((float) down_rot_in) : 1.0f;
+    for (int i = t; i < inter_local; i += 128) {
+        float act = silu_f(sh[i]) * sh[inter_local + i] * inv_s;
         if ((dsigns[i >> 5] >> (i & 31)) & 1u) act = -act;
         sh[i] = act;
     }
     __syncthreads();
 
-    // In-LDS H_256 (8 stages, 128 pairs -> 1 pair per thread!)
-    for (int h = 1; h < 256; h <<= 1) {
-        const int j = ((t / h) * (2 * h)) + (t % h);
-        const float a = sh[j], c = sh[j + h];
-        sh[j]     = a + c;
-        sh[j + h] = a - c;
-        __syncthreads();
+    if (down_rot_in > 1) {
+        const int n_seg = inter_local / bsize;
+        const int half_b = bsize >> 1;
+        for (int seg = 0; seg < n_seg; seg++) {
+            float * base = sh + seg * bsize;
+            for (int h = 1; h < bsize; h <<= 1) {
+                for (int idx = t; idx < half_b; idx += 128) {
+                    const int j = ((idx / h) * (2 * h)) + (idx % h);
+                    const float a = base[j], c = base[j + h];
+                    base[j]     = a + c;
+                    base[j + h] = a - c;
+                }
+                __syncthreads();
+            }
+        }
     }
 
-    // Quantize 256 elements (8 blocks of 32)
     float local_sum = 0.0f;
-    for (int i = t; i < 256; i += 128) {
+    for (int i = t; i < inter_local; i += 128) {
         const float v = sh[i];
         const float amax = fmax_wave(fabsf(v));
         const float d = amax * (1.0f / 127.0f);
@@ -1432,26 +1490,27 @@ __global__ void k_fitq_moe_swiglu_had_quant(const float * __restrict__ gu_y,
     if (t == 0) xtot[p] = wsum[0] + wsum[1] + wsum[2] + wsum[3];
 }
 
-// Fused MoE down H_128 unrotation + weighted sum across top-8 experts -> mlp_out[B, 2048].
-// Grid: (16, B), Block: 32.
 __global__ void k_fitq_moe_down_unrot_reduce(const float * __restrict__ down_y,
                                              const uint32_t * __restrict__ down_out_signs,
                                              const int32_t * __restrict__ exp_ids,
                                              const float * __restrict__ exp_weights,
-                                             float * __restrict__ mlp_out) {
+                                             float * __restrict__ mlp_out,
+                                             int hidden, int top_k) {
     const int g = blockIdx.x, b = blockIdx.y, lane = threadIdx.x;
     const int r0 = g * 128;
+    const int sign_words = hidden >> 5;
     float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-    for (int k = 0; k < 8; k++) {
-        const int p = b * 8 + k;
+    for (int k = 0; k < top_k; k++) {
+        const int p = b * top_k + k;
         const int e = exp_ids[p];
+        if (e < 0) continue;
         const float w = exp_weights[p];
-        const float * yrow = down_y + (int64_t) p * 2048 + r0;
+        const float * yrow = down_y + (int64_t) p * hidden + r0;
         float v0 = yrow[4 * lane + 0], v1 = yrow[4 * lane + 1], v2 = yrow[4 * lane + 2], v3 = yrow[4 * lane + 3];
-        wave_had128_signs(v0, v1, v2, v3, down_out_signs + (int64_t) e * 64, r0, lane);
+        wave_had128_signs(v0, v1, v2, v3, down_out_signs + (int64_t) e * sign_words, r0, lane);
         s0 += w * v0; s1 += w * v1; s2 += w * v2; s3 += w * v3;
     }
-    float * dst = mlp_out + (int64_t) b * 2048 + r0 + 4 * lane;
+    float * dst = mlp_out + (int64_t) b * hidden + r0 + 4 * lane;
     dst[0] = s0; dst[1] = s1; dst[2] = s2; dst[3] = s3;
 }
 
@@ -1464,6 +1523,7 @@ __global__ void k_fitq_shared_swiglu(const float * __restrict__ gate, const floa
 __global__ void k_fitq_shared_gate_add(float * __restrict__ mlp_out, const float * __restrict__ shared_out,
                                        const float * __restrict__ gate_scalar, int D) {
     const int d = blockIdx.x * 256 + threadIdx.x;
+    if (d >= D) return;
     const int b = blockIdx.y;
     const float g = sigmoid_f(gate_scalar[b]);
     mlp_out[(int64_t) b * D + d] += g * shared_out[(int64_t) b * D + d];
@@ -1664,51 +1724,204 @@ __global__ void k_fitq_plain8_sdot4(const uint8_t * __restrict__ u8_w, const _Fl
 
 // Fused HC-4 step 2b: H_128 unrot + out_signs + SiLU + w_up sign_in + H_256 + int8 quant on lora[B, 256].
 // Grid: (B), Block: 128 (4 waves).
+__global__ void k_fitq_hc_norm_quant_inject_gen(const float * __restrict__ x,
+                                                const uint16_t * __restrict__ hc_norm_w,
+                                                const uint16_t * __restrict__ w_inject,
+                                                const uint32_t * __restrict__ sign_in,
+                                                float * __restrict__ normed,
+                                                float * __restrict__ inj_out,
+                                                int8_t * __restrict__ xq, float * __restrict__ xd,
+                                                float * __restrict__ xtot, int xs,
+                                                int H, int rot_in, float eps) {
+    extern __shared__ float sh[];
+    const int b = blockIdx.y, t = threadIdx.x;
+    const int wid = t >> 5, lane = t & 31;
+    const int s_id = t >> 6, st = t & 63;
+    const int hc_dim = 4 * H;
+
+    const float * x_s = x + (int64_t) b * hc_dim + s_id * H;
+    const uint16_t * nw_s = hc_norm_w + s_id * H;
+    float * nr_s = normed + (int64_t) b * hc_dim + s_id * H;
+
+    float ss = 0.0f;
+    for (int i = st; i < H; i += 64) {
+        const float v = x_s[i];
+        ss += v * v;
+    }
+    ss = fsum_wave(ss);
+    __shared__ float red[8], rs_s[4];
+    if (lane == 0) red[wid] = ss;
+    __syncthreads();
+    if (t < 4) {
+        rs_s[t] = rsqrtf((red[2 * t] + red[2 * t + 1]) / (float) H + eps);
+    }
+    __syncthreads();
+
+    const float rs = rs_s[s_id];
+    for (int i = st; i < H; i += 64) {
+        nr_s[i] = x_s[i] * rs * (1.0f + bf16_to_f32(nw_s[i]));
+    }
+    __syncthreads();
+
+    const float * nr_all = normed + (int64_t) b * hc_dim;
+    float inj0 = 0.0f, inj1 = 0.0f, inj2 = 0.0f, inj3 = 0.0f;
+    for (int g = t; g < hc_dim; g += 256) {
+        const float sv = nr_all[g] * 0.25f;
+        inj0 += sv * bf16_to_f32(w_inject[(int64_t) 0 * hc_dim + g]);
+        inj1 += sv * bf16_to_f32(w_inject[(int64_t) 1 * hc_dim + g]);
+        inj2 += sv * bf16_to_f32(w_inject[(int64_t) 2 * hc_dim + g]);
+        inj3 += sv * bf16_to_f32(w_inject[(int64_t) 3 * hc_dim + g]);
+    }
+    inj0 = fsum_wave(inj0); inj1 = fsum_wave(inj1);
+    inj2 = fsum_wave(inj2); inj3 = fsum_wave(inj3);
+    __shared__ float inj_w[4][8];
+    if (lane == 0) {
+        inj_w[0][wid] = inj0; inj_w[1][wid] = inj1;
+        inj_w[2][wid] = inj2; inj_w[3][wid] = inj3;
+    }
+    __syncthreads();
+    if (t < 4) {
+        float sum = 0.0f;
+        for (int w = 0; w < 8; w++) sum += inj_w[t][w];
+        inj_out[(int64_t) b * 4 + t] = sum;
+    }
+
+    const int bsize = rot_in > 1 ? rot_in : hc_dim;
+    const int n_seg = hc_dim / bsize;
+    const float inv_s = rot_in > 1 ? rsqrtf((float) rot_in) : 1.0f;
+    float local_sum = 0.0f;
+
+    for (int seg = 0; seg < n_seg; seg++) {
+        const int base = seg * bsize;
+        for (int i = t; i < bsize; i += 256) {
+            const int g = base + i;
+            float v = nr_all[g] * 0.25f * inv_s;
+            if (sign_in && ((sign_in[g >> 5] >> (g & 31)) & 1u)) v = -v;
+            sh[i] = v;
+        }
+        __syncthreads();
+
+        if (rot_in > 1) {
+            const int half_b = bsize >> 1;
+            for (int h = 1; h < bsize; h <<= 1) {
+                for (int idx = t; idx < half_b; idx += 256) {
+                    const int j = ((idx / h) * (2 * h)) + (idx % h);
+                    const float a = sh[j], c = sh[j + h];
+                    sh[j]     = a + c;
+                    sh[j + h] = a - c;
+                }
+                __syncthreads();
+            }
+        }
+
+        for (int i = t; i < bsize; i += 256) {
+            const float v = sh[i];
+            const float amax = fmax_wave(fabsf(v));
+            const float d = amax * (1.0f / 127.0f);
+            const int qi = __float2int_rn(d > 0.0f ? v / d : 0.0f);
+            const int8_t qs = (int8_t) (qi < -127 ? -127 : (qi > 127 ? 127 : qi));
+            const int blk = (base + i) >> 5;
+            const int64_t cell = (int64_t) blk * xs + b;
+            xq[cell * 32 + lane] = qs;
+            const float qsum = fsum_wave((float) qs);
+            if (lane == 0) {
+                xd[cell] = d;
+                local_sum += d * qsum;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (lane == 0) red[wid] = local_sum;
+    __syncthreads();
+    if (t == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < 8; w++) tot += red[w];
+        xtot[b] = tot;
+    }
+}
+
 __global__ void k_fitq_hc_lora_act_quant(const float * __restrict__ lora_in,
                                          const uint32_t * __restrict__ down_out_signs,
                                          const uint32_t * __restrict__ up_in_signs,
                                          int8_t * __restrict__ xq, float * __restrict__ xd,
-                                         float * __restrict__ xtot, int xs) {
+                                         float * __restrict__ xtot, int xs,
+                                         int hc_rank, int down_rot_out, int up_rot_in) {
     const int b = blockIdx.x, t = threadIdx.x;
     const int wid = t >> 5, lane = t & 31;
-    __shared__ float sh[256];
+    __shared__ float sh[512];
 
-    // Waves 0 and 1 run H_128 + down_out_signs on lora_in[b, 0..128] and [128..256]
-    if (wid < 2) {
-        const int r0 = wid * 128;
-        const float * row = lora_in + (int64_t) b * 256 + r0;
-        float v0 = row[4 * lane + 0], v1 = row[4 * lane + 1], v2 = row[4 * lane + 2], v3 = row[4 * lane + 3];
-        wave_had128_signs(v0, v1, v2, v3, down_out_signs, r0, lane);
-        v0 = silu_f(v0) * (1.0f / 16.0f);
-        v1 = silu_f(v1) * (1.0f / 16.0f);
-        v2 = silu_f(v2) * (1.0f / 16.0f);
-        v3 = silu_f(v3) * (1.0f / 16.0f);
-        if (up_in_signs) {
-            const int base = r0 + 4 * lane;
-            if ((up_in_signs[(base + 0) >> 5] >> ((base + 0) & 31)) & 1u) v0 = -v0;
-            if ((up_in_signs[(base + 1) >> 5] >> ((base + 1) & 31)) & 1u) v1 = -v1;
-            if ((up_in_signs[(base + 2) >> 5] >> ((base + 2) & 31)) & 1u) v2 = -v2;
-            if ((up_in_signs[(base + 3) >> 5] >> ((base + 3) & 31)) & 1u) v3 = -v3;
+    if (down_rot_out == 128 && (hc_rank & 127) == 0) {
+        const int n_groups = hc_rank >> 7;
+        for (int g = wid; g < n_groups; g += 4) {
+            const int r0 = g * 128;
+            const float * row = lora_in + (int64_t) b * hc_rank + r0;
+            float v0 = row[4 * lane + 0], v1 = row[4 * lane + 1], v2 = row[4 * lane + 2], v3 = row[4 * lane + 3];
+            wave_had128_signs(v0, v1, v2, v3, down_out_signs, r0, lane);
+            sh[r0 + 4 * lane + 0] = v0;
+            sh[r0 + 4 * lane + 1] = v1;
+            sh[r0 + 4 * lane + 2] = v2;
+            sh[r0 + 4 * lane + 3] = v3;
         }
-        sh[r0 + 4 * lane + 0] = v0;
-        sh[r0 + 4 * lane + 1] = v1;
-        sh[r0 + 4 * lane + 2] = v2;
-        sh[r0 + 4 * lane + 3] = v3;
+        __syncthreads();
+    } else {
+        const float * row = lora_in + (int64_t) b * hc_rank;
+        for (int i = t; i < hc_rank; i += 128) sh[i] = row[i];
+        __syncthreads();
+        if (down_rot_out > 1) {
+            const int n_seg = hc_rank / down_rot_out;
+            const int half_b = down_rot_out >> 1;
+            const float inv_d = rsqrtf((float) down_rot_out);
+            for (int seg = 0; seg < n_seg; seg++) {
+                float * base = sh + seg * down_rot_out;
+                for (int h = 1; h < down_rot_out; h <<= 1) {
+                    for (int idx = t; idx < half_b; idx += 128) {
+                        const int j = ((idx / h) * (2 * h)) + (idx % h);
+                        const float a = base[j], c = base[j + h];
+                        base[j]     = a + c;
+                        base[j + h] = a - c;
+                    }
+                    __syncthreads();
+                }
+            }
+            for (int i = t; i < hc_rank; i += 128) sh[i] *= inv_d;
+            __syncthreads();
+        }
+        if (down_out_signs) {
+            for (int i = t; i < hc_rank; i += 128) {
+                if ((down_out_signs[i >> 5] >> (i & 31)) & 1u) sh[i] = -sh[i];
+            }
+            __syncthreads();
+        }
+    }
+
+    const float inv_u = up_rot_in > 1 ? rsqrtf((float) up_rot_in) : 1.0f;
+    for (int i = t; i < hc_rank; i += 128) {
+        float v = silu_f(sh[i]) * inv_u;
+        if (up_in_signs && ((up_in_signs[i >> 5] >> (i & 31)) & 1u)) v = -v;
+        sh[i] = v;
     }
     __syncthreads();
 
-    // In-LDS H_256 (8 stages, 128 threads = 1 pair per thread)
-    for (int h = 1; h < 256; h <<= 1) {
-        const int j = ((t / h) * (2 * h)) + (t % h);
-        const float a = sh[j], c = sh[j + h];
-        sh[j]     = a + c;
-        sh[j + h] = a - c;
-        __syncthreads();
+    if (up_rot_in > 1) {
+        const int n_seg = hc_rank / up_rot_in;
+        const int half_b = up_rot_in >> 1;
+        for (int seg = 0; seg < n_seg; seg++) {
+            float * base = sh + seg * up_rot_in;
+            for (int h = 1; h < up_rot_in; h <<= 1) {
+                for (int idx = t; idx < half_b; idx += 128) {
+                    const int j = ((idx / h) * (2 * h)) + (idx % h);
+                    const float a = base[j], c = base[j + h];
+                    base[j]     = a + c;
+                    base[j + h] = a - c;
+                }
+                __syncthreads();
+            }
+        }
     }
 
-    // Quantize 256 elements (8 blocks of 32)
     float local_sum = 0.0f;
-    for (int i = t; i < 256; i += 128) {
+    for (int i = t; i < hc_rank; i += 128) {
         const float v = sh[i];
         const float amax = fmax_wave(fabsf(v));
         const float d = amax * (1.0f / 127.0f);
@@ -1729,13 +1942,12 @@ __global__ void k_fitq_hc_lora_act_quant(const float * __restrict__ lora_in,
     if (t == 0) xtot[b] = wsum[0] + wsum[1] + wsum[2] + wsum[3];
 }
 
-// Fused HC-4 step 3: w_up [8192, 256] plain8 + H_128 + out_signs + sigmoid + hc_mix_combine -> mixed[B, 2048]!
-// Reuses w_up across up to BT tokens (at B=8, reads w_up ONCE instead of 8x!).
 template <int BT>
 __global__ void k_fitq_hc_up_combine(const uint8_t * __restrict__ u8_w, const _Float16 * __restrict__ s_row,
                                      const uint32_t * __restrict__ out_signs,
                                      const int8_t * __restrict__ xq, const float * __restrict__ xd, int xs,
-                                     const float * __restrict__ normed, float * __restrict__ mixed, int B) {
+                                     const float * __restrict__ normed, float * __restrict__ mixed,
+                                     int H, int hc_rank, int B) {
     const int g = blockIdx.x;
     const int b0 = blockIdx.y * BT;
     const int nb = (B - b0) < BT ? (B - b0) : BT;
@@ -1743,78 +1955,111 @@ __global__ void k_fitq_hc_up_combine(const uint8_t * __restrict__ u8_w, const _F
     const int s = wid >> 2;
     const int w_in_s = wid & 3;
     const int d0 = g * 128;
-    const int r0 = s * 2048 + d0;
+    const int r0 = s * H + d0;
+    const int hc_dim = 4 * H;
+    const int n_words = hc_rank >> 2;
+    const int n_blks = hc_rank >> 5;
 
-    __shared__ int xq_sh[BT][64];
-    __shared__ float xd_sh[BT][8];
+    __shared__ int xq_sh[BT][128];
+    __shared__ float xd_sh[BT][16];
     for (int t = 0; t < nb; t++) {
-        if (tid < 64) {
+        if (tid < n_words) {
             const int blk = tid >> 3;
             const int word = tid & 7;
             const int64_t cell = (int64_t) blk * xs + (b0 + t);
             xq_sh[t][tid] = *(const int *) (xq + cell * 32 + word * 4);
         }
-        if (tid < 8) {
+        if (tid < n_blks) {
             xd_sh[t][tid] = xd[(int64_t) tid * xs + (b0 + t)];
         }
     }
     __syncthreads();
 
-    int x0[BT], x1[BT];
-    float dx[BT];
-    #pragma unroll
-    for (int t = 0; t < BT; t++) {
-        if (t < nb) {
-            x0[t] = xq_sh[t][2 * lane + 0];
-            x1[t] = xq_sh[t][2 * lane + 1];
-            dx[t] = xd_sh[t][lane >> 2];
-        }
-    }
-
     __shared__ float y_sh[BT][4][128];
-    const uint2 * wbase = (const uint2 *) (u8_w + (int64_t) r0 * 256);
+    const uint8_t * w_row_base = u8_w + (int64_t) r0 * hc_rank;
     const int rb = w_in_s * 32;
-    #pragma unroll 4
-    for (int ri = 0; ri < 32; ri += 4) {
-        const int r = rb + ri;
-        const uint2 a0 = wbase[(int64_t) (r + 0) * 32 + lane];
-        const uint2 a1 = wbase[(int64_t) (r + 1) * 32 + lane];
-        const uint2 a2 = wbase[(int64_t) (r + 2) * 32 + lane];
-        const uint2 a3 = wbase[(int64_t) (r + 3) * 32 + lane];
-        const int w00 = (int) (a0.x ^ 0x80808080u), w01 = (int) (a0.y ^ 0x80808080u);
-        const int w10 = (int) (a1.x ^ 0x80808080u), w11 = (int) (a1.y ^ 0x80808080u);
-        const int w20 = (int) (a2.x ^ 0x80808080u), w21 = (int) (a2.y ^ 0x80808080u);
-        const int w30 = (int) (a3.x ^ 0x80808080u), w31 = (int) (a3.y ^ 0x80808080u);
-        const float sr0 = (float) s_row[r0 + r + 0];
-        const float sr1 = (float) s_row[r0 + r + 1];
-        const float sr2 = (float) s_row[r0 + r + 2];
-        const float sr3 = (float) s_row[r0 + r + 3];
+    if (hc_rank == 256) {
+        int x0[BT], x1[BT];
+        float dx[BT];
         #pragma unroll
         for (int t = 0; t < BT; t++) {
             if (t < nb) {
-                const float s0 = fsum_wave((float) sdot4_i8(w01, x1[t], sdot4_i8(w00, x0[t], 0)) * dx[t]);
-                const float s1 = fsum_wave((float) sdot4_i8(w11, x1[t], sdot4_i8(w10, x0[t], 0)) * dx[t]);
-                const float s2 = fsum_wave((float) sdot4_i8(w21, x1[t], sdot4_i8(w20, x0[t], 0)) * dx[t]);
-                const float s3 = fsum_wave((float) sdot4_i8(w31, x1[t], sdot4_i8(w30, x0[t], 0)) * dx[t]);
-                if (lane == 0) {
-                    y_sh[t][s][r + 0] = s0 * sr0;
-                    y_sh[t][s][r + 1] = s1 * sr1;
-                    y_sh[t][s][r + 2] = s2 * sr2;
-                    y_sh[t][s][r + 3] = s3 * sr3;
+                x0[t] = xq_sh[t][2 * lane + 0];
+                x1[t] = xq_sh[t][2 * lane + 1];
+                dx[t] = xd_sh[t][lane >> 2];
+            }
+        }
+        const uint2 * wbase = (const uint2 *) w_row_base;
+        #pragma unroll 4
+        for (int ri = 0; ri < 32; ri += 4) {
+            const int r = rb + ri;
+            const uint2 a0 = wbase[(int64_t) (r + 0) * 32 + lane];
+            const uint2 a1 = wbase[(int64_t) (r + 1) * 32 + lane];
+            const uint2 a2 = wbase[(int64_t) (r + 2) * 32 + lane];
+            const uint2 a3 = wbase[(int64_t) (r + 3) * 32 + lane];
+            const int w00 = (int) (a0.x ^ 0x80808080u), w01 = (int) (a0.y ^ 0x80808080u);
+            const int w10 = (int) (a1.x ^ 0x80808080u), w11 = (int) (a1.y ^ 0x80808080u);
+            const int w20 = (int) (a2.x ^ 0x80808080u), w21 = (int) (a2.y ^ 0x80808080u);
+            const int w30 = (int) (a3.x ^ 0x80808080u), w31 = (int) (a3.y ^ 0x80808080u);
+            const float sr0 = (float) s_row[r0 + r + 0];
+            const float sr1 = (float) s_row[r0 + r + 1];
+            const float sr2 = (float) s_row[r0 + r + 2];
+            const float sr3 = (float) s_row[r0 + r + 3];
+            #pragma unroll
+            for (int t = 0; t < BT; t++) {
+                if (t < nb) {
+                    const float s0 = fsum_wave((float) sdot4_i8(w01, x1[t], sdot4_i8(w00, x0[t], 0)) * dx[t]);
+                    const float s1 = fsum_wave((float) sdot4_i8(w11, x1[t], sdot4_i8(w10, x0[t], 0)) * dx[t]);
+                    const float s2 = fsum_wave((float) sdot4_i8(w21, x1[t], sdot4_i8(w20, x0[t], 0)) * dx[t]);
+                    const float s3 = fsum_wave((float) sdot4_i8(w31, x1[t], sdot4_i8(w30, x0[t], 0)) * dx[t]);
+                    if (lane == 0) {
+                        y_sh[t][s][r + 0] = s0 * sr0;
+                        y_sh[t][s][r + 1] = s1 * sr1;
+                        y_sh[t][s][r + 2] = s2 * sr2;
+                        y_sh[t][s][r + 3] = s3 * sr3;
+                    }
+                }
+            }
+        }
+    } else {
+        for (int ri = 0; ri < 32; ri++) {
+            const int r = rb + ri;
+            const uint8_t * wr = w_row_base + (int64_t) r * hc_rank;
+            const float sr = (float) s_row[r0 + r];
+            float acc[BT] = {};
+            for (int blk0 = 0; blk0 < n_blks; blk0 += 8) {
+                const int blk = blk0 + (lane >> 2);
+                if (blk < n_blks) {
+                    const uint2 a = *(const uint2 *) (wr + (blk0 << 5) + (lane << 3));
+                    const int w0 = (int) (a.x ^ 0x80808080u), w1 = (int) (a.y ^ 0x80808080u);
+                    const int xi0 = (blk0 << 3) + 2 * lane;
+                    #pragma unroll
+                    for (int t = 0; t < BT; t++) {
+                        if (t < nb) {
+                            acc[t] += (float) sdot4_i8(w1, xq_sh[t][xi0 + 1],
+                                                       sdot4_i8(w0, xq_sh[t][xi0], 0)) * xd_sh[t][blk];
+                        }
+                    }
+                }
+            }
+            #pragma unroll
+            for (int t = 0; t < BT; t++) {
+                if (t < nb) {
+                    const float sv = fsum_wave(acc[t]);
+                    if (lane == 0) y_sh[t][s][r] = sv * sr;
                 }
             }
         }
     }
     __syncthreads();
 
-    // All 16 waves (4 per stream) process tokens t in 0..nb in parallel!
     for (int t = w_in_s; t < nb; t += 4) {
         float v0 = y_sh[t][s][4 * lane + 0];
         float v1 = y_sh[t][s][4 * lane + 1];
         float v2 = y_sh[t][s][4 * lane + 2];
         float v3 = y_sh[t][s][4 * lane + 3];
         wave_had128_signs(v0, v1, v2, v3, out_signs, r0, lane);
-        const float * nrow = normed + (int64_t) (b0 + t) * 8192 + r0 + 4 * lane;
+        const float * nrow = normed + (int64_t) (b0 + t) * hc_dim + r0 + 4 * lane;
         y_sh[t][s][4 * lane + 0] = sigmoid_f(v0) * nrow[0];
         y_sh[t][s][4 * lane + 1] = sigmoid_f(v1) * nrow[1];
         y_sh[t][s][4 * lane + 2] = sigmoid_f(v2) * nrow[2];
@@ -1824,7 +2069,7 @@ __global__ void k_fitq_hc_up_combine(const uint8_t * __restrict__ u8_w, const _F
 
     for (int t = 0; t < nb; t++) {
         if (tid < 128) {
-            mixed[(int64_t) (b0 + t) * 2048 + d0 + tid] =
+            mixed[(int64_t) (b0 + t) * H + d0 + tid] =
                 0.25f * (y_sh[t][0][tid] + y_sh[t][1][tid] + y_sh[t][2][tid] + y_sh[t][3][tid]);
         }
     }
@@ -1934,39 +2179,63 @@ __global__ void k_fitq_shared_down_add(const uint16_t * __restrict__ w, const fl
     if (mbase >= M) return;
 
     __shared__ float act_sh[BT][256];
-    for (int t = 0; t < nb; t++) {
-        const float4 * asrc = (const float4 *) (act + (int64_t) (b0 + t) * K);
-        if (tid < 64) {
-            const float4 v = asrc[tid];
-            act_sh[t][tid * 4 + 0] = v.x; act_sh[t][tid * 4 + 1] = v.y;
-            act_sh[t][tid * 4 + 2] = v.z; act_sh[t][tid * 4 + 3] = v.w;
-        }
-    }
-    __syncthreads();
-
-    float4 x0[BT], x1[BT];
+    float acc[4][BT];
     #pragma unroll
-    for (int t = 0; t < BT; t++) {
-        if (t < nb) {
-            x0[t] = *(const float4 *) (&act_sh[t][lane * 8 + 0]);
-            x1[t] = *(const float4 *) (&act_sh[t][lane * 8 + 4]);
+    for (int rm = 0; rm < 4; rm++) {
+        #pragma unroll
+        for (int t = 0; t < BT; t++) acc[rm][t] = 0.0f;
+    }
+
+    for (int k0 = 0; k0 < K; k0 += 256) {
+        const int chunk = (K - k0) < 256 ? (K - k0) : 256;
+        const int n4 = chunk >> 2;
+        for (int t = 0; t < nb; t++) {
+            const float4 * asrc = (const float4 *) (act + (int64_t) (b0 + t) * K + k0);
+            if (tid < n4) {
+                const float4 v = asrc[tid];
+                act_sh[t][tid * 4 + 0] = v.x; act_sh[t][tid * 4 + 1] = v.y;
+                act_sh[t][tid * 4 + 2] = v.z; act_sh[t][tid * 4 + 3] = v.w;
+            }
         }
+        __syncthreads();
+
+        const int l_off = lane * 8;
+        if (l_off < chunk) {
+            float4 x0[BT], x1[BT];
+            #pragma unroll
+            for (int t = 0; t < BT; t++) {
+                if (t < nb) {
+                    x0[t] = *(const float4 *) (&act_sh[t][l_off + 0]);
+                    x1[t] = *(const float4 *) (&act_sh[t][l_off + 4]);
+                }
+            }
+            #pragma unroll
+            for (int rm = 0; rm < 4; rm++) {
+                const int m = mbase + rm;
+                const uint4 q = *(const uint4 *) (w + (int64_t) m * K + k0 + l_off);
+                const float w0 = __uint_as_float(q.x << 16), w1 = __uint_as_float(q.x & 0xFFFF0000u);
+                const float w2 = __uint_as_float(q.y << 16), w3 = __uint_as_float(q.y & 0xFFFF0000u);
+                const float w4 = __uint_as_float(q.z << 16), w5 = __uint_as_float(q.z & 0xFFFF0000u);
+                const float w6 = __uint_as_float(q.w << 16), w7 = __uint_as_float(q.w & 0xFFFF0000u);
+                #pragma unroll
+                for (int t = 0; t < BT; t++) {
+                    if (t < nb) {
+                        acc[rm][t] += x0[t].x * w0 + x0[t].y * w1 + x0[t].z * w2 + x0[t].w * w3
+                                    + x1[t].x * w4 + x1[t].y * w5 + x1[t].z * w6 + x1[t].w * w7;
+                    }
+                }
+            }
+        }
+        __syncthreads();
     }
 
     #pragma unroll
     for (int rm = 0; rm < 4; rm++) {
         const int m = mbase + rm;
-        const uint4 q = ((const uint4 *) (w + (int64_t) m * K))[lane];
-        const float w0 = __uint_as_float(q.x << 16), w1 = __uint_as_float(q.x & 0xFFFF0000u);
-        const float w2 = __uint_as_float(q.y << 16), w3 = __uint_as_float(q.y & 0xFFFF0000u);
-        const float w4 = __uint_as_float(q.z << 16), w5 = __uint_as_float(q.z & 0xFFFF0000u);
-        const float w6 = __uint_as_float(q.w << 16), w7 = __uint_as_float(q.w & 0xFFFF0000u);
         #pragma unroll
         for (int t = 0; t < BT; t++) {
             if (t < nb) {
-                const float dp = x0[t].x * w0 + x0[t].y * w1 + x0[t].z * w2 + x0[t].w * w3
-                               + x1[t].x * w4 + x1[t].y * w5 + x1[t].z * w6 + x1[t].w * w7;
-                const float sum = fsum_wave(dp);
+                const float sum = fsum_wave(acc[rm][t]);
                 if (lane == 0) own_out[(int64_t) (b0 + t) * M + m] += gsc[b0 + t] * sum;
             }
         }
@@ -1991,6 +2260,7 @@ __global__ void k_fitq_moe_pairs_k256(const uint32_t * __restrict__ all_streams,
     const int p = blockIdx.y;
     const int b = tok_idx[p];
     const int e = exp_ids[p];
+    if (e < 0) return;
     const int is_t6 = (int) exp_is_t6[e];
     const int w_words = is_t6 ? 48 : 32;
     const uint32_t * streams = all_streams + exp_word_off[e];
@@ -2320,46 +2590,46 @@ __global__ void k_fitq_local_hc_inject(const float * __restrict__ own_in,
     p2p_write_hc_inject(v, hidden, inj_logits, i, hidden_vec);
 }
 
-// Group (tok_idx[p], exp_ids[p]) pairs by expert id on GPU (zero host sync!).
-// Grid: (1), Block: 256 (1 thread per expert e in 0..256). Supports up to 16 hits per expert.
 __global__ void k_fitq_moe_group(const int32_t * __restrict__ tok_idx, const int32_t * __restrict__ exp_ids,
-                                 int n_pairs, int32_t * __restrict__ n_groups,
+                                 int n_pairs, int n_local_experts, int32_t * __restrict__ n_groups,
                                  int32_t * __restrict__ grp_exp, int32_t * __restrict__ grp_cnt,
                                  int32_t * __restrict__ grp_pairs, int32_t * __restrict__ grp_toks) {
-    const int e = threadIdx.x;
+    const int t = threadIdx.x;
     __shared__ int g_counter;
-    if (e == 0) g_counter = 0;
+    if (t == 0) g_counter = 0;
     __syncthreads();
 
-    int pairs[16], toks[16], cnt = 0;
-    for (int p = 0; p < n_pairs; p++) {
-        if (exp_ids[p] == e) {
-            pairs[cnt] = p;
-            toks[cnt] = tok_idx[p];
-            cnt++;
-            if (cnt == 16) {
-                const int g = atomicAdd(&g_counter, 1);
-                grp_exp[g] = e;
-                grp_cnt[g] = 16;
-                for (int j = 0; j < 16; j++) {
-                    grp_pairs[g * 16 + j] = pairs[j];
-                    grp_toks[g * 16 + j] = toks[j];
+    for (int e = t; e < n_local_experts; e += blockDim.x) {
+        int pairs[16], toks[16], cnt = 0;
+        for (int p = 0; p < n_pairs; p++) {
+            if (exp_ids[p] == e) {
+                pairs[cnt] = p;
+                toks[cnt] = tok_idx[p];
+                cnt++;
+                if (cnt == 16) {
+                    const int g = atomicAdd(&g_counter, 1);
+                    grp_exp[g] = e;
+                    grp_cnt[g] = 16;
+                    for (int j = 0; j < 16; j++) {
+                        grp_pairs[g * 16 + j] = pairs[j];
+                        grp_toks[g * 16 + j] = toks[j];
+                    }
+                    cnt = 0;
                 }
-                cnt = 0;
+            }
+        }
+        if (cnt > 0) {
+            const int g = atomicAdd(&g_counter, 1);
+            grp_exp[g] = e;
+            grp_cnt[g] = cnt;
+            for (int j = 0; j < cnt; j++) {
+                grp_pairs[g * 16 + j] = pairs[j];
+                grp_toks[g * 16 + j] = toks[j];
             }
         }
     }
-    if (cnt > 0) {
-        const int g = atomicAdd(&g_counter, 1);
-        grp_exp[g] = e;
-        grp_cnt[g] = cnt;
-        for (int j = 0; j < cnt; j++) {
-            grp_pairs[g * 16 + j] = pairs[j];
-            grp_toks[g * 16 + j] = toks[j];
-        }
-    }
     __syncthreads();
-    if (e == 0) *n_groups = g_counter;
+    if (t == 0) *n_groups = g_counter;
 }
 
 // Grouped MoE packed GEMM (cols > 256, e.g. gate_up [512, 2048]): packs up to 16 tokens per expert
@@ -2828,9 +3098,9 @@ __global__ void k_fitq_argmax(const float * __restrict__ logits, int64_t n, int6
 extern "C" {
 
 void fk_embed_int8row(hipStream_t s, const uint8_t * u8_w, const void * scale, const int32_t * tokens,
-                      float * h4, int D, int B) {
-    hipLaunchKernelGGL(k_fitq_embed_int8row, dim3((uint32_t) (D / 128), (uint32_t) B), dim3(128), 0, s,
-                       u8_w, (const _Float16 *) scale, tokens, h4, D);
+                      float * out, int D, int B, int n_streams) {
+    hipLaunchKernelGGL(k_fitq_embed_int8row, dim3((uint32_t) ((D + 127) / 128), (uint32_t) B), dim3(128), 0, s,
+                       u8_w, (const _Float16 *) scale, tokens, out, D, n_streams);
 }
 
 void fk_bf16_gemm(hipStream_t s, const uint16_t * w, const float * x, float * y,
@@ -2853,37 +3123,49 @@ void fk_bf16_gemm(hipStream_t s, const uint16_t * w, const float * x, float * y,
 }
 
 void fk_hc_norm(hipStream_t s, const float * x, const uint16_t * w, float * normed, float * scaled,
-                int B, float eps) {
-    hipLaunchKernelGGL(k_fitq_hc_norm, dim3(4, (uint32_t) B), dim3(256), 0, s, x, w, normed, scaled, eps);
+                int H, int B, float eps) {
+    hipLaunchKernelGGL(k_fitq_hc_norm, dim3(4, (uint32_t) B), dim3(256), 0, s, x, w, normed, scaled, H, eps);
+}
+
+void fk_rmsnorm(hipStream_t s, const float * x, const uint16_t * w, float * out,
+                int H, int B, float eps, int zero_centered) {
+    hipLaunchKernelGGL(k_fitq_rmsnorm, dim3((uint32_t) B), dim3(256), 0, s, x, w, out, H, eps, zero_centered);
+}
+
+void fk_swiglu_split(hipStream_t s, const float * gu, float * out, int inter, int B) {
+    const int64_t total = (int64_t) B * inter;
+    hipLaunchKernelGGL(k_fitq_swiglu_split, dim3((uint32_t) ((total + 255) / 256)), dim3(256), 0, s,
+                       gu, out, inter, B);
 }
 
 void fk_silu_inplace(hipStream_t s, float * x, int n) {
     hipLaunchKernelGGL(k_fitq_silu_inplace, dim3((uint32_t) ((n + 255) / 256)), dim3(256), 0, s, x, n);
 }
 
-void fk_hc_mix_combine(hipStream_t s, const float * mix_logits, const float * normed, float * mixed, int B) {
-    hipLaunchKernelGGL(k_fitq_hc_mix_combine, dim3(8, (uint32_t) B), dim3(256), 0, s, mix_logits, normed, mixed);
+void fk_hc_mix_combine(hipStream_t s, const float * mix_logits, const float * normed, float * mixed, int H, int B) {
+    hipLaunchKernelGGL(k_fitq_hc_mix_combine, dim3((uint32_t) ((H + 255) / 256), (uint32_t) B), dim3(256), 0, s,
+                       mix_logits, normed, mixed, H);
 }
 
 void fk_ple_gather_t4(hipStream_t s, const uint32_t * const * shard_streams, const void * const * shard_scales,
                       const int64_t * row_ids, float * out, int shard_base, int n_local_shards,
-                      int shard_rows, float unit, int B) {
-    hipLaunchKernelGGL(k_fitq_ple_gather_t4, dim3(16, (uint32_t) B), dim3(32), 0, s,
+                      int shard_rows, int ple_heads, float unit, int B) {
+    hipLaunchKernelGGL(k_fitq_ple_gather_t4, dim3((uint32_t) ple_heads, (uint32_t) B), dim3(32), 0, s,
                        shard_streams, (const _Float16 * const *) shard_scales, row_ids, out,
-                       shard_base, n_local_shards, shard_rows, unit);
+                       shard_base, n_local_shards, shard_rows, ple_heads, unit);
 }
 
 void fk_ple_gate(hipStream_t s, const float * key_raw, const float * val, const float * hidden,
                  const uint16_t * n_key, const uint16_t * n_qry, const uint16_t * n_conv,
-                 float * gated_val, float * gv_norm, int B, float eps) {
+                 float * gated_val, float * gv_norm, int H, int B, float eps) {
     hipLaunchKernelGGL(k_fitq_ple_gate, dim3(4, (uint32_t) B), dim3(256), 0, s,
-                       key_raw, val, hidden, n_key, n_qry, n_conv, gated_val, gv_norm, eps);
+                       key_raw, val, hidden, n_key, n_qry, n_conv, gated_val, gv_norm, H, eps);
 }
 
 void fk_ple_conv_add(hipStream_t s, const float * gated_val, const float * gv_norm, const uint16_t * conv_w,
-                     float * conv_state, float * hidden, int B, int state_pos, int commit) {
-    hipLaunchKernelGGL(k_fitq_ple_conv_add, dim3(32), dim3(256), 0, s,
-                       gated_val, gv_norm, conv_w, conv_state, hidden, B, state_pos, commit);
+                     float * conv_state, float * hidden, int hc_dim, int B, int state_pos, int commit) {
+    hipLaunchKernelGGL(k_fitq_ple_conv_add, dim3((uint32_t) ((hc_dim + 255) / 256)), dim3(256), 0, s,
+                       gated_val, gv_norm, conv_w, conv_state, hidden, hc_dim, B, state_pos, commit);
 }
 
 void fk_gdn_conv(hipStream_t s, const float * qkv_in, const uint16_t * conv_w, float * conv_state,
@@ -2895,10 +3177,10 @@ void fk_gdn_conv(hipStream_t s, const float * qkv_in, const uint16_t * conv_w, f
 void fk_gdn_step(hipStream_t s, float * state, float * snap_states, const float * qkv, const float * z,
                  const float * a_in, const float * b_in, const uint16_t * a_log, const uint16_t * dt_bias,
                  const uint16_t * norm_w, float * out, int hk, int hv, int z_stride, int ab_stride,
-                 int B, float eps, int commit) {
+                 int B, float eps, int commit, int gate_is_silu) {
     hipLaunchKernelGGL(k_fitq_gdn_step, dim3((uint32_t) hv), dim3(256), 0, s,
                        state, snap_states, qkv, z, a_in, b_in, a_log, dt_bias, norm_w, out,
-                       hk, hv, z_stride, ab_stride, B, eps, commit);
+                       hk, hv, z_stride, ab_stride, B, eps, commit, gate_is_silu);
 }
 
 void fk_commit_conv_ring(hipStream_t s, float * ring, const float * src,
@@ -2940,11 +3222,12 @@ void fk_df2_attn(hipStream_t s, const float * q, const void * kr, const void * v
                        q, (const _Float16 *) kr, (const _Float16 *) vr, bk, bv, o, pos0);
 }
 
-void fk_moe_group(hipStream_t s, const int32_t * tok_idx, const int32_t * exp_ids, int n_pairs,
+void fk_moe_group(hipStream_t s, const int32_t * tok_idx, const int32_t * exp_ids,
+                  int n_pairs, int n_local_experts,
                   int32_t * n_groups, int32_t * grp_exp, int32_t * grp_cnt,
                   int32_t * grp_pairs, int32_t * grp_toks) {
     hipLaunchKernelGGL(k_fitq_moe_group, dim3(1), dim3(256), 0, s,
-                       tok_idx, exp_ids, n_pairs, n_groups, grp_exp, grp_cnt, grp_pairs, grp_toks);
+                       tok_idx, exp_ids, n_pairs, n_local_experts, n_groups, grp_exp, grp_cnt, grp_pairs, grp_toks);
 }
 
 void fk_moe_grouped(hipStream_t s, const uint32_t * all_streams, const int64_t * exp_word_off,
@@ -2990,16 +3273,19 @@ void fk_df2_walk(hipStream_t s, const float * scores, const int32_t * cand, int3
 
 void fk_qsa_prep(hipStream_t s, const float * qg_in, const float * k_in, const float * v_in,
                  const uint16_t * q_nw, const uint16_t * k_nw, float * q_out, void * kc, void * vc,
-                 int hq, int hkv, int kv_stride, int pos0, int B, float eps, int commit) {
+                 int hq, int hkv, int kv_stride, int pos0, int rotary_dim, float rope_theta,
+                 int B, float eps, int commit) {
     hipLaunchKernelGGL(k_fitq_qsa_prep, dim3((uint32_t) (hq + hkv), (uint32_t) B), dim3(256), 0, s,
                        qg_in, k_in, v_in, q_nw, k_nw, q_out, (_Float16 *) kc, (_Float16 *) vc,
-                       hq, hkv, kv_stride, pos0, eps, commit);
+                       hq, hkv, kv_stride, pos0, rotary_dim, rope_theta, eps, commit);
 }
 
 void fk_qsa_attn(hipStream_t s, const float * q_in, const float * qg_in, const void * kc, const void * vc,
-                 float * out, int hq, int hkv, int pos0, int B) {
+                 float * out, int hq, int hkv, int q_head_start, int kv_head_start, int kv_group_size,
+                 int pos0, int B) {
     hipLaunchKernelGGL(k_fitq_qsa_attn, dim3((uint32_t) hq, (uint32_t) B), dim3(32), 0, s,
-                       q_in, qg_in, (const _Float16 *) kc, (const _Float16 *) vc, out, hq, hkv, pos0);
+                       q_in, qg_in, (const _Float16 *) kc, (const _Float16 *) vc, out, hq, hkv,
+                       q_head_start, kv_head_start, kv_group_size, pos0);
 }
 
 void fk_qsa_idx_qk(hipStream_t s, const float * qk_in, const uint16_t * q_nw, float * q_out, float * k_out,
@@ -3031,10 +3317,10 @@ void fk_qsa_idx_topk(hipStream_t s, const float * scores, int32_t * sel, int32_t
 
 void fk_qsa_attn_sparse(hipStream_t s, const float * q_in, const int32_t * sel, const int32_t * sel_n,
                         const void * kc, const void * vc, float * pm, float * pl, float * pacc, int hq,
-                        int hkv, int pos0, int B) {
+                        int hkv, int q_head_start, int kv_head_start, int kv_group_size, int pos0, int B) {
     hipLaunchKernelGGL(k_fitq_qsa_attn_sparse, dim3((uint32_t) hq, 8, (uint32_t) B), dim3(32), 0, s, q_in,
-                       sel, sel_n, (const _Float16 *) kc, (const _Float16 *) vc, pm, pl, pacc, hq, hkv, pos0,
-                       B);
+                       sel, sel_n, (const _Float16 *) kc, (const _Float16 *) vc, pm, pl, pacc, hq, hkv,
+                       q_head_start, kv_head_start, kv_group_size, pos0, B);
 }
 
 void fk_qsa_attn_merge(hipStream_t s, const float * pm, const float * pl, const float * pacc,
@@ -3044,22 +3330,25 @@ void fk_qsa_attn_merge(hipStream_t s, const float * pm, const float * pl, const 
 }
 
 void fk_moe_route(hipStream_t s, const float * logits, int32_t * tok_idx, int32_t * exp_ids,
-                  float * exp_weights, int B) {
-    hipLaunchKernelGGL(k_fitq_moe_route, dim3((uint32_t) B), dim3(256), 0, s,
-                       logits, tok_idx, exp_ids, exp_weights);
+                  float * exp_weights, int B, int n_experts, int top_k, int expert_start, int expert_end) {
+    const int nthreads = ((n_experts + 31) / 32) * 32;
+    hipLaunchKernelGGL(k_fitq_moe_route, dim3((uint32_t) B), dim3((uint32_t) nthreads), 0, s,
+                       logits, tok_idx, exp_ids, exp_weights, n_experts, top_k, expert_start, expert_end);
 }
 
 void fk_moe_swiglu_had_quant(hipStream_t s, const float * gu_y, const uint32_t * gu_out_signs,
                              const uint32_t * down_in_signs, const int32_t * exp_ids,
-                             int8_t * xq, float * xd, float * xtot, int xs, int n_pairs) {
+                             int8_t * xq, float * xd, float * xtot, int xs, int n_pairs,
+                             int inter_local, int down_rot_in) {
     hipLaunchKernelGGL(k_fitq_moe_swiglu_had_quant, dim3((uint32_t) n_pairs), dim3(128), 0, s,
-                       gu_y, gu_out_signs, down_in_signs, exp_ids, xq, xd, xtot, xs);
+                       gu_y, gu_out_signs, down_in_signs, exp_ids, xq, xd, xtot, xs, inter_local, down_rot_in);
 }
 
 void fk_moe_down_unrot_reduce(hipStream_t s, const float * down_y, const uint32_t * down_out_signs,
-                              const int32_t * exp_ids, const float * exp_weights, float * mlp_out, int B) {
-    hipLaunchKernelGGL(k_fitq_moe_down_unrot_reduce, dim3(16, (uint32_t) B), dim3(32), 0, s,
-                       down_y, down_out_signs, exp_ids, exp_weights, mlp_out);
+                              const int32_t * exp_ids, const float * exp_weights, float * mlp_out,
+                              int hidden, int top_k, int B) {
+    hipLaunchKernelGGL(k_fitq_moe_down_unrot_reduce, dim3((uint32_t) (hidden / 128), (uint32_t) B), dim3(32), 0, s,
+                       down_y, down_out_signs, exp_ids, exp_weights, mlp_out, hidden, top_k);
 }
 
 void fk_shared_swiglu(hipStream_t s, const float * gate, const float * up, float * act, int n) {
@@ -3069,17 +3358,26 @@ void fk_shared_swiglu(hipStream_t s, const float * gate, const float * up, float
 
 void fk_shared_gate_add(hipStream_t s, float * mlp_out, const float * shared_out,
                         const float * gate_scalar, int D, int B) {
-    hipLaunchKernelGGL(k_fitq_shared_gate_add, dim3((uint32_t) (D / 256), (uint32_t) B), dim3(256), 0, s,
+    hipLaunchKernelGGL(k_fitq_shared_gate_add, dim3((uint32_t) ((D + 255) / 256), (uint32_t) B), dim3(256), 0, s,
                        mlp_out, shared_out, gate_scalar, D);
 }
 
 void fk_hc_norm_quant_inject(hipStream_t s, const float * x, const uint16_t * hc_norm_w,
                              const uint16_t * w_inject, const uint32_t * sign_in,
                              float * normed, float * inj_out,
-                             int8_t * xq, float * xd, float * xtot, int xs, int B) {
-    hipLaunchKernelGGL(k_fitq_hc_norm_quant_inject, dim3(1, (uint32_t) B), dim3(256),
-                       8192 * sizeof(float), s,
-                       x, hc_norm_w, w_inject, sign_in, normed, inj_out, xq, xd, xtot, xs);
+                             int8_t * xq, float * xd, float * xtot, int xs,
+                             int H, int rot_in, int B, float eps) {
+    if (H == 2048 && rot_in == 8192) {
+        hipLaunchKernelGGL(k_fitq_hc_norm_quant_inject, dim3(1, (uint32_t) B), dim3(256),
+                           8192 * sizeof(float), s,
+                           x, hc_norm_w, w_inject, sign_in, normed, inj_out, xq, xd, xtot, xs);
+    } else {
+        const int bsize = rot_in > 1 ? rot_in : (4 * H);
+        hipLaunchKernelGGL(k_fitq_hc_norm_quant_inject_gen, dim3(1, (uint32_t) B), dim3(256),
+                           (size_t) bsize * sizeof(float), s,
+                           x, hc_norm_w, w_inject, sign_in, normed, inj_out, xq, xd, xtot, xs,
+                           H, rot_in, eps);
+    }
 }
 
 void fk_plain8_sdot4(hipStream_t s, const uint8_t * u8_w, const void * s_row,
@@ -3096,20 +3394,25 @@ void fk_plain8_sdot4(hipStream_t s, const uint8_t * u8_w, const void * s_row,
 }
 
 void fk_hc_lora_act_quant(hipStream_t s, const float * lora_in, const uint32_t * down_out_signs,
-                          const uint32_t * up_in_signs, int8_t * xq, float * xd, float * xtot, int xs, int B) {
+                          const uint32_t * up_in_signs, int8_t * xq, float * xd, float * xtot, int xs,
+                          int hc_rank, int down_rot_out, int up_rot_in, int B) {
     hipLaunchKernelGGL(k_fitq_hc_lora_act_quant, dim3((uint32_t) B), dim3(128), 0, s,
-                       lora_in, down_out_signs, up_in_signs, xq, xd, xtot, xs);
+                       lora_in, down_out_signs, up_in_signs, xq, xd, xtot, xs,
+                       hc_rank, down_rot_out, up_rot_in);
 }
 
 void fk_hc_up_combine(hipStream_t s, const uint8_t * u8_w, const void * s_row, const uint32_t * out_signs,
                       const int8_t * xq, const float * xd, int xs,
-                      const float * normed, float * mixed, int B) {
+                      const float * normed, float * mixed, int H, int hc_rank, int B) {
+    const uint32_t gx = (uint32_t) (H / 128);
     if (B == 1) {
-        hipLaunchKernelGGL((k_fitq_hc_up_combine<1>), dim3(16, 1), dim3(512), 0, s,
-                           u8_w, (const _Float16 *) s_row, out_signs, xq, xd, xs, normed, mixed, B);
+        hipLaunchKernelGGL((k_fitq_hc_up_combine<1>), dim3(gx, 1), dim3(512), 0, s,
+                           u8_w, (const _Float16 *) s_row, out_signs, xq, xd, xs, normed, mixed,
+                           H, hc_rank, B);
     } else {
-        hipLaunchKernelGGL((k_fitq_hc_up_combine<8>), dim3(16, (uint32_t) ((B + 7) / 8)), dim3(512), 0, s,
-                           u8_w, (const _Float16 *) s_row, out_signs, xq, xd, xs, normed, mixed, B);
+        hipLaunchKernelGGL((k_fitq_hc_up_combine<8>), dim3(gx, (uint32_t) ((B + 7) / 8)), dim3(512), 0, s,
+                           u8_w, (const _Float16 *) s_row, out_signs, xq, xd, xs, normed, mixed,
+                           H, hc_rank, B);
     }
 }
 

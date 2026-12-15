@@ -1,0 +1,640 @@
+//! HIP runtime and kernel ABI tests (require GPUs).
+
+use super::*;
+
+use std::ptr;
+
+fn test_pattern(rank: usize, iter: usize, idx: usize) -> f32 {
+    let seed = ((rank as u32 + 1).wrapping_mul(0x9e37_79b9))
+        ^ ((iter as u32 + 1).wrapping_mul(0x85eb_ca6b))
+        ^ ((idx as u32).wrapping_mul(0xc2b2_ae35));
+    let norm = (seed & 0xFFFF) as f32 / 32768.0 - 1.0;
+    norm * (1.0 + 0.125 * rank as f32)
+}
+
+fn verify_p2p_tp(devs: &[usize]) {
+    let tp = devs.len();
+    enable_peer_mesh(devs).expect("enable_peer_mesh");
+
+    const MAX_B: usize = 64;
+    const MAX_H: usize = 2560;
+    const MAX_ELEMS: usize = MAX_B * MAX_H;
+
+    struct TestRank {
+        dev: usize,
+        s: Stream,
+        own: DevBuf<f32>,
+        residual: DevBuf<f32>,
+        out: DevBuf<f32>,
+        hidden: DevBuf<f32>,
+        inj: DevBuf<f32>,
+        scratch: FinegrainedBuf<f32>,
+        flags: FinegrainedBuf<u64>,
+        seq_ctrs: DevBuf<u32>,
+        err: DevBuf<i32>,
+        peer_scratch: [*mut f32; 2],
+        peer_flags: [*mut u64; 2],
+    }
+
+    let mut ranks = Vec::with_capacity(tp);
+    for &dev in devs {
+        set_device(dev);
+        let s = stream_create();
+        let tr = TestRank {
+            dev,
+            s,
+            own: DevBuf::zeroed(MAX_ELEMS, s),
+            residual: DevBuf::zeroed(MAX_ELEMS, s),
+            out: DevBuf::zeroed(MAX_ELEMS, s),
+            hidden: DevBuf::zeroed(4 * MAX_ELEMS, s),
+            inj: DevBuf::zeroed(MAX_B * 4, s),
+            scratch: FinegrainedBuf::zeroed(p2p_scratch_len(tp), s),
+            flags: FinegrainedBuf::zeroed(p2p_flags_len(tp), s),
+            seq_ctrs: DevBuf::zeroed(P2P_MAX_BLOCKS, s),
+            err: DevBuf::zeroed(1, s),
+            peer_scratch: [ptr::null_mut(); 2],
+            peer_flags: [ptr::null_mut(); 2],
+        };
+        sync(s);
+        ranks.push(tr);
+    }
+
+    let scr_ptrs: Vec<*mut f32> = ranks.iter().map(|r| r.scratch.ptr()).collect();
+    let flg_ptrs: Vec<*mut u64> = ranks.iter().map(|r| r.flags.ptr()).collect();
+    for (i, r) in ranks.iter_mut().enumerate() {
+        let mut slot = 0;
+        for peer in 0..tp {
+            if peer != i {
+                r.peer_scratch[slot] = scr_ptrs[peer];
+                r.peer_flags[slot] = flg_ptrs[peer];
+                slot += 1;
+            }
+        }
+    }
+
+    let shapes: [(usize, usize, u8); 4] = [(1, 2048, 0), (8, 2048, 1), (64, 2560, 2), (1, 2560, 1)];
+
+    for iter in 0..64usize {
+        let (b, h, mode) = shapes[iter % shapes.len()];
+        let n = b * h;
+        let host_own: Vec<Vec<f32>> = (0..tp)
+            .map(|rank| (0..n).map(|idx| test_pattern(rank, iter, idx)).collect())
+            .collect();
+        let host_res: Vec<f32> = (0..n).map(|idx| test_pattern(7, iter, idx)).collect();
+        let host_h4: Vec<f32> = (0..4 * n).map(|idx| test_pattern(9, iter, idx)).collect();
+        let host_inj: Vec<f32> = (0..b * 4)
+            .map(|idx| -0.75 + 0.35 * (idx % 7) as f32)
+            .collect();
+
+        let check_iter = !(4..60).contains(&iter);
+        if check_iter {
+            for (i, r) in ranks.iter().enumerate() {
+                set_device(r.dev);
+                // SAFETY: host slices stay alive until `sync(r.s)` below.
+                unsafe {
+                    r.own.upload(&host_own[i], r.s);
+                    if mode == 2 {
+                        r.residual.upload(&host_res, r.s);
+                    } else if mode == 1 {
+                        r.hidden.upload(&host_h4, r.s);
+                        r.inj.upload(&host_inj, r.s);
+                    }
+                }
+            }
+        }
+
+        let tp_i32 = i32::try_from(tp).unwrap();
+        let n_i32 = i32::try_from(n).unwrap();
+        let b_i32 = i32::try_from(b).unwrap();
+        let h_i32 = i32::try_from(h).unwrap();
+        for (i, r) in ranks.iter().enumerate() {
+            let rank_i32 = i32::try_from(i).unwrap();
+            set_device(r.dev);
+            // SAFETY: peer BAR1 scratch/flag pointers are valid for `ranks`' lifetime and
+            // `enable_peer_mesh` verified peer access across `devs`.
+            unsafe {
+                match mode {
+                    0 => fk_p2p_allreduce(
+                        r.s,
+                        r.own.ptr(),
+                        ptr::null(),
+                        r.own.ptr(),
+                        r.scratch.ptr(),
+                        r.flags.ptr(),
+                        r.seq_ctrs.ptr(),
+                        r.peer_scratch[0],
+                        r.peer_flags[0],
+                        r.peer_scratch[1],
+                        r.peer_flags[1],
+                        n_i32,
+                        rank_i32,
+                        tp_i32,
+                        P2P_DEFAULT_SPIN,
+                        r.err.ptr(),
+                    ),
+                    1 => fk_p2p_allreduce_hc_inject(
+                        r.s,
+                        r.own.ptr(),
+                        r.hidden.ptr(),
+                        r.inj.ptr(),
+                        r.scratch.ptr(),
+                        r.flags.ptr(),
+                        r.seq_ctrs.ptr(),
+                        r.peer_scratch[0],
+                        r.peer_flags[0],
+                        r.peer_scratch[1],
+                        r.peer_flags[1],
+                        b_i32,
+                        h_i32,
+                        rank_i32,
+                        tp_i32,
+                        P2P_DEFAULT_SPIN,
+                        r.err.ptr(),
+                    ),
+                    _ => fk_p2p_allreduce(
+                        r.s,
+                        r.own.ptr(),
+                        r.residual.ptr(),
+                        r.out.ptr(),
+                        r.scratch.ptr(),
+                        r.flags.ptr(),
+                        r.seq_ctrs.ptr(),
+                        r.peer_scratch[0],
+                        r.peer_flags[0],
+                        r.peer_scratch[1],
+                        r.peer_flags[1],
+                        n_i32,
+                        rank_i32,
+                        tp_i32,
+                        P2P_DEFAULT_SPIN,
+                        r.err.ptr(),
+                    ),
+                }
+            }
+        }
+
+        if check_iter {
+            let mut rank_results: Vec<Vec<u32>> = Vec::with_capacity(tp);
+            for r in &ranks {
+                set_device(r.dev);
+                let mut err = [0i32; 1];
+                let out_len = if mode == 1 { 4 * n } else { n };
+                let mut buf = vec![0.0f32; out_len];
+                // SAFETY: `err` and `buf` stay alive until `sync(r.s)`.
+                unsafe {
+                    r.err.download(&mut err, r.s);
+                    match mode {
+                        0 => r.own.download(&mut buf, r.s),
+                        1 => r.hidden.download(&mut buf, r.s),
+                        _ => r.out.download(&mut buf, r.s),
+                    }
+                }
+                sync(r.s);
+                assert_eq!(
+                    err[0], 0,
+                    "TP={tp} iter={iter} dev={} reported P2P error",
+                    r.dev
+                );
+                rank_results.push(buf.into_iter().map(f32::to_bits).collect());
+            }
+
+            for rank in 1..tp {
+                assert_eq!(
+                    rank_results[rank], rank_results[0],
+                    "TP={tp} iter={iter} mode={mode}: rank {rank} diverged from rank 0"
+                );
+            }
+
+            let mut expected = Vec::with_capacity(rank_results[0].len());
+            if mode == 1 {
+                expected.extend_from_slice(&host_h4);
+                for row in 0..b {
+                    for s in 0..4 {
+                        let w = 2.0f32 / (1.0f32 + (-host_inj[row * 4 + s]).exp());
+                        for d in 0..h {
+                            let idx = row * h + d;
+                            let mut sum = host_own[0][idx];
+                            for own in &host_own[1..] {
+                                sum += own[idx];
+                            }
+                            expected[row * 4 * h + s * h + d] += sum * w;
+                        }
+                    }
+                }
+                for (idx, (&got_bits, &exp)) in
+                    rank_results[0].iter().zip(expected.iter()).enumerate()
+                {
+                    let got = f32::from_bits(got_bits);
+                    assert!(
+                        (got - exp).abs() <= 1e-5,
+                        "TP={tp} iter={iter} hc_inject idx={idx}: got {got}, exp {exp}"
+                    );
+                }
+            } else {
+                for idx in 0..n {
+                    let mut sum = host_own[0][idx];
+                    for own in &host_own[1..] {
+                        sum += own[idx];
+                    }
+                    if mode == 2 {
+                        sum += host_res[idx];
+                    }
+                    assert_eq!(
+                        rank_results[0][idx],
+                        sum.to_bits(),
+                        "TP={tp} iter={iter} mode={mode} idx={idx}: bit mismatch"
+                    );
+                }
+            }
+        }
+    }
+
+    for r in &ranks {
+        set_device(r.dev);
+        let mut err = [0i32; 1];
+        // SAFETY: `err` remains live until `sync(r.s)`.
+        unsafe { r.err.download(&mut err, r.s) };
+        sync(r.s);
+        assert_eq!(
+            err[0], 0,
+            "TP={tp} final err flag non-zero on dev={}",
+            r.dev
+        );
+    }
+
+    let streams: Vec<(usize, Stream)> = ranks.iter().map(|r| (r.dev, r.s)).collect();
+    drop(ranks);
+    for (dev, s) in streams {
+        set_device(dev);
+        // SAFETY: all rank streams were synced above and `ranks` buffers are already dropped.
+        unsafe { stream_destroy(s) };
+    }
+}
+
+#[test]
+fn p2p_allreduce_tp1_tp2_tp3_bit_exact() {
+    let n_dev = init();
+    if n_dev == 0 {
+        return;
+    }
+    verify_p2p_tp(&[0]);
+    if n_dev >= 2 {
+        verify_p2p_tp(&[0, 1]);
+    }
+    if n_dev >= 3 {
+        verify_p2p_tp(&[0, 1, 2]);
+    }
+}
+
+#[test]
+fn p2p_allreduce_timeout_sets_error_flag() {
+    let n_dev = init();
+    if n_dev == 0 {
+        return;
+    }
+    set_device(0);
+    let s = stream_create();
+    {
+        let max_elems = 2048usize;
+        let own = DevBuf::<f32>::zeroed(max_elems, s);
+        let out = DevBuf::<f32>::zeroed(max_elems, s);
+        let my_scratch = FinegrainedBuf::<f32>::zeroed(p2p_scratch_len(2), s);
+        let my_flags = FinegrainedBuf::<u64>::zeroed(p2p_flags_len(2), s);
+        let peer_scratch = FinegrainedBuf::<f32>::zeroed(p2p_scratch_len(2), s);
+        let peer_flags = FinegrainedBuf::<u64>::zeroed(p2p_flags_len(2), s);
+        let seq_ctrs = DevBuf::<u32>::zeroed(P2P_MAX_BLOCKS, s);
+        let err = DevBuf::<i32>::zeroed(1, s);
+        sync(s);
+
+        // SAFETY: all allocations live on device 0 until `sync(s)` below; peer never signals.
+        unsafe {
+            fk_p2p_allreduce(
+                s,
+                own.ptr(),
+                ptr::null(),
+                out.ptr(),
+                my_scratch.ptr(),
+                my_flags.ptr(),
+                seq_ctrs.ptr(),
+                peer_scratch.ptr(),
+                peer_flags.ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                i32::try_from(max_elems).unwrap(),
+                0,
+                2,
+                500,
+                err.ptr(),
+            );
+        }
+
+        let mut got_err = [0i32; 1];
+        // SAFETY: `got_err` remains live until `sync(s)`.
+        unsafe { err.download(&mut got_err, s) };
+        sync(s);
+        assert_eq!(
+            got_err[0], 1,
+            "missing peer should trigger timeout error flag"
+        );
+
+        peer_flags.zero(s);
+        my_flags.zero(s);
+        seq_ctrs.zero(s);
+        err.zero(s);
+        // SAFETY: `got_err` remains live until `sync(s)`.
+        unsafe { err.download(&mut got_err, s) };
+        sync(s);
+        assert_eq!(got_err[0], 0, "error flag should clear after reset");
+    }
+    // SAFETY: `s` was synced above and all device allocations using it have dropped.
+    unsafe { stream_destroy(s) };
+}
+
+fn f32_to_bf16(v: f32) -> u16 {
+    (v.to_bits() >> 16) as u16
+}
+
+fn bf16_to_f32(u: u16) -> f32 {
+    f32::from_bits((u as u32) << 16)
+}
+
+#[test]
+fn unpinned_kernels_match_cpu_reference() {
+    let n_dev = init();
+    if n_dev == 0 {
+        return;
+    }
+    set_device(0);
+    let s = stream_create();
+    {
+        // 1. fk_rmsnorm (H=5120, zero-centered and plain)
+        let h = 5120usize;
+        let b = 2usize;
+        let eps = 1e-6f32;
+        let hx: Vec<f32> = (0..b * h).map(|i| test_pattern(0, 1, i)).collect();
+        let hw: Vec<u16> = (0..h)
+            .map(|i| f32_to_bf16(test_pattern(1, 2, i) * 0.5))
+            .collect();
+        let dx = DevBuf::from_slice(&hx, s);
+        let dw = DevBuf::from_slice(&hw, s);
+        let dout = DevBuf::<f32>::new(b * h);
+        for zc in [0i32, 1] {
+            // SAFETY: device buffers match (b, h) dimensions on device 0 until `sync(s)`.
+            unsafe {
+                fk_rmsnorm(
+                    s,
+                    dx.ptr(),
+                    dw.ptr(),
+                    dout.ptr(),
+                    h as i32,
+                    b as i32,
+                    eps,
+                    zc,
+                )
+            };
+            let mut got = vec![0.0f32; b * h];
+            // SAFETY: `got` stays live until `sync(s)`.
+            unsafe { dout.download(&mut got, s) };
+            sync(s);
+            let bias = if zc != 0 { 1.0f32 } else { 0.0f32 };
+            for row in 0..b {
+                let slice = &hx[row * h..(row + 1) * h];
+                let ms = slice.iter().map(|v| v * v).sum::<f32>() / h as f32;
+                let rs = 1.0f32 / (ms + eps).sqrt();
+                for i in 0..h {
+                    let exp = slice[i] * rs * (bias + bf16_to_f32(hw[i]));
+                    assert!(
+                        (got[row * h + i] - exp).abs() < 1e-4,
+                        "rmsnorm zc={zc} row={row} i={i}: got {} exp {exp}",
+                        got[row * h + i]
+                    );
+                }
+            }
+        }
+
+        // 2. fk_swiglu_split (inter=5888, B=2)
+        let inter = 5888usize;
+        let hgu: Vec<f32> = (0..b * 2 * inter).map(|i| test_pattern(2, 3, i)).collect();
+        let dgu = DevBuf::from_slice(&hgu, s);
+        let dact = DevBuf::<f32>::new(b * inter);
+        // SAFETY: dgu is [b, 2*inter], dact is [b, inter] on device 0.
+        unsafe { fk_swiglu_split(s, dgu.ptr(), dact.ptr(), inter as i32, b as i32) };
+        let mut got_act = vec![0.0f32; b * inter];
+        // SAFETY: `got_act` stays live until `sync(s)`.
+        unsafe { dact.download(&mut got_act, s) };
+        sync(s);
+        for row in 0..b {
+            for i in 0..inter {
+                let g = hgu[row * 2 * inter + i];
+                let u = hgu[row * 2 * inter + inter + i];
+                let exp = (g / (1.0 + (-g).exp())) * u;
+                assert!((got_act[row * inter + i] - exp).abs() < 1e-5);
+            }
+        }
+
+        // 3. fk_moe_route (512 experts, top-10, OwnedExperts [171..342))
+        let n_exp = 512usize;
+        let top_k = 10usize;
+        let hlog: Vec<f32> = (0..b * n_exp)
+            .map(|i| test_pattern(0, 7, i) * 3.0)
+            .collect();
+        let dlog = DevBuf::from_slice(&hlog, s);
+        let dtok = DevBuf::<i32>::new(b * top_k);
+        let dids = DevBuf::<i32>::new(b * top_k);
+        let dwts = DevBuf::<f32>::new(b * top_k);
+        // SAFETY: output buffers hold b * top_k elements on device 0.
+        unsafe {
+            fk_moe_route(
+                s,
+                dlog.ptr(),
+                dtok.ptr(),
+                dids.ptr(),
+                dwts.ptr(),
+                b as i32,
+                n_exp as i32,
+                top_k as i32,
+                171,
+                342,
+            );
+        }
+        let mut got_ids = vec![0i32; b * top_k];
+        let mut got_wts = vec![0.0f32; b * top_k];
+        // SAFETY: host vecs stay live until `sync(s)`.
+        unsafe {
+            dids.download(&mut got_ids, s);
+            dwts.download(&mut got_wts, s);
+        }
+        sync(s);
+        for row in 0..b {
+            let slice = &hlog[row * n_exp..(row + 1) * n_exp];
+            let mx = slice.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exps: Vec<f32> = slice.iter().map(|&v| (v - mx).exp()).collect();
+            let sm: f32 = exps.iter().sum();
+            let mut probs: Vec<(f32, usize)> =
+                exps.iter().enumerate().map(|(i, &e)| (e / sm, i)).collect();
+            probs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let wsum: f32 = probs[..top_k].iter().map(|p| p.0).sum();
+            for k in 0..top_k {
+                let (p, gid) = probs[k];
+                if (171..342).contains(&gid) {
+                    assert_eq!(got_ids[row * top_k + k], (gid - 171) as i32);
+                    assert!((got_wts[row * top_k + k] - p / wsum).abs() < 1e-5);
+                } else {
+                    assert_eq!(got_ids[row * top_k + k], -1);
+                    assert_eq!(got_wts[row * top_k + k], 0.0);
+                }
+            }
+        }
+
+        // 4. fk_hc_norm_quant_inject general path (H=2560, rot_in=128)
+        let hf = 2560usize;
+        let hc_dim = 4 * hf;
+        let h_in: Vec<f32> = (0..hc_dim).map(|i| test_pattern(1, 5, i)).collect();
+        let h_nw: Vec<u16> = (0..hc_dim)
+            .map(|i| f32_to_bf16(0.1 * test_pattern(0, 2, i)))
+            .collect();
+        let h_wi: Vec<u16> = (0..4 * hc_dim)
+            .map(|i| f32_to_bf16(0.05 * test_pattern(2, 4, i)))
+            .collect();
+        let dh = DevBuf::from_slice(&h_in, s);
+        let dnw = DevBuf::from_slice(&h_nw, s);
+        let dwi = DevBuf::from_slice(&h_wi, s);
+        let dnormed = DevBuf::<f32>::new(hc_dim);
+        let dinj = DevBuf::<f32>::new(4);
+        let dxq = DevBuf::<i8>::new(hc_dim);
+        let dxd = DevBuf::<f32>::new(hc_dim / 32);
+        let dxtot = DevBuf::<f32>::new(1);
+        // SAFETY: all HC buffers are sized for H=2560, B=1, xs=1 on device 0.
+        unsafe {
+            fk_hc_norm_quant_inject(
+                s,
+                dh.ptr(),
+                dnw.ptr(),
+                dwi.ptr(),
+                ptr::null(),
+                dnormed.ptr(),
+                dinj.ptr(),
+                dxq.ptr(),
+                dxd.ptr(),
+                dxtot.ptr(),
+                1,
+                hf as i32,
+                128,
+                1,
+                eps,
+            );
+        }
+        let mut got_normed = vec![0.0f32; hc_dim];
+        let mut got_inj = vec![0.0f32; 4];
+        // SAFETY: host vecs stay live until `sync(s)`.
+        unsafe {
+            dnormed.download(&mut got_normed, s);
+            dinj.download(&mut got_inj, s);
+        }
+        sync(s);
+        let mut ref_normed = vec![0.0f32; hc_dim];
+        for st in 0..4 {
+            let off = st * hf;
+            let ms = h_in[off..off + hf].iter().map(|v| v * v).sum::<f32>() / hf as f32;
+            let rs = 1.0 / (ms + eps).sqrt();
+            for i in 0..hf {
+                ref_normed[off + i] = h_in[off + i] * rs * (1.0 + bf16_to_f32(h_nw[off + i]));
+                assert!((got_normed[off + i] - ref_normed[off + i]).abs() < 1e-4);
+            }
+        }
+        for st in 0..4 {
+            let exp_inj: f32 = (0..hc_dim)
+                .map(|g| ref_normed[g] * 0.25 * bf16_to_f32(h_wi[st * hc_dim + g]))
+                .sum();
+            assert!((got_inj[st] - exp_inj).abs() < 2e-3);
+        }
+
+        // 5. fk_gdn_step (v_per_k=3: hk=6, hv=18) with both sigmoid and silu gates
+        let hk = 6usize;
+        let hv = 18usize;
+        let conv_dim = (2 * hk + hv) * 128;
+        let z_stride = hv * 128;
+        let ab_stride = 2 * hv;
+        let qkv_h: Vec<f32> = (0..conv_dim).map(|i| 0.1 * test_pattern(0, 9, i)).collect();
+        let z_h: Vec<f32> = (0..z_stride).map(|i| test_pattern(1, 9, i)).collect();
+        let ab_h: Vec<f32> = (0..ab_stride)
+            .map(|i| 0.2 * test_pattern(2, 9, i))
+            .collect();
+        let alog_h = vec![f32_to_bf16(-1.0); hv];
+        let dtb_h = vec![f32_to_bf16(0.0); hv];
+        let gnw_h = vec![f32_to_bf16(1.0); 128];
+        let dqkv = DevBuf::from_slice(&qkv_h, s);
+        let dz = DevBuf::from_slice(&z_h, s);
+        let dab = DevBuf::from_slice(&ab_h, s);
+        let dalog = DevBuf::from_slice(&alog_h, s);
+        let ddtb = DevBuf::from_slice(&dtb_h, s);
+        let dgnw = DevBuf::from_slice(&gnw_h, s);
+        let dstate = DevBuf::<f32>::zeroed(hv * 128 * 128, s);
+        let gout_sig = DevBuf::<f32>::new(hv * 128);
+        let gout_silu = DevBuf::<f32>::new(hv * 128);
+        // SAFETY: all GDN buffers match hk=6, hv=18, B=1 on device 0; commit=0 leaves state zeroed.
+        unsafe {
+            fk_gdn_step(
+                s,
+                dstate.ptr(),
+                ptr::null_mut(),
+                dqkv.ptr(),
+                dz.ptr(),
+                dab.ptr(),
+                dab.ptr().add(hv),
+                dalog.ptr(),
+                ddtb.ptr(),
+                dgnw.ptr(),
+                gout_sig.ptr(),
+                hk as i32,
+                hv as i32,
+                z_stride as i32,
+                ab_stride as i32,
+                1,
+                eps,
+                0,
+                0,
+            );
+            fk_gdn_step(
+                s,
+                dstate.ptr(),
+                ptr::null_mut(),
+                dqkv.ptr(),
+                dz.ptr(),
+                dab.ptr(),
+                dab.ptr().add(hv),
+                dalog.ptr(),
+                ddtb.ptr(),
+                dgnw.ptr(),
+                gout_silu.ptr(),
+                hk as i32,
+                hv as i32,
+                z_stride as i32,
+                ab_stride as i32,
+                1,
+                eps,
+                0,
+                1,
+            );
+        }
+        let mut o_sig = vec![0.0f32; hv * 128];
+        let mut o_silu = vec![0.0f32; hv * 128];
+        // SAFETY: host vecs stay live until `sync(s)`.
+        unsafe {
+            gout_sig.download(&mut o_sig, s);
+            gout_silu.download(&mut o_silu, s);
+        }
+        sync(s);
+        // silu(z) = z * sigmoid(z), so o_silu[i] == z_h[i] * o_sig[i] for every element!
+        for i in 0..hv * 128 {
+            assert!(
+                (o_silu[i] - z_h[i] * o_sig[i]).abs() < 1e-4,
+                "gdn silu vs sigmoid mismatch at {i}: {} vs {}",
+                o_silu[i],
+                z_h[i] * o_sig[i]
+            );
+        }
+    }
+    // SAFETY: `s` was synced above and all device allocations using it have dropped.
+    unsafe { stream_destroy(s) };
+}

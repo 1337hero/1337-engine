@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use crate::fitq::Fitq;
-use crate::qwen4::weights::load_ple_hash_meta;
-use crate::qwen4::{
+use crate::qwen::weights::load_ple_hash_meta;
+use crate::qwen::{
     EOS_ID, GDN_D, GDN_HK, GDN_HV, HC_DIM, HC_RANK, HC_STREAMS, HIDDEN, IDX_BUDGET, IDX_DIM,
     IDX_HEADS, MOE_INTER, N_EXPERTS, N_LAYERS, PLE_HEADS, PLE_LAYER, PLE_SHARD_ROWS, QSA_D,
     QSA_HKV, QSA_HQ, TOP_K, is_qsa_layer,
@@ -750,7 +750,7 @@ pub fn forward(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::qwen4::PleHasher;
+    use crate::qwen::PleHasher;
 
     #[test]
     fn ngram_rows_match_engine_hasher_across_eos_resets() {
