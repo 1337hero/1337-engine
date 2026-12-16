@@ -6,10 +6,13 @@ use std::ptr;
 
 pub type Stream = *mut c_void;
 pub type Event = *mut c_void;
+type Graph = *mut c_void;
+type GraphExec = *mut c_void;
 
 const HOST_TO_DEVICE: c_int = 1;
 const DEVICE_TO_HOST: c_int = 2;
 const DEVICE_TO_DEVICE: c_int = 3;
+const STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
 const DEVICE_MALLOC_FINEGRAINED: u32 = 0x1;
 const HOST_MALLOC_PORTABLE: u32 = 0x1;
 const HOST_MALLOC_MAPPED: u32 = 0x2;
@@ -59,6 +62,18 @@ unsafe extern "C" {
     fn hipEventRecord(e: Event, s: Stream) -> c_int;
     fn hipEventSynchronize(e: Event) -> c_int;
     fn hipEventElapsedTime(ms: *mut f32, start: Event, stop: Event) -> c_int;
+    fn hipStreamBeginCapture(s: Stream, mode: c_int) -> c_int;
+    fn hipStreamEndCapture(s: Stream, graph: *mut Graph) -> c_int;
+    fn hipGraphInstantiate(
+        exec: *mut GraphExec,
+        graph: Graph,
+        err_node: *mut c_void,
+        log_buf: *mut c_char,
+        buf_size: usize,
+    ) -> c_int;
+    fn hipGraphLaunch(exec: GraphExec, s: Stream) -> c_int;
+    fn hipGraphExecDestroy(exec: GraphExec) -> c_int;
+    fn hipGraphDestroy(graph: Graph) -> c_int;
     fn hipGetErrorString(err: c_int) -> *const c_char;
 }
 
@@ -182,6 +197,60 @@ pub fn event_elapsed_ms(start: Event, stop: Event) -> f32 {
 
 pub fn sync(s: Stream) {
     unsafe { ck(hipStreamSynchronize(s)) }
+}
+
+/// Owned instantiated HIP graph captured from a stream.
+///
+/// Replaying the graph executes the captured kernel sequence against the same
+/// device pointers recorded during capture.
+pub struct CapturedGraph {
+    exec: GraphExec,
+}
+
+impl CapturedGraph {
+    /// Capture operations enqueued on `s` by `record` and instantiate an executable graph.
+    ///
+    /// # Safety
+    /// Every device allocation referenced by `record` must remain valid for the lifetime of the
+    /// returned `CapturedGraph` whenever [`CapturedGraph::launch`] is invoked. `s` must be idle
+    /// and not already capturing.
+    pub unsafe fn capture(s: Stream, record: impl FnOnce(Stream)) -> Self {
+        // SAFETY: caller ensures `s` is a valid non-capturing stream on the current device.
+        unsafe { ck(hipStreamBeginCapture(s, STREAM_CAPTURE_MODE_THREAD_LOCAL)) };
+        record(s);
+        let mut graph: Graph = ptr::null_mut();
+        // SAFETY: `s` is currently capturing; `graph` is a valid out-pointer.
+        unsafe { ck(hipStreamEndCapture(s, &mut graph)) };
+        let mut exec: GraphExec = ptr::null_mut();
+        // SAFETY: `graph` was returned by `hipStreamEndCapture`; null error/log pointers are valid.
+        unsafe {
+            ck(hipGraphInstantiate(
+                &mut exec,
+                graph,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                0,
+            ));
+            ck(hipGraphDestroy(graph));
+        }
+        Self { exec }
+    }
+
+    /// Launch the captured graph on `s`.
+    ///
+    /// # Safety
+    /// All device buffers referenced during capture must still be live and properly ordered on `s`.
+    pub unsafe fn launch(&self, s: Stream) {
+        // SAFETY: `self.exec` is a live `hipGraphExec_t`; caller maintains buffer lifetimes.
+        unsafe { ck(hipGraphLaunch(self.exec, s)) };
+    }
+}
+
+impl Drop for CapturedGraph {
+    fn drop(&mut self) {
+        // SAFETY: `self.exec` came from `hipGraphInstantiate` and is destroyed once on drop.
+        unsafe { ck(hipGraphExecDestroy(self.exec)) };
+    }
 }
 
 mod scalar {
