@@ -3466,7 +3466,7 @@ void fk_plain8_tiled(hipStream_t s, const uint8_t * u8_tiled, const void * s_row
                      const int8_t * xq, const float * xd, int xs, int b_off,
                      float * y, int64_t rows, int cols, int N, int y_stride) {
     const uint32_t ntr = (uint32_t) (rows / 16);
-    hipLaunchKernelGGL((k_fitq_plain8_tiled<4>), dim3(1, ntr), dim3(128), 0, s,
+    hipLaunchKernelGGL((k_fitq_plain8_tiled<8>), dim3(1, ntr), dim3(256), 0, s,
                        (const uint4 *) u8_tiled, (const _Float16 *) s_row, xq, xd, xs, b_off, y, cols, N, y_stride);
 }
 
