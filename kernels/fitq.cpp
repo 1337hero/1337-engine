@@ -2574,11 +2574,11 @@ __global__ void k_fitq_hc_norm_quant_inject(const float * __restrict__ x,
                                             float * __restrict__ inj_out,
                                             int8_t * __restrict__ xq, float * __restrict__ xd,
                                             float * __restrict__ xtot, int xs) {
-    // 512 threads (16 warps = 4 warps per stream) halve serial iterations across all 4 passes.
+    // 1024 threads (32 warps = 8 warps per stream) halve serial iterations across all 4 passes.
     const int b = blockIdx.y, t = threadIdx.x;
     const int wid = t >> 5, lane = t & 31;
-    const int s = wid >> 2;      // stream 0..3
-    const int st = t & 127;      // 0..127 within this stream's 128 threads
+    const int s = wid >> 3;      // stream 0..3
+    const int st = t & 255;      // 0..255 within this stream's 256 threads
     const int off = s * 2048;
 
     const float4 * x4 = (const float4 *) (x + (int64_t) b * 8192 + off);
@@ -2586,15 +2586,16 @@ __global__ void k_fitq_hc_norm_quant_inject(const float * __restrict__ x,
     // Pass 1: per-stream sum of squares via float4 loads (4 loads/thread)
     float ss = 0.0f;
     #pragma unroll
-    for (int iv = st; iv < 512; iv += 128) {
+    for (int iv = st; iv < 512; iv += 256) {
         const float4 v = x4[iv];
         ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
     }
     ss = fsum_wave(ss);
-    __shared__ float sh_red[16];
+    __shared__ float sh_red[32];
     if (lane == 0) sh_red[wid] = ss;
     __syncthreads();
-    const float rs = rsqrtf((sh_red[s * 4] + sh_red[s * 4 + 1] + sh_red[s * 4 + 2] + sh_red[s * 4 + 3])
+    const float rs = rsqrtf((sh_red[s * 8] + sh_red[s * 8 + 1] + sh_red[s * 8 + 2] + sh_red[s * 8 + 3]
+                             + sh_red[s * 8 + 4] + sh_red[s * 8 + 5] + sh_red[s * 8 + 6] + sh_red[s * 8 + 7])
                             * (1.0f / 2048.0f) + 1e-6f);
 
     // Pass 2: normalize, accumulate w_inject[0..4], run IN-WAVE H_32 (stages 1..16), store to sh[8192]
@@ -2603,9 +2604,9 @@ __global__ void k_fitq_hc_norm_quant_inject(const float * __restrict__ x,
     const float sc_had = 0.011048543456039806f; // 1 / sqrt(8192)
     float * ndst = normed + (int64_t) b * 8192 + off;
 
-    const int blk_base = wid * 16;
+    const int blk_base = wid * 8;
     #pragma unroll 4
-    for (int bi = 0; bi < 16; bi++) {
+    for (int bi = 0; bi < 8; bi++) {
         const int blk = blk_base + bi;
         const int a_i = blk >> 5;
         const int b_i = blk & 31;
@@ -2629,7 +2630,7 @@ __global__ void k_fitq_hc_norm_quant_inject(const float * __restrict__ x,
     }
     inj0 = fsum_wave(inj0); inj1 = fsum_wave(inj1);
     inj2 = fsum_wave(inj2); inj3 = fsum_wave(inj3);
-    __shared__ float inj_sh[4][16];
+    __shared__ float inj_sh[4][32];
     if (lane == 0) {
         inj_sh[0][wid] = inj0; inj_sh[1][wid] = inj1;
         inj_sh[2][wid] = inj2; inj_sh[3][wid] = inj3;
@@ -2637,15 +2638,15 @@ __global__ void k_fitq_hc_norm_quant_inject(const float * __restrict__ x,
     __syncthreads(); // Sync #1
     if (t < 4) {
         float tot = 0.0f;
-        for (int w = 0; w < 16; w++) tot += inj_sh[t][w];
+        for (int w = 0; w < 32; w++) tot += inj_sh[t][w];
         inj_out[(int64_t) b * 4 + t] = tot;
     }
 
     // Pass 3: H_32 along dimension b (stages 32..512) -- 16 warps split 8 x 2 halves = 16 iters/warp
     {
-        const int abase = (wid >> 1) * 1024;
-        const int c0 = (wid & 1) * 16;
-        for (int c = c0; c < c0 + 16; c++) {
+        const int abase = (wid >> 2) * 1024;
+        const int c0 = (wid & 3) * 8;
+        for (int c = c0; c < c0 + 8; c++) {
             const int idx = abase + lane * 32 + (c ^ lane);
             float v = sh[idx];
             #pragma unroll
@@ -2660,7 +2661,7 @@ __global__ void k_fitq_hc_norm_quant_inject(const float * __restrict__ x,
 
     // Pass 4: H_8 along dimension a (stages 1024..4096) IN REGISTERS + FUSED QUANTIZE (2 iters/warp)
     float local_sum = 0.0f;
-    for (int bi = wid; bi < 32; bi += 16) {
+    for (int bi = wid; bi < 32; bi += 32) {
         const int col = lane ^ bi;
         float v[8];
         #pragma unroll
@@ -2702,7 +2703,7 @@ __global__ void k_fitq_hc_norm_quant_inject(const float * __restrict__ x,
         __syncthreads();
         if (t == 0) {
             float tot = 0.0f;
-            for (int w = 0; w < 16; w++) tot += sh_red[w];
+            for (int w = 0; w < 32; w++) tot += sh_red[w];
             xtot[b] = tot;
         }
     }
@@ -5085,7 +5086,7 @@ void fk_hc_norm_quant_inject(hipStream_t s, const float * x, const uint16_t * hc
                              int8_t * xq, float * xd, float * xtot, int xs,
                              int H, int rot_in, int B, float eps) {
     if (H == 2048 && rot_in == 8192) {
-        hipLaunchKernelGGL(k_fitq_hc_norm_quant_inject, dim3(1, (uint32_t) B), dim3(512),
+        hipLaunchKernelGGL(k_fitq_hc_norm_quant_inject, dim3(1, (uint32_t) B), dim3(1024),
                            8192 * sizeof(float), s,
                            x, hc_norm_w, w_inject, sign_in, normed, inj_out, xq, xd, xtot, xs);
     } else {
