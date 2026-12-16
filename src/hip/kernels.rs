@@ -279,7 +279,16 @@ unsafe extern "C" {
         spin_limit: i32,
         err: *mut i32,
     );
-    pub fn fk_argmax(s: Stream, logits: *const f32, n: i64, stride: i64, b: i32, out: *mut i32);
+    pub fn fk_argmax_fast(
+        s: Stream,
+        logits: *const f32,
+        n: i64,
+        stride: i64,
+        b: i32,
+        part_v: *mut f32,
+        part_i: *mut i32,
+        out: *mut i32,
+    );
     pub fn fk_ple_gather_t4(
         s: Stream,
         shard_streams: *const *const u32,
