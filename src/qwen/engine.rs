@@ -18,10 +18,13 @@ use crate::qwen::weights::{
     HcWeights, PairedProj, Plain8Dev, ProjDev, QwenRankWeights, ResidualWeights, load_all_ranks,
     load_ple_hash_meta_at,
 };
+use crate::sampler::{Rng, SampleParams, sample_from_top_candidates};
 use crate::sched::{RowOut, ServeBackend, StepMode};
 
 pub(crate) const MAX_BATCH: usize = 64;
 pub(crate) const VERIFY_MAX_BATCH: usize = 16;
+const SAMPLE_PARTS: usize = 64;
+const SAMPLE_K_MAX: usize = 256;
 
 pub(super) struct P2pRank {
     pub(super) scratch: FinegrainedBuf<f32>,
@@ -107,6 +110,12 @@ pub(super) struct RankState {
     pub(super) top16_part_v: DevBuf<f32>,
     pub(super) top16_cand: DevBuf<i32>,
     pub(super) top16_unary: DevBuf<f32>,
+    pub(super) sample_part_i: DevBuf<i32>,
+    pub(super) sample_part_v: DevBuf<f32>,
+    pub(super) sample_part_stats: DevBuf<f32>,
+    pub(super) sample_out_i: DevBuf<i32>,
+    pub(super) sample_out_v: DevBuf<f32>,
+    pub(super) sample_out_stats: DevBuf<f32>,
 }
 
 impl Drop for QwenEngine {
@@ -382,6 +391,12 @@ impl QwenEngine {
                 top16_part_v: DevBuf::new(DF2_DRAFT_K * 256),
                 top16_cand: DevBuf::new(DF2_DRAFT_K * 16),
                 top16_unary: DevBuf::new(DF2_DRAFT_K * 16),
+                sample_part_i: DevBuf::new(SAMPLE_PARTS * SAMPLE_K_MAX),
+                sample_part_v: DevBuf::new(SAMPLE_PARTS * SAMPLE_K_MAX),
+                sample_part_stats: DevBuf::new(SAMPLE_PARTS * 2),
+                sample_out_i: DevBuf::new(SAMPLE_K_MAX),
+                sample_out_v: DevBuf::new(SAMPLE_K_MAX),
+                sample_out_stats: DevBuf::new(2),
             };
             hip::sync(s);
             ranks.push(rs);
@@ -655,7 +670,7 @@ impl QwenEngine {
                     b as i32,
                     r.xq.ptr(),
                     r.xd.ptr(),
-                    r.xtot.ptr(),
+                    std::ptr::null_mut(),
                     xs,
                 );
             }
@@ -1029,6 +1044,94 @@ impl QwenEngine {
         }
         Ok((total_nll / count as f64, count))
     }
+
+    /// Sample one token for `row` using GPU per-rank top-K + softmax stats reduction, avoiding
+    /// the full `1 MB/row` FP32 logit DtoH transfer. Returns `None` without advancing `rng`
+    /// when `top_k > 256` or when `top_k == 0` with neither `top_p` nor `min_p` bounded by top-256.
+    pub fn sample_row_gpu(&self, row: usize, params: &SampleParams, rng: &mut Rng) -> Option<u32> {
+        assert!(
+            row < self.last_scored_rows,
+            "sample_row_gpu({row}) out of bounds (last_scored_rows={})",
+            self.last_scored_rows
+        );
+        if params.top_k > SAMPLE_K_MAX {
+            return None;
+        }
+        let k_req = if params.top_k > 0 {
+            params.top_k.min(self.geom.vocab)
+        } else {
+            SAMPLE_K_MAX.min(self.geom.vocab)
+        };
+        if k_req == 0 {
+            return None;
+        }
+
+        for r in &self.ranks {
+            let k_shard = k_req.min(r.w.vocab_n);
+            hip::set_device(r.dev);
+            // SAFETY: `row < self.last_scored_rows <= MAX_BATCH` and `r.logits` holds
+            // `MAX_BATCH * r.w.vocab_n` floats; all `sample_*` buffers live on `r.dev`.
+            unsafe {
+                let row_ptr = r.logits.ptr().add(row * r.w.vocab_n);
+                hip::fk_sample_topk_shard(
+                    r.s,
+                    row_ptr,
+                    r.w.vocab_n as i32,
+                    r.w.vocab0 as i32,
+                    k_shard as i32,
+                    r.sample_part_i.ptr(),
+                    r.sample_part_v.ptr(),
+                    r.sample_part_stats.ptr(),
+                    r.sample_out_i.ptr(),
+                    r.sample_out_v.ptr(),
+                    r.sample_out_stats.ptr(),
+                );
+            }
+        }
+
+        let mut merged: Vec<(u32, f32)> = Vec::with_capacity(self.ranks.len() * k_req);
+        let mut shard_stats: Vec<(f64, f64)> = Vec::with_capacity(self.ranks.len());
+        for r in &self.ranks {
+            let k_shard = k_req.min(r.w.vocab_n);
+            hip::set_device(r.dev);
+            let mut ids = vec![0i32; k_shard];
+            let mut vals = vec![0.0f32; k_shard];
+            let mut stats = [0.0f32; 2];
+            // SAFETY: host buffers remain live and unaccessed until `hip::sync(r.s)` below.
+            unsafe {
+                r.sample_out_i.download(&mut ids, r.s);
+                r.sample_out_v.download(&mut vals, r.s);
+                r.sample_out_stats.download(&mut stats, r.s);
+            }
+            hip::sync(r.s);
+            shard_stats.push((stats[0] as f64, stats[1] as f64));
+            for (&id, &v) in ids.iter().zip(&vals) {
+                if id >= 0 && (id as usize) < self.geom.vocab {
+                    merged.push((id as u32, v));
+                }
+            }
+        }
+
+        merged.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        merged.truncate(k_req);
+
+        let mut global_max = f64::NEG_INFINITY;
+        for &(m, _) in &shard_stats {
+            if m > global_max {
+                global_max = m;
+            }
+        }
+        let mut global_sum_exp = 0.0f64;
+        if global_max.is_finite() {
+            for &(m, l) in &shard_stats {
+                if m.is_finite() {
+                    global_sum_exp += l * (m - global_max).exp();
+                }
+            }
+        }
+
+        sample_from_top_candidates(&merged, global_max, global_sum_exp, params, rng)
+    }
 }
 
 impl ServeBackend for QwenEngine {
@@ -1076,5 +1179,9 @@ impl ServeBackend for QwenEngine {
 
     fn logits(&self, row: usize) -> Vec<f32> {
         self.row_logits(row)
+    }
+
+    fn sample_row(&self, row: usize, params: &SampleParams, rng: &mut Rng) -> Option<u32> {
+        self.sample_row_gpu(row, params, rng)
     }
 }

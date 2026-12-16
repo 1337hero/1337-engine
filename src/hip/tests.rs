@@ -638,3 +638,125 @@ fn unpinned_kernels_match_cpu_reference() {
     // SAFETY: `s` was synced above and all device allocations using it have dropped.
     unsafe { stream_destroy(s) };
 }
+
+#[test]
+#[ignore = "requires ROCm GPU"]
+fn gpu_sample_topk_shard_matches_cpu_exact() {
+    use crate::sampler::{Rng, SampleParams, sample, sample_from_top_candidates};
+
+    set_device(0);
+    let s = stream_create();
+    {
+        let vocab = 248_320usize;
+        let shard0_n = vocab / 2;
+        let shard1_n = vocab - shard0_n;
+        // Adversarial distribution: cluster many high logits in chunk 0 plus ties across shards.
+        let mut logits = vec![-8.0f32; vocab];
+        for (i, v) in logits.iter_mut().enumerate() {
+            *v = -7.0 + ((i.wrapping_mul(2654435761)) & 1023) as f32 * 0.003;
+        }
+        for i in 0..300 {
+            logits[17 + i] = 10.0 - i as f32 * 0.015;
+        }
+        logits[shard0_n + 5] = 10.0; // exact tie with token 17 across shards!
+        logits[vocab - 1] = 9.95;
+
+        let d_s0 = DevBuf::from_slice(&logits[..shard0_n], s);
+        let d_s1 = DevBuf::from_slice(&logits[shard0_n..], s);
+        let part_i = DevBuf::<i32>::new(64 * 256);
+        let part_v = DevBuf::<f32>::new(64 * 256);
+        let part_stats = DevBuf::<f32>::new(64 * 2);
+        let out_i = DevBuf::<i32>::new(256);
+        let out_v = DevBuf::<f32>::new(256);
+        let out_stats = DevBuf::<f32>::new(2);
+
+        let run_shard = |buf: &DevBuf<f32>, n: usize, vocab0: usize, k: usize| {
+            // SAFETY: all device buffers live on device 0 until `sync(s)` below.
+            unsafe {
+                fk_sample_topk_shard(
+                    s,
+                    buf.ptr(),
+                    n as i32,
+                    vocab0 as i32,
+                    k as i32,
+                    part_i.ptr(),
+                    part_v.ptr(),
+                    part_stats.ptr(),
+                    out_i.ptr(),
+                    out_v.ptr(),
+                    out_stats.ptr(),
+                );
+            }
+            let mut hi = vec![0i32; k];
+            let mut hv = vec![0.0f32; k];
+            let mut hs = [0.0f32; 2];
+            // SAFETY: host buffers remain live until `sync(s)`.
+            unsafe {
+                out_i.download(&mut hi, s);
+                out_v.download(&mut hv, s);
+                out_stats.download(&mut hs, s);
+            }
+            sync(s);
+            (hi, hv, hs)
+        };
+
+        for params in [
+            SampleParams {
+                temperature: 0.7,
+                top_p: 0.9,
+                top_k: 40,
+                min_p: 0.01,
+                seed: 0,
+            },
+            SampleParams {
+                temperature: 0.8,
+                top_p: 0.95,
+                top_k: 0,
+                min_p: 0.0,
+                seed: 0,
+            },
+            SampleParams {
+                temperature: 0.6,
+                top_p: 1.0,
+                top_k: 256,
+                min_p: 0.05,
+                seed: 0,
+            },
+        ] {
+            let k = if params.top_k > 0 { params.top_k } else { 256 };
+            let (i0, v0, s0) = run_shard(&d_s0, shard0_n, 0, k);
+            let (i1, v1, s1) = run_shard(&d_s1, shard1_n, shard0_n, k);
+
+            let mut merged: Vec<(u32, f32)> = i0
+                .into_iter()
+                .zip(v0)
+                .chain(i1.into_iter().zip(v1))
+                .map(|(id, v)| (id as u32, v))
+                .collect();
+            merged.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            merged.truncate(k);
+
+            let gmax = (s0[0] as f64).max(s1[0] as f64);
+            let gsum = (s0[1] as f64) * (s0[0] as f64 - gmax).exp()
+                + (s1[1] as f64) * (s1[0] as f64 - gmax).exp();
+
+            // Verify exact tie-breaking (token 17 before token shard0_n + 5).
+            assert_eq!(merged[0].0, 17);
+            assert_eq!(merged[1].0, (shard0_n + 5) as u32);
+
+            for seed in 1..=20u64 {
+                let mut r_cpu = Rng::new(seed);
+                let mut r_gpu = Rng::new(seed);
+                let exp = sample(&logits, &params, &mut r_cpu);
+                let got = sample_from_top_candidates(&merged, gmax, gsum, &params, &mut r_gpu)
+                    .expect("bounded sampling should not fall back");
+                assert_eq!(
+                    got, exp,
+                    "GPU vs CPU sample mismatch for {params:?} seed={seed}"
+                );
+            }
+        }
+    }
+    // SAFETY: `s` was synced above and all device allocations using it have dropped.
+    unsafe { stream_destroy(s) };
+}
