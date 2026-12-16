@@ -16,13 +16,13 @@ FITQ-native Rust + HIP inference engine for hybrid Qwen models (**Qwen4-35B-A3B*
 
 | Model / Workload | Metric | Result |
 |---|---|---|
-| `Qwen4-35B-A3B` single-token decode (`B=1`, HIP graph) | latency / throughput | `11.00 ms/step` (**90.9 tok/s**) |
-| `Qwen4-35B-A3B` verify step (`B=8` / `N=16`, HIP graph) | latency / ceiling | `17.84 ms` (**448 tok/s** ceiling) / `22.10 ms` |
-| `Qwen4-35B-A3B` 2048-token prefill (`B=256`, `M=64` WMMA + SDMA P2P) | latency / throughput | `753.9 ms` (**2,717 tok/s**) |
-| `Qwen4-35B-A3B` fixed-prompt greedy DFlash2 (`bench --greedy`, 128 tok, `--no-think`) | throughput (`tok/step`) | **139.0 tok/s** (`140.6` best, `2.95 tok/step`, 128/128 exact) |
+| `Qwen4-35B-A3B` single-token decode (`B=1`, HIP graph) | latency / throughput | `10.76 ms/step` (**93.0 tok/s**) |
+| `Qwen4-35B-A3B` verify step (`B=8` / `N=16`, HIP graph) | latency / ceiling | `17.34 ms` (**461 tok/s** ceiling) / `25.08 ms` |
+| `Qwen4-35B-A3B` 2048-token prefill (`B=256`, WMMA + WY GDN + FlashAttn + FP16 SDMA) | latency / throughput | `527.1 ms` (**3,885 tok/s**) |
+| `Qwen4-35B-A3B` fixed-prompt greedy DFlash2 (`bench --greedy`, 128 tok, `--no-think`) | throughput (`tok/step`) | **172.5 tok/s** (`21.03 ms/step`, `3.63 tok/step`, 128/128 exact) |
 | `Qwen4-35B-A3B` DFlash2 lossless greedy — Math reasoning (256 tok, thinking on) | throughput (`tok/step`) | **277.0 tok/s** (`7.29 tok/step`) |
-| `Qwen3.8-27B` single-token decode (`B=1`, `plain8`, HIP graph) | latency / throughput | `28.89 ms/step` (**34.6 tok/s**) |
-| `Qwen3.8-27B` 2048-token prefill (`B=256`, `M=64` WMMA + SDMA P2P) | latency / throughput | `1,575 ms` (**1,300 tok/s**) |
+| `Qwen3.8-27B` single-token decode (`B=1`, `plain8`, HIP graph) | latency / throughput | `28.54 ms/step` (**35.0 tok/s**) |
+| `Qwen3.8-27B` 2048-token prefill (`B=256`, WMMA + FlashAttn + FP16 SDMA) | latency / throughput | `1,241 ms` (**1,651 tok/s**) |
 
 ## Build
 
