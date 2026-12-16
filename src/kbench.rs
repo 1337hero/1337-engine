@@ -530,6 +530,21 @@ fn verify_all(s: hip::Stream, only: Option<&str>) -> Result<(), String> {
             )?;
         }
     }
+    if wanted(only, "bf16_gemm") {
+        for b in [1usize, 16] {
+            report_check(&format!("bf16_gemm_b{b}"), verify_bf16_gemm(s, b)?)?;
+        }
+    }
+    if wanted(only, "shared_gu") {
+        for b in [1usize, 16] {
+            report_check(&format!("shared_gu_b{b}"), verify_shared_gate_up(s, b)?)?;
+        }
+    }
+    if wanted(only, "shared_dn") {
+        for b in [1usize, 16] {
+            report_check(&format!("shared_dn_b{b}"), verify_shared_down_add(s, b)?)?;
+        }
+    }
     if wanted(only, "moe_pairs_down") {
         report_check(
             "moe_pairs_down",
@@ -881,6 +896,173 @@ fn verify_hc_norm_quant_inject(s: hip::Stream, batch: usize) -> Result<(f64, f64
         }
     }
     Ok(snr_db(&gpu_all, &ref_all))
+}
+
+fn verify_bf16_gemm(s: hip::Stream, batch: usize) -> Result<(f64, f64), String> {
+    let m = N_EXPERTS;
+    let k = HIDDEN;
+    let mut rng = Rng::new(0x42_46_31_36 ^ batch as u64);
+    let w: Vec<u16> = (0..m * k)
+        .map(|_| (((rng.unit() - 0.5) * 0.2).to_bits() >> 16) as u16)
+        .collect();
+    let x: Vec<f32> = (0..batch * k).map(|_| (rng.unit() - 0.5) * 2.0).collect();
+    let d_w = hip::DevBuf::from_slice(&w, s);
+    let d_x = hip::DevBuf::from_slice(&x, s);
+    let d_y = hip::DevBuf::<f32>::new(batch * m);
+    // SAFETY: buffers are live and sized for `m x k` with `batch` tokens.
+    unsafe {
+        hip::fk_bf16_gemm(
+            s,
+            d_w.ptr(),
+            d_x.ptr(),
+            d_y.ptr(),
+            m as i32,
+            k as i32,
+            batch as i32,
+            m as i32,
+        );
+    }
+    hip::sync(s);
+    let mut y = vec![0f32; batch * m];
+    // SAFETY: `d_y` holds `batch * m` floats written by the kernel above.
+    unsafe { d_y.download(&mut y, s) };
+    hip::sync(s);
+
+    let mut reference = vec![0f64; batch * m];
+    for b in 0..batch {
+        for r in 0..m {
+            let mut acc = 0f64;
+            for kk in 0..k {
+                acc += bf16_to_f32(w[r * k + kk]) as f64 * x[b * k + kk] as f64;
+            }
+            reference[b * m + r] = acc;
+        }
+    }
+    Ok(snr_db(&y, &reference))
+}
+
+fn sigmoid(x: f64) -> f64 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+fn silu(x: f64) -> f64 {
+    x / (1.0 + (-x).exp())
+}
+
+fn verify_shared_gate_up(s: hip::Stream, batch: usize) -> Result<(f64, f64), String> {
+    let sh = INTER_LOCAL;
+    let k = HIDDEN;
+    let mut rng = Rng::new(0x53_47_55_50 ^ batch as u64);
+    let w_gate: Vec<u16> = (0..sh * k)
+        .map(|_| (((rng.unit() - 0.5) * 0.2).to_bits() >> 16) as u16)
+        .collect();
+    let w_up: Vec<u16> = (0..sh * k)
+        .map(|_| (((rng.unit() - 0.5) * 0.2).to_bits() >> 16) as u16)
+        .collect();
+    let w_gsc: Vec<u16> = (0..k)
+        .map(|_| (((rng.unit() - 0.5) * 0.2).to_bits() >> 16) as u16)
+        .collect();
+    let x: Vec<f32> = (0..batch * k).map(|_| (rng.unit() - 0.5) * 2.0).collect();
+
+    let d_gate = hip::DevBuf::from_slice(&w_gate, s);
+    let d_up = hip::DevBuf::from_slice(&w_up, s);
+    let d_gsc = hip::DevBuf::from_slice(&w_gsc, s);
+    let d_x = hip::DevBuf::from_slice(&x, s);
+    let d_act = hip::DevBuf::<f32>::new(batch * sh);
+    let d_gsc_out = hip::DevBuf::<f32>::new(batch);
+    // SAFETY: buffers are live and sized for `sh x k` with `batch` tokens.
+    unsafe {
+        hip::fk_shared_gate_up_swiglu(
+            s,
+            d_gate.ptr(),
+            d_up.ptr(),
+            d_gsc.ptr(),
+            d_x.ptr(),
+            d_act.ptr(),
+            d_gsc_out.ptr(),
+            sh as i32,
+            k as i32,
+            batch as i32,
+        );
+    }
+    hip::sync(s);
+    let mut act = vec![0f32; batch * sh];
+    let mut gsc = vec![0f32; batch];
+    // SAFETY: buffers hold outputs written by the kernel above.
+    unsafe {
+        d_act.download(&mut act, s);
+        d_gsc_out.download(&mut gsc, s);
+    }
+    hip::sync(s);
+
+    let mut gpu = act.clone();
+    let mut reference = vec![0f64; batch * sh];
+    for b in 0..batch {
+        let mut g = 0f64;
+        for kk in 0..k {
+            g += bf16_to_f32(w_gsc[kk]) as f64 * x[b * k + kk] as f64;
+        }
+        gpu.push(gsc[b]);
+        reference.push(sigmoid(g));
+        for r in 0..sh {
+            let mut gate = 0f64;
+            let mut up = 0f64;
+            for kk in 0..k {
+                let xv = x[b * k + kk] as f64;
+                gate += bf16_to_f32(w_gate[r * k + kk]) as f64 * xv;
+                up += bf16_to_f32(w_up[r * k + kk]) as f64 * xv;
+            }
+            reference[b * sh + r] = silu(gate) * up;
+        }
+    }
+    Ok(snr_db(&gpu, &reference))
+}
+
+fn verify_shared_down_add(s: hip::Stream, batch: usize) -> Result<(f64, f64), String> {
+    let m = HIDDEN;
+    let k = INTER_LOCAL;
+    let mut rng = Rng::new(0x53_44_4E_41 ^ batch as u64);
+    let w: Vec<u16> = (0..m * k)
+        .map(|_| (((rng.unit() - 0.5) * 0.2).to_bits() >> 16) as u16)
+        .collect();
+    let act: Vec<f32> = (0..batch * k).map(|_| (rng.unit() - 0.5) * 2.0).collect();
+    let gsc: Vec<f32> = (0..batch).map(|_| rng.unit() - 0.5).collect();
+    let own: Vec<f32> = (0..batch * m).map(|_| rng.unit() - 0.5).collect();
+
+    let d_w = hip::DevBuf::from_slice(&w, s);
+    let d_act = hip::DevBuf::from_slice(&act, s);
+    let d_gsc = hip::DevBuf::from_slice(&gsc, s);
+    let d_own = hip::DevBuf::from_slice(&own, s);
+    // SAFETY: buffers are live and sized for `m x k` with `batch` tokens.
+    unsafe {
+        hip::fk_shared_down_add(
+            s,
+            d_w.ptr(),
+            d_act.ptr(),
+            d_gsc.ptr(),
+            d_own.ptr(),
+            m as i32,
+            k as i32,
+            batch as i32,
+        );
+    }
+    hip::sync(s);
+    let mut out = vec![0f32; batch * m];
+    // SAFETY: `d_own` holds `batch * m` floats updated by the kernel above.
+    unsafe { d_own.download(&mut out, s) };
+    hip::sync(s);
+
+    let mut reference = vec![0f64; batch * m];
+    for b in 0..batch {
+        for r in 0..m {
+            let mut acc = 0f64;
+            for kk in 0..k {
+                acc += bf16_to_f32(w[r * k + kk]) as f64 * act[b * k + kk] as f64;
+            }
+            reference[b * m + r] = own[b * m + r] as f64 + gsc[b] as f64 * acc;
+        }
+    }
+    Ok(snr_db(&out, &reference))
 }
 
 fn verify_plain8(s: hip::Stream, n: usize) -> Result<(f64, f64), String> {
@@ -1640,6 +1822,9 @@ fn calls_per_step(name: &str) -> f64 {
         "hc_up" => 80.0,
         "sdot4" => 80.0,
         "hadq" => 122.0,
+        "bf16_gemm" => 62.0,
+        "shared_gu" => 40.0,
+        "shared_dn" => 40.0,
         _ => 1.0,
     }
 }
@@ -1649,6 +1834,128 @@ fn kernel_selected(only: Option<&str>, k: &str) -> bool {
         None | Some("all") => true,
         Some(o) => o.contains(k) || k.contains(o),
     }
+}
+
+fn bench_bf16_gemm(
+    s: hip::Stream,
+    batch: usize,
+    iters: usize,
+    trials: usize,
+) -> Result<f64, String> {
+    let m = N_EXPERTS;
+    let k = HIDDEN;
+    let mut rng = Rng::new(0x42_46_31_36 ^ batch as u64);
+    let w: Vec<u16> = (0..m * k)
+        .map(|_| (((rng.unit() - 0.5) * 0.2).to_bits() >> 16) as u16)
+        .collect();
+    let x: Vec<f32> = (0..batch * k).map(|_| (rng.unit() - 0.5) * 2.0).collect();
+    let d_w = hip::DevBuf::from_slice(&w, s);
+    let d_x = hip::DevBuf::from_slice(&x, s);
+    let d_y = hip::DevBuf::<f32>::new(batch * m);
+
+    let graph = unsafe {
+        hip::CapturedGraph::capture(s, |s| {
+            for _ in 0..BENCH_LAYERS {
+                hip::fk_bf16_gemm(
+                    s,
+                    d_w.ptr(),
+                    d_x.ptr(),
+                    d_y.ptr(),
+                    m as i32,
+                    k as i32,
+                    batch as i32,
+                    m as i32,
+                );
+            }
+        })
+    };
+    Ok(time_graph(&graph, s, BENCH_LAYERS, iters, trials))
+}
+
+fn bench_shared_gate_up(
+    s: hip::Stream,
+    batch: usize,
+    iters: usize,
+    trials: usize,
+) -> Result<f64, String> {
+    let sh = INTER_LOCAL;
+    let k = HIDDEN;
+    let mut rng = Rng::new(0x53_47_55_50 ^ batch as u64);
+    let w_gate: Vec<u16> = (0..sh * k)
+        .map(|_| (((rng.unit() - 0.5) * 0.2).to_bits() >> 16) as u16)
+        .collect();
+    let w_up: Vec<u16> = (0..sh * k)
+        .map(|_| (((rng.unit() - 0.5) * 0.2).to_bits() >> 16) as u16)
+        .collect();
+    let w_gsc: Vec<u16> = (0..k)
+        .map(|_| (((rng.unit() - 0.5) * 0.2).to_bits() >> 16) as u16)
+        .collect();
+    let x: Vec<f32> = (0..batch * k).map(|_| (rng.unit() - 0.5) * 2.0).collect();
+    let d_gate = hip::DevBuf::from_slice(&w_gate, s);
+    let d_up = hip::DevBuf::from_slice(&w_up, s);
+    let d_gsc = hip::DevBuf::from_slice(&w_gsc, s);
+    let d_x = hip::DevBuf::from_slice(&x, s);
+    let d_act = hip::DevBuf::<f32>::new(batch * sh);
+    let d_gsc_out = hip::DevBuf::<f32>::new(batch);
+
+    let graph = unsafe {
+        hip::CapturedGraph::capture(s, |s| {
+            for _ in 0..BENCH_LAYERS {
+                hip::fk_shared_gate_up_swiglu(
+                    s,
+                    d_gate.ptr(),
+                    d_up.ptr(),
+                    d_gsc.ptr(),
+                    d_x.ptr(),
+                    d_act.ptr(),
+                    d_gsc_out.ptr(),
+                    sh as i32,
+                    k as i32,
+                    batch as i32,
+                );
+            }
+        })
+    };
+    Ok(time_graph(&graph, s, BENCH_LAYERS, iters, trials))
+}
+
+fn bench_shared_down(
+    s: hip::Stream,
+    batch: usize,
+    iters: usize,
+    trials: usize,
+) -> Result<f64, String> {
+    let m = HIDDEN;
+    let k = INTER_LOCAL;
+    let mut rng = Rng::new(0x53_44_4E_41 ^ batch as u64);
+    let w: Vec<u16> = (0..m * k)
+        .map(|_| (((rng.unit() - 0.5) * 0.2).to_bits() >> 16) as u16)
+        .collect();
+    let act: Vec<f32> = (0..batch * k).map(|_| (rng.unit() - 0.5) * 2.0).collect();
+    let gsc: Vec<f32> = (0..batch).map(|_| rng.unit() - 0.5).collect();
+    let own: Vec<f32> = (0..batch * m).map(|_| rng.unit() - 0.5).collect();
+    let d_w = hip::DevBuf::from_slice(&w, s);
+    let d_act = hip::DevBuf::from_slice(&act, s);
+    let d_gsc = hip::DevBuf::from_slice(&gsc, s);
+    let d_own = hip::DevBuf::from_slice(&own, s);
+
+    let graph = unsafe {
+        hip::CapturedGraph::capture(s, |s| {
+            for _ in 0..BENCH_LAYERS {
+                hip::fk_shared_down_add(
+                    s,
+                    d_w.ptr(),
+                    d_act.ptr(),
+                    d_gsc.ptr(),
+                    d_own.ptr(),
+                    m as i32,
+                    k as i32,
+                    batch as i32,
+                );
+            }
+        })
+    };
+    Ok(time_graph(&graph, s, BENCH_LAYERS, iters, trials))
 }
 
 fn bench_all(
@@ -1661,7 +1968,16 @@ fn bench_all(
 ) -> Result<(), String> {
     let mut times: Vec<(&'static str, f64, f64)> = Vec::new();
     for k in [
-        "plain8", "moe_gu", "moe_down", "hc_norm", "hc_up", "sdot4", "hadq",
+        "plain8",
+        "moe_gu",
+        "moe_down",
+        "hc_norm",
+        "hc_up",
+        "sdot4",
+        "hadq",
+        "bf16_gemm",
+        "shared_gu",
+        "shared_dn",
     ] {
         if !kernel_selected(only, k) {
             continue;
@@ -1701,6 +2017,18 @@ fn bench_all(
             "hadq" => (
                 bench_had_quant_2048(s, 16, iters, trials)?,
                 bench_had_quant_2048(s, 1, iters, trials)?,
+            ),
+            "bf16_gemm" => (
+                bench_bf16_gemm(s, 16, iters, trials)?,
+                bench_bf16_gemm(s, 1, iters, trials)?,
+            ),
+            "shared_gu" => (
+                bench_shared_gate_up(s, 16, iters, trials)?,
+                bench_shared_gate_up(s, 1, iters, trials)?,
+            ),
+            "shared_dn" => (
+                bench_shared_down(s, 16, iters, trials)?,
+                bench_shared_down(s, 1, iters, trials)?,
             ),
             _ => continue,
         };
