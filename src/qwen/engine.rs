@@ -116,7 +116,8 @@ pub(super) struct RankState {
     pub(super) sample_out_i: DevBuf<i32>,
     pub(super) sample_out_v: DevBuf<f32>,
     pub(super) sample_out_stats: DevBuf<f32>,
-    pub(super) sdma_recv: [DevBuf<f32>; 2],
+    pub(super) sdma_send_f16: DevBuf<u16>,
+    pub(super) sdma_recv_f16: [DevBuf<u16>; 2],
     pub(super) sdma_own_ready: Event,
     pub(super) sdma_recv_done: Event,
 }
@@ -402,7 +403,8 @@ impl QwenEngine {
                 sample_out_i: DevBuf::new(SAMPLE_K_MAX),
                 sample_out_v: DevBuf::new(SAMPLE_K_MAX),
                 sample_out_stats: DevBuf::new(2),
-                sdma_recv: [
+                sdma_send_f16: DevBuf::new(if tp > 1 { MAX_BATCH * hidden } else { 0 }),
+                sdma_recv_f16: [
                     DevBuf::new(if tp > 1 { MAX_BATCH * hidden } else { 0 }),
                     DevBuf::new(if tp > 2 { MAX_BATCH * hidden } else { 0 }),
                 ],
@@ -645,8 +647,18 @@ impl QwenEngine {
         if tp > 1 && b >= 64 {
             let hidden = self.geom.hidden;
             let elems = b * hidden;
+            let elems_i32 = i32::try_from(elems).expect("allreduce size overflow");
             for r in &self.ranks {
                 hip::set_device(r.dev);
+                // SAFETY: `own_out` and `sdma_send_f16` hold `MAX_BATCH * hidden` elements on `r.dev`.
+                unsafe {
+                    hip::fk_f32_to_f16_clamp(
+                        r.s,
+                        r.own_out.ptr(),
+                        r.sdma_send_f16.ptr(),
+                        elems_i32,
+                    );
+                }
                 hip::event_record(r.sdma_own_ready, r.s);
             }
             for (i, r) in self.ranks.iter().enumerate() {
@@ -657,12 +669,12 @@ impl QwenEngine {
                         continue;
                     }
                     hip::stream_wait_event(r.s, peer.sdma_own_ready);
-                    // SAFETY: `peer.own_out` and `r.sdma_recv[slot]` are allocated for `MAX_BATCH * hidden`.
+                    // SAFETY: `peer.sdma_send_f16` and `r.sdma_recv_f16[slot]` hold `MAX_BATCH * hidden` u16s.
                     unsafe {
                         hip::copy_peer(
-                            r.sdma_recv[slot].ptr(),
+                            r.sdma_recv_f16[slot].ptr(),
                             r.dev,
-                            peer.own_out.ptr(),
+                            peer.sdma_send_f16.ptr(),
                             peer.dev,
                             elems,
                             r.s,
@@ -675,7 +687,6 @@ impl QwenEngine {
             let tp_i32 = i32::try_from(tp).expect("TP rank count overflow");
             let b_i32 = i32::try_from(b).expect("batch size overflow");
             let hidden_i32 = i32::try_from(hidden).expect("hidden size overflow");
-            let elems_i32 = i32::try_from(elems).expect("allreduce size overflow");
             for (i, r) in self.ranks.iter().enumerate() {
                 hip::set_device(r.dev);
                 for (p, peer) in self.ranks.iter().enumerate() {
@@ -683,16 +694,16 @@ impl QwenEngine {
                         hip::stream_wait_event(r.s, peer.sdma_recv_done);
                     }
                 }
-                let p0 = r.sdma_recv[0].ptr();
+                let p0 = r.sdma_recv_f16[0].ptr();
                 let p1 = if tp > 2 {
-                    r.sdma_recv[1].ptr()
+                    r.sdma_recv_f16[1].ptr()
                 } else {
                     std::ptr::null()
                 };
-                // SAFETY: `sdma_recv` holds peer contributions completed on `r.s` above.
+                // SAFETY: `sdma_recv_f16` holds peer contributions completed on `r.s` above.
                 unsafe {
                     match self.geom.residual {
-                        ResidualKind::HyperConn4 { .. } => hip::fk_sdma_reduce_hc_inject(
+                        ResidualKind::HyperConn4 { .. } => hip::fk_sdma_reduce_hc_inject_f16(
                             r.s,
                             r.own_out.ptr(),
                             p0,
@@ -703,7 +714,7 @@ impl QwenEngine {
                             hidden_i32,
                             tp_i32,
                         ),
-                        ResidualKind::RmsNorm => hip::fk_sdma_reduce_add(
+                        ResidualKind::RmsNorm => hip::fk_sdma_reduce_add_f16(
                             r.s,
                             r.own_out.ptr(),
                             p0,

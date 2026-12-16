@@ -599,22 +599,23 @@ unsafe extern "C" {
         scores: *mut f32,
     );
     pub fn fk_df2_walk(s: Stream, scores: *const f32, cand: *const i32, draft_ids: *mut i32);
-    pub fn fk_sdma_reduce_hc_inject(
+    pub fn fk_f32_to_f16_clamp(s: Stream, src: *const f32, dst: *mut u16, n_elems: i32);
+    pub fn fk_sdma_reduce_hc_inject_f16(
         s: Stream,
         own_in: *const f32,
-        peer0_in: *const f32,
-        peer1_in: *const f32,
+        peer0_in: *const u16,
+        peer1_in: *const u16,
         hidden: *mut f32,
         inj_logits: *const f32,
         b: i32,
         hidden_dim: i32,
         tp: i32,
     );
-    pub fn fk_sdma_reduce_add(
+    pub fn fk_sdma_reduce_add_f16(
         s: Stream,
         own_in: *const f32,
-        peer0_in: *const f32,
-        peer1_in: *const f32,
+        peer0_in: *const u16,
+        peer1_in: *const u16,
         residual_in: *const f32,
         out: *mut f32,
         n_elems: i32,
