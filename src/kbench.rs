@@ -16,6 +16,8 @@ const TOP_K: usize = 8;
 const XS: usize = 64 * TOP_K;
 const PLAIN8_ROWS: usize = 6144;
 const PLAIN8_COLS: usize = HIDDEN;
+const HC_DIM: usize = 4 * HIDDEN;
+const HC_RANK: usize = 256;
 const RING_BYTES: usize = 192 << 20;
 const DEFAULT_ITERS: usize = 20;
 const DEFAULT_TRIALS: usize = 5;
@@ -310,6 +312,50 @@ fn snr_db(gpu: &[f32], cpu: &[f64]) -> (f64, f64) {
     (snr, max_abs)
 }
 
+fn fwht(v: &mut [f64]) {
+    let n = v.len();
+    let mut m = 1;
+    while m < n {
+        let mut i = 0;
+        while i < n {
+            for j in 0..m {
+                let a = v[i + j];
+                let b = v[i + j + m];
+                v[i + j] = a + b;
+                v[i + j + m] = a - b;
+            }
+            i += 2 * m;
+        }
+        m *= 2;
+    }
+}
+
+fn bf16_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+fn sign_bit(signs: &[u32], i: usize) -> bool {
+    (signs[i >> 5] >> (i & 31)) & 1 == 1
+}
+
+fn make_act_xs(cols: usize, xs: usize, n_tokens: usize, seed: u64) -> (Vec<i8>, Vec<f32>) {
+    let nb = cols / 32;
+    let mut rng = Rng::new(seed);
+    let mut xq = vec![0i8; nb * xs * 32];
+    let mut xd = vec![0f32; nb * xs];
+    for blk in 0..nb {
+        for b in 0..n_tokens {
+            let cell = blk * xs + b;
+            let d = 0.0005 + 0.002 * rng.unit();
+            xd[cell] = d;
+            for k in 0..32 {
+                xq[cell * 32 + k] = (rng.range(255) as i32 - 127) as i8;
+            }
+        }
+    }
+    (xq, xd)
+}
+
 fn report_check(name: &str, (snr, max_abs): (f64, f64)) -> Result<(), String> {
     let ok = snr >= MIN_SNR_DB && max_abs.is_finite();
     println!(
@@ -458,6 +504,32 @@ fn verify_all(s: hip::Stream, only: Option<&str>) -> Result<(), String> {
             )?,
         )?;
     }
+    if wanted(only, "hc_norm") {
+        for b in [1usize, 16] {
+            report_check(
+                &format!("hc_norm_quant_inject_b{b}"),
+                verify_hc_norm_quant_inject(s, b)?,
+            )?;
+        }
+    }
+    if wanted(only, "hc_up") {
+        for b in [1usize, 16] {
+            report_check(&format!("hc_up_combine_b{b}"), verify_hc_up_combine(s, b)?)?;
+        }
+    }
+    if wanted(only, "sdot4") {
+        for b in [1usize, 16] {
+            report_check(&format!("plain8_sdot4_b{b}"), verify_plain8_sdot4(s, b)?)?;
+        }
+    }
+    if wanted(only, "hadq") {
+        for b in [1usize, 16] {
+            report_check(
+                &format!("had_quant_2048_b{b}"),
+                verify_had_quant_2048(s, b)?,
+            )?;
+        }
+    }
     if wanted(only, "moe_pairs_down") {
         report_check(
             "moe_pairs_down",
@@ -485,6 +557,330 @@ fn verify_all(s: hip::Stream, only: Option<&str>) -> Result<(), String> {
         )?;
     }
     Ok(())
+}
+
+fn verify_had_quant_2048(s: hip::Stream, batch: usize) -> Result<(f64, f64), String> {
+    let k = HIDDEN;
+    let nb = k / 32;
+    let mut rng = Rng::new(0x48_41_44_51);
+    let x: Vec<f32> = (0..batch * k).map(|_| (rng.unit() - 0.5) * 2.0).collect();
+    let signs: Vec<u32> = (0..k / 32).map(|_| rng.next() as u32).collect();
+    let xs = batch as i32;
+
+    let d_x = hip::DevBuf::from_slice(&x, s);
+    let d_signs = hip::DevBuf::from_slice(&signs, s);
+    let d_xq = hip::DevBuf::<i8>::new(nb * batch * 32);
+    let d_xd = hip::DevBuf::<f32>::new(nb * batch);
+    let d_xtot = hip::DevBuf::<f32>::new(batch);
+    // SAFETY: all buffers are live and sized for `k x batch`; `k` is a multiple of 2048.
+    unsafe {
+        hip::fk_had_quant(
+            s,
+            d_x.ptr(),
+            d_signs.ptr(),
+            k as i32,
+            k as i32,
+            batch as i32,
+            d_xq.ptr(),
+            d_xd.ptr(),
+            d_xtot.ptr(),
+            xs,
+        );
+    }
+    hip::sync(s);
+    let mut xq = vec![0i8; nb * batch * 32];
+    let mut xd = vec![0f32; nb * batch];
+    // SAFETY: buffers hold the outputs written by the kernel above.
+    unsafe {
+        d_xq.download(&mut xq, s);
+        d_xd.download(&mut xd, s);
+    }
+    hip::sync(s);
+
+    let sc = 1.0 / (k as f64).sqrt();
+    let mut gpu = vec![0f32; batch * k];
+    let mut reference = vec![0f64; batch * k];
+    for b in 0..batch {
+        let mut v = vec![0f64; k];
+        for i in 0..k {
+            let sg = if sign_bit(&signs, i) { -1.0 } else { 1.0 };
+            v[i] = x[b * k + i] as f64 * sc * sg;
+        }
+        fwht(&mut v);
+        for blk in 0..nb {
+            let cell = blk * batch + b;
+            let d = xd[cell] as f64;
+            for lane in 0..32 {
+                gpu[b * k + blk * 32 + lane] = (xq[cell * 32 + lane] as f64 * d) as f32;
+                reference[b * k + blk * 32 + lane] = v[blk * 32 + lane];
+            }
+        }
+    }
+    Ok(snr_db(&gpu, &reference))
+}
+
+fn verify_plain8_sdot4(s: hip::Stream, batch: usize) -> Result<(f64, f64), String> {
+    let m = HC_RANK;
+    let k = HC_DIM;
+    let nb = k / 32;
+    let mut rng = Rng::new(0x50_38_53_44);
+    let u8_w = fill_u8(m * k, 0x5048_5344);
+    let srow_bits: Vec<u16> = (0..m)
+        .map(|_| f32_to_f16(0.001 + 0.01 * rng.unit()))
+        .collect();
+    let srow_f32: Vec<f32> = srow_bits
+        .iter()
+        .map(|&b| codec::f16_bits_to_f32(b))
+        .collect();
+    let (xq, xd) = make_act_xs(k, batch, batch, 0x5D07);
+
+    let d_w = hip::DevBuf::from_slice(&u8_w, s);
+    let d_srow = hip::DevBuf::from_slice(&srow_bits, s);
+    let d_xq = hip::DevBuf::from_slice(&xq, s);
+    let d_xd = hip::DevBuf::from_slice(&xd, s);
+    let d_y = hip::DevBuf::<f32>::new(batch * m);
+    // SAFETY: buffers are live and sized for `m x k` with `batch` tokens.
+    unsafe {
+        hip::fk_plain8_sdot4(
+            s,
+            d_w.ptr(),
+            d_srow.ptr(),
+            d_xq.ptr(),
+            d_xd.ptr(),
+            batch as i32,
+            d_y.ptr(),
+            m as i32,
+            k as i32,
+            batch as i32,
+            m as i32,
+        );
+    }
+    hip::sync(s);
+    let mut y = vec![0f32; batch * m];
+    // SAFETY: `d_y` holds `batch * m` floats written by the kernel above.
+    unsafe { d_y.download(&mut y, s) };
+    hip::sync(s);
+
+    let mut reference = vec![0f64; batch * m];
+    for b in 0..batch {
+        for r in 0..m {
+            let mut acc = 0f64;
+            for blk in 0..nb {
+                let cell = blk * batch + b;
+                let d = xd[cell] as f64;
+                let mut sum = 0f64;
+                for kk in 0..32 {
+                    let w = (u8_w[r * k + blk * 32 + kk] ^ 0x80) as i8;
+                    sum += w as f64 * xq[cell * 32 + kk] as f64;
+                }
+                acc += d * sum;
+            }
+            reference[b * m + r] = acc * srow_f32[r] as f64;
+        }
+    }
+    Ok(snr_db(&y, &reference))
+}
+
+fn verify_hc_up_combine(s: hip::Stream, batch: usize) -> Result<(f64, f64), String> {
+    let h = HIDDEN;
+    let rank = HC_RANK;
+    let hc_dim = HC_DIM;
+    let nb = rank / 32;
+    let mut rng = Rng::new(0x48_43_55_50);
+    let u8_w = fill_u8(hc_dim * rank, 0x4843_5550);
+    let srow_bits: Vec<u16> = (0..hc_dim)
+        .map(|_| f32_to_f16(0.001 + 0.01 * rng.unit()))
+        .collect();
+    let srow_f32: Vec<f32> = srow_bits
+        .iter()
+        .map(|&b| codec::f16_bits_to_f32(b))
+        .collect();
+    let signs: Vec<u32> = (0..hc_dim / 32).map(|_| rng.next() as u32).collect();
+    let (xq, xd) = make_act_xs(rank, batch, batch, 0x55_50);
+    let normed: Vec<f32> = (0..batch * hc_dim).map(|_| rng.unit() - 0.5).collect();
+
+    let d_w = hip::DevBuf::from_slice(&u8_w, s);
+    let d_srow = hip::DevBuf::from_slice(&srow_bits, s);
+    let d_signs = hip::DevBuf::from_slice(&signs, s);
+    let d_xq = hip::DevBuf::from_slice(&xq, s);
+    let d_xd = hip::DevBuf::from_slice(&xd, s);
+    let d_normed = hip::DevBuf::from_slice(&normed, s);
+    let d_mixed = hip::DevBuf::<f32>::new(batch * h);
+    // SAFETY: buffers are live and sized for `hc_dim x rank` with `batch` tokens.
+    unsafe {
+        hip::fk_hc_up_combine(
+            s,
+            d_w.ptr(),
+            d_srow.ptr(),
+            d_signs.ptr(),
+            d_xq.ptr(),
+            d_xd.ptr(),
+            batch as i32,
+            d_normed.ptr(),
+            d_mixed.ptr(),
+            h as i32,
+            rank as i32,
+            batch as i32,
+        );
+    }
+    hip::sync(s);
+    let mut mixed = vec![0f32; batch * h];
+    // SAFETY: `d_mixed` holds `batch * h` floats written by the kernel above.
+    unsafe { d_mixed.download(&mut mixed, s) };
+    hip::sync(s);
+
+    let mut reference = vec![0f64; batch * h];
+    let nblk = h / 128;
+    for b in 0..batch {
+        for g in 0..nblk {
+            let mut stream_out = [[0f64; 128]; 4];
+            for (si, so) in stream_out.iter_mut().enumerate() {
+                let mut v = [0f64; 128];
+                for (t, vt) in v.iter_mut().enumerate() {
+                    let r = si * h + g * 128 + t;
+                    let mut acc = 0f64;
+                    for blk in 0..nb {
+                        let cell = blk * batch + b;
+                        let mut sum = 0f64;
+                        for kk in 0..32 {
+                            let w = (u8_w[r * rank + blk * 32 + kk] ^ 0x80) as i8;
+                            sum += w as f64 * xq[cell * 32 + kk] as f64;
+                        }
+                        acc += xd[cell] as f64 * sum;
+                    }
+                    *vt = acc * srow_f32[r] as f64;
+                }
+                let mut vf: Vec<f64> = v.to_vec();
+                fwht(&mut vf);
+                let sc = 1.0 / 128.0f64.sqrt();
+                for t in 0..128 {
+                    let idx = si * h + g * 128 + t;
+                    let mut val = vf[t] * sc;
+                    if sign_bit(&signs, idx) {
+                        val = -val;
+                    }
+                    let sig = 1.0 / (1.0 + (-val).exp());
+                    so[t] = sig * normed[b * hc_dim + idx] as f64;
+                }
+            }
+            for t in 0..128 {
+                let d = g * 128 + t;
+                reference[b * h + d] = 0.25
+                    * (stream_out[0][t] + stream_out[1][t] + stream_out[2][t] + stream_out[3][t]);
+            }
+        }
+    }
+    Ok(snr_db(&mixed, &reference))
+}
+
+fn verify_hc_norm_quant_inject(s: hip::Stream, batch: usize) -> Result<(f64, f64), String> {
+    let h = HIDDEN;
+    let hc_dim = HC_DIM;
+    let nb = hc_dim / 32;
+    let mut rng = Rng::new(0x48_43_4E_51);
+    let x: Vec<f32> = (0..batch * hc_dim)
+        .map(|_| (rng.unit() - 0.5) * 2.0)
+        .collect();
+    let hc_norm_w: Vec<u16> = (0..hc_dim)
+        .map(|_| ((rng.unit() - 0.5) * 0.2).to_bits().wrapping_shr(16) as u16)
+        .collect();
+    let w_inject: Vec<u16> = (0..4 * hc_dim)
+        .map(|_| ((rng.unit() - 0.5) * 0.2).to_bits().wrapping_shr(16) as u16)
+        .collect();
+    let signs: Vec<u32> = (0..hc_dim / 32).map(|_| rng.next() as u32).collect();
+
+    let d_x = hip::DevBuf::from_slice(&x, s);
+    let d_norm_w = hip::DevBuf::from_slice(&hc_norm_w, s);
+    let d_inject = hip::DevBuf::from_slice(&w_inject, s);
+    let d_signs = hip::DevBuf::from_slice(&signs, s);
+    let d_normed = hip::DevBuf::<f32>::new(batch * hc_dim);
+    let d_inj = hip::DevBuf::<f32>::new(batch * 4);
+    let d_xq = hip::DevBuf::<i8>::new(nb * batch * 32);
+    let d_xd = hip::DevBuf::<f32>::new(nb * batch);
+    // SAFETY: buffers are live and sized for H=2048 / rot_in=8192 with `batch` tokens.
+    unsafe {
+        hip::fk_hc_norm_quant_inject(
+            s,
+            d_x.ptr(),
+            d_norm_w.ptr(),
+            d_inject.ptr(),
+            d_signs.ptr(),
+            d_normed.ptr(),
+            d_inj.ptr(),
+            d_xq.ptr(),
+            d_xd.ptr(),
+            std::ptr::null_mut(),
+            batch as i32,
+            h as i32,
+            hc_dim as i32,
+            batch as i32,
+            1e-6,
+        );
+    }
+    hip::sync(s);
+    let mut normed = vec![0f32; batch * hc_dim];
+    let mut inj = vec![0f32; batch * 4];
+    let mut xq = vec![0i8; nb * batch * 32];
+    let mut xd = vec![0f32; nb * batch];
+    // SAFETY: buffers hold outputs written by the kernel above.
+    unsafe {
+        d_normed.download(&mut normed, s);
+        d_inj.download(&mut inj, s);
+        d_xq.download(&mut xq, s);
+        d_xd.download(&mut xd, s);
+    }
+    hip::sync(s);
+
+    let sc = 1.0 / (hc_dim as f64).sqrt();
+    let mut gpu_all = Vec::new();
+    let mut ref_all = Vec::new();
+    for b in 0..batch {
+        let mut rs = [0f64; 4];
+        for (si, r) in rs.iter_mut().enumerate() {
+            let mut ss = 0f64;
+            for i in 0..h {
+                let v = x[b * hc_dim + si * h + i] as f64;
+                ss += v * v;
+            }
+            *r = 1.0 / (ss / h as f64 + 1e-6).sqrt();
+        }
+        let mut nv = vec![0f64; hc_dim];
+        for i in 0..hc_dim {
+            nv[i] = x[b * hc_dim + i] as f64 * rs[i / h] * (1.0 + bf16_to_f32(hc_norm_w[i]) as f64);
+        }
+        let mut inj_ref = [0f64; 4];
+        for (t, ir) in inj_ref.iter_mut().enumerate() {
+            let mut acc = 0f64;
+            for i in 0..hc_dim {
+                acc += nv[i] * 0.25 * bf16_to_f32(w_inject[t * hc_dim + i]) as f64;
+            }
+            *ir = acc;
+        }
+        let mut v: Vec<f64> = (0..hc_dim)
+            .map(|i| {
+                let sg = if sign_bit(&signs, i) { -1.0 } else { 1.0 };
+                nv[i] * 0.25 * sc * sg
+            })
+            .collect();
+        fwht(&mut v);
+        for i in 0..hc_dim {
+            gpu_all.push(normed[b * hc_dim + i]);
+            ref_all.push(nv[i]);
+        }
+        for t in 0..4 {
+            gpu_all.push(inj[b * 4 + t]);
+            ref_all.push(inj_ref[t]);
+        }
+        for blk in 0..nb {
+            let cell = blk * batch + b;
+            let d = xd[cell] as f64;
+            for lane in 0..32 {
+                gpu_all.push((xq[cell * 32 + lane] as f64 * d) as f32);
+                ref_all.push(v[blk * 32 + lane]);
+            }
+        }
+    }
+    Ok(snr_db(&gpu_all, &ref_all))
 }
 
 fn verify_plain8(s: hip::Stream, n: usize) -> Result<(f64, f64), String> {
@@ -1051,6 +1447,210 @@ fn capture_pairs(set: &MoeSetup, s: hip::Stream) -> hip::CapturedGraph {
     }
 }
 
+const BENCH_LAYERS: usize = 16;
+
+fn bench_hc_norm(s: hip::Stream, batch: usize, iters: usize, trials: usize) -> Result<f64, String> {
+    let h = HIDDEN;
+    let hc_dim = HC_DIM;
+    let nb = hc_dim / 32;
+    let mut rng = Rng::new(0x48_43_4E_51 ^ batch as u64);
+    let x: Vec<f32> = (0..batch * hc_dim)
+        .map(|_| (rng.unit() - 0.5) * 2.0)
+        .collect();
+    let hc_norm_w: Vec<u16> = (0..hc_dim)
+        .map(|_| (((rng.unit() - 0.5) * 0.2).to_bits() >> 16) as u16)
+        .collect();
+    let w_inject: Vec<u16> = (0..4 * hc_dim)
+        .map(|_| (((rng.unit() - 0.5) * 0.2).to_bits() >> 16) as u16)
+        .collect();
+    let signs: Vec<u32> = (0..hc_dim / 32).map(|_| rng.next() as u32).collect();
+
+    let d_x = hip::DevBuf::from_slice(&x, s);
+    let d_norm_w = hip::DevBuf::from_slice(&hc_norm_w, s);
+    let d_inject = hip::DevBuf::from_slice(&w_inject, s);
+    let d_signs = hip::DevBuf::from_slice(&signs, s);
+    let d_normed = hip::DevBuf::<f32>::new(batch * hc_dim);
+    let d_inj = hip::DevBuf::<f32>::new(batch * 4);
+    let d_xq = hip::DevBuf::<i8>::new(nb * batch * 32);
+    let d_xd = hip::DevBuf::<f32>::new(nb * batch);
+
+    let graph = unsafe {
+        hip::CapturedGraph::capture(s, |s| {
+            for _ in 0..BENCH_LAYERS {
+                hip::fk_hc_norm_quant_inject(
+                    s,
+                    d_x.ptr(),
+                    d_norm_w.ptr(),
+                    d_inject.ptr(),
+                    d_signs.ptr(),
+                    d_normed.ptr(),
+                    d_inj.ptr(),
+                    d_xq.ptr(),
+                    d_xd.ptr(),
+                    std::ptr::null_mut(),
+                    batch as i32,
+                    h as i32,
+                    hc_dim as i32,
+                    batch as i32,
+                    1e-6,
+                );
+            }
+        })
+    };
+    Ok(time_graph(&graph, s, BENCH_LAYERS, iters, trials))
+}
+
+fn bench_hc_up_combine(
+    s: hip::Stream,
+    batch: usize,
+    iters: usize,
+    trials: usize,
+) -> Result<f64, String> {
+    let h = HIDDEN;
+    let rank = HC_RANK;
+    let hc_dim = HC_DIM;
+    let mut rng = Rng::new(0x48_43_55_50 ^ batch as u64);
+    let u8_w = fill_u8(hc_dim * rank, 0x4843_5550);
+    let srow_bits: Vec<u16> = (0..hc_dim)
+        .map(|_| f32_to_f16(0.001 + 0.01 * rng.unit()))
+        .collect();
+    let signs: Vec<u32> = (0..hc_dim / 32).map(|_| rng.next() as u32).collect();
+    let (xq, xd) = make_act_xs(rank, batch, batch, 0x55_50);
+    let normed: Vec<f32> = (0..batch * hc_dim).map(|_| rng.unit() - 0.5).collect();
+
+    let d_w = hip::DevBuf::from_slice(&u8_w, s);
+    let d_srow = hip::DevBuf::from_slice(&srow_bits, s);
+    let d_signs = hip::DevBuf::from_slice(&signs, s);
+    let d_xq = hip::DevBuf::from_slice(&xq, s);
+    let d_xd = hip::DevBuf::from_slice(&xd, s);
+    let d_normed = hip::DevBuf::from_slice(&normed, s);
+    let d_mixed = hip::DevBuf::<f32>::new(batch * h);
+
+    let graph = unsafe {
+        hip::CapturedGraph::capture(s, |s| {
+            for _ in 0..BENCH_LAYERS {
+                hip::fk_hc_up_combine(
+                    s,
+                    d_w.ptr(),
+                    d_srow.ptr(),
+                    d_signs.ptr(),
+                    d_xq.ptr(),
+                    d_xd.ptr(),
+                    batch as i32,
+                    d_normed.ptr(),
+                    d_mixed.ptr(),
+                    h as i32,
+                    rank as i32,
+                    batch as i32,
+                );
+            }
+        })
+    };
+    Ok(time_graph(&graph, s, BENCH_LAYERS, iters, trials))
+}
+
+fn bench_plain8_sdot4(
+    s: hip::Stream,
+    batch: usize,
+    iters: usize,
+    trials: usize,
+) -> Result<f64, String> {
+    let m = HC_RANK;
+    let k = HC_DIM;
+    let mut rng = Rng::new(0x53_44_4F_54 ^ batch as u64);
+    let u8_w = fill_u8(m * k, 0x5344_4F54);
+    let srow_bits: Vec<u16> = (0..m)
+        .map(|_| f32_to_f16(0.001 + 0.01 * rng.unit()))
+        .collect();
+    let (xq, xd) = make_act_xs(k, batch, batch, 0x5D07);
+
+    let d_w = hip::DevBuf::from_slice(&u8_w, s);
+    let d_srow = hip::DevBuf::from_slice(&srow_bits, s);
+    let d_xq = hip::DevBuf::from_slice(&xq, s);
+    let d_xd = hip::DevBuf::from_slice(&xd, s);
+    let d_y = hip::DevBuf::<f32>::new(batch * m);
+
+    let graph = unsafe {
+        hip::CapturedGraph::capture(s, |s| {
+            for _ in 0..BENCH_LAYERS {
+                hip::fk_plain8_sdot4(
+                    s,
+                    d_w.ptr(),
+                    d_srow.ptr(),
+                    d_xq.ptr(),
+                    d_xd.ptr(),
+                    batch as i32,
+                    d_y.ptr(),
+                    m as i32,
+                    k as i32,
+                    batch as i32,
+                    m as i32,
+                );
+            }
+        })
+    };
+    Ok(time_graph(&graph, s, BENCH_LAYERS, iters, trials))
+}
+
+fn bench_had_quant_2048(
+    s: hip::Stream,
+    batch: usize,
+    iters: usize,
+    trials: usize,
+) -> Result<f64, String> {
+    let k = HIDDEN;
+    let nb = k / 32;
+    let mut rng = Rng::new(0x48_41_44_51 ^ batch as u64);
+    let x: Vec<f32> = (0..batch * k).map(|_| (rng.unit() - 0.5) * 2.0).collect();
+    let signs: Vec<u32> = (0..k / 32).map(|_| rng.next() as u32).collect();
+
+    let d_x = hip::DevBuf::from_slice(&x, s);
+    let d_signs = hip::DevBuf::from_slice(&signs, s);
+    let d_xq = hip::DevBuf::<i8>::new(nb * batch * 32);
+    let d_xd = hip::DevBuf::<f32>::new(nb * batch);
+    let d_xtot = hip::DevBuf::<f32>::new(batch);
+
+    let graph = unsafe {
+        hip::CapturedGraph::capture(s, |s| {
+            for _ in 0..BENCH_LAYERS {
+                hip::fk_had_quant(
+                    s,
+                    d_x.ptr(),
+                    d_signs.ptr(),
+                    k as i32,
+                    k as i32,
+                    batch as i32,
+                    d_xq.ptr(),
+                    d_xd.ptr(),
+                    d_xtot.ptr(),
+                    batch as i32,
+                );
+            }
+        })
+    };
+    Ok(time_graph(&graph, s, BENCH_LAYERS, iters, trials))
+}
+
+fn calls_per_step(name: &str) -> f64 {
+    match name {
+        "plain8" => 83.0,
+        "moe_gu" => 40.0,
+        "moe_down" => 40.0,
+        "hc_norm" => 80.0,
+        "hc_up" => 80.0,
+        "sdot4" => 80.0,
+        "hadq" => 122.0,
+        _ => 1.0,
+    }
+}
+
+fn kernel_selected(only: Option<&str>, k: &str) -> bool {
+    match only {
+        None | Some("all") => true,
+        Some(o) => o.contains(k) || k.contains(o),
+    }
+}
+
 fn bench_all(
     s: hip::Stream,
     only: Option<&str>,
@@ -1059,49 +1659,70 @@ fn bench_all(
     routing_seed: u64,
     mix: f32,
 ) -> Result<(), String> {
+    let mut times: Vec<(&'static str, f64, f64)> = Vec::new();
+    for k in [
+        "plain8", "moe_gu", "moe_down", "hc_norm", "hc_up", "sdot4", "hadq",
+    ] {
+        if !kernel_selected(only, k) {
+            continue;
+        }
+        let (t16, t1) = match k {
+            "plain8" => bench_plain8(s, iters, trials)?,
+            "moe_gu" => {
+                let set = moe_setup(s, GU_ROWS, HIDDEN, 16, routing_seed, 0xAA, mix);
+                let graph = capture_grouped(&set, s);
+                let t16 = time_graph(&graph, s, set.layers, iters, trials);
+                let set1 = moe_setup(s, GU_ROWS, HIDDEN, 1, routing_seed, 0xCC, mix);
+                let graph1 = capture_pairs(&set1, s);
+                let t1 = time_graph(&graph1, s, set1.layers, iters, trials);
+                (t16, t1)
+            }
+            "moe_down" => {
+                let set = moe_setup(s, HIDDEN, INTER_LOCAL, 16, routing_seed, 0xBB, mix);
+                let graph = capture_grouped(&set, s);
+                let t16 = time_graph(&graph, s, set.layers, iters, trials);
+                let set1 = moe_setup(s, HIDDEN, INTER_LOCAL, 1, routing_seed, 0xDD, mix);
+                let graph1 = capture_pairs(&set1, s);
+                let t1 = time_graph(&graph1, s, set1.layers, iters, trials);
+                (t16, t1)
+            }
+            "hc_norm" => (
+                bench_hc_norm(s, 16, iters, trials)?,
+                bench_hc_norm(s, 1, iters, trials)?,
+            ),
+            "hc_up" => (
+                bench_hc_up_combine(s, 16, iters, trials)?,
+                bench_hc_up_combine(s, 1, iters, trials)?,
+            ),
+            "sdot4" => (
+                bench_plain8_sdot4(s, 16, iters, trials)?,
+                bench_plain8_sdot4(s, 1, iters, trials)?,
+            ),
+            "hadq" => (
+                bench_had_quant_2048(s, 16, iters, trials)?,
+                bench_had_quant_2048(s, 1, iters, trials)?,
+            ),
+            _ => continue,
+        };
+        times.push((k, t16, t1));
+    }
+
     let mut n16 = 0.0f64;
     let mut n1 = 0.0f64;
-
-    if wanted(only, "plain8_n16") || wanted(only, "plain8_n1") {
-        let (t16, t1) = bench_plain8(s, iters, trials)?;
-        if wanted(only, "plain8_n16") {
-            println!("METRIC plain8_n16_us={t16:.2}");
-            n16 += t16;
-        }
-        if wanted(only, "plain8_n1") {
-            println!("METRIC plain8_n1_us={t1:.2}");
-            n1 += t1;
-        }
-    }
-    if wanted(only, "moe_gu_n16") {
-        let set = moe_setup(s, GU_ROWS, HIDDEN, 16, routing_seed, 0xAA, mix);
-        let graph = capture_grouped(&set, s);
-        let us = time_graph(&graph, s, set.layers, iters, trials);
-        println!("METRIC moe_gu_n16_us={us:.2}");
-        n16 += us;
-    }
-    if wanted(only, "moe_down_n16") {
-        let set = moe_setup(s, HIDDEN, INTER_LOCAL, 16, routing_seed, 0xBB, mix);
-        let graph = capture_grouped(&set, s);
-        let us = time_graph(&graph, s, set.layers, iters, trials);
-        println!("METRIC moe_down_n16_us={us:.2}");
-        n16 += us;
-    }
-    if wanted(only, "moe_gu_n1") {
-        let set = moe_setup(s, GU_ROWS, HIDDEN, 1, routing_seed, 0xCC, mix);
-        let graph = capture_pairs(&set, s);
-        let us = time_graph(&graph, s, set.layers, iters, trials);
-        println!("METRIC moe_gu_n1_us={us:.2}");
-        n1 += us;
-    }
-    if wanted(only, "moe_down_n1") {
-        let set = moe_setup(s, HIDDEN, INTER_LOCAL, 1, routing_seed, 0xDD, mix);
-        let graph = capture_pairs(&set, s);
-        let us = time_graph(&graph, s, set.layers, iters, trials);
-        println!("METRIC moe_down_n1_us={us:.2}");
-        n1 += us;
+    let mut step16 = 0.0f64;
+    let mut step1 = 0.0f64;
+    for (name, t16, t1) in &times {
+        println!("METRIC {name}_n16_us={t16:.2}");
+        println!("METRIC {name}_n1_us={t1:.2}");
+        n16 += t16;
+        n1 += t1;
+        let calls = calls_per_step(name);
+        step16 += calls * t16;
+        step1 += calls * t1;
     }
     println!("METRIC n16_us={n16:.2}");
     println!("METRIC n1_us={n1:.2}");
+    println!("METRIC step16_us={step16:.2}");
+    println!("METRIC step1_us={step1:.2}");
     Ok(())
 }
