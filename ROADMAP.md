@@ -15,8 +15,8 @@ All benchmarks target ArchBox (3x R9700, 96 GB total VRAM, 128 GB DDR4) using lo
 
 | Tier | Model | Arch (`3 GDN : 1 Attn`) | Target TP | Current `1337` | Radiance R9700 baseline | Goal |
 |---|---|---|---|---|---|---|
-| Dense | `Qwen3.8-27B` | 64L (`qwen3_5`), 1-stream RMS, dense GQA, SwiGLU | `TP=1, 2, 3` | Parity verified (`0.99998` cos vs CPU oracle); `plain8`: `35.0 tok/s` B=1 (`28.5 ms`), `1,651 tok/s` prefill (`TP=2`, HIP graphs) | `59-74 tok/s` (TP=2) | Match or beat Radiance on TP=2; scale to TP=3 |
-| Mid MoE | `Qwen4-35B-A3B` | 40L (`qwen4_moe`), 4-stream HC, QSA, 256 exp, L1 PLE | `TP=2` | `93.0 tok/s` B=1 (`10.76 ms`), `172.5 tok/s` greedy DFlash2 (3.63 accept), `17.34 ms` B=8 verify, `3,885 tok/s` prefill | `111 tok/s` B=1, `319-381 tok/s` DFlash2, `9.9k tok/s` prefill | `110+ tok/s` B=1, `400+ tok/s` tree spec, `10k+ tok/s` prefill |
+| Dense | `Qwen3.8-27B` | 64L (`qwen3_5`), 1-stream RMS, dense GQA, SwiGLU | `TP=1, 2, 3` | Parity verified (`0.99998` cos vs CPU oracle); `plain8`: `36.4 tok/s` B=1 (`27.5 ms`), `1,724 tok/s` prefill (`TP=2`, HIP graphs) | `59-74 tok/s` (TP=2) | Match or beat Radiance on TP=2; scale to TP=3 |
+| Mid MoE | `Qwen4-35B-A3B` | 40L (`qwen4_moe`), 4-stream HC, QSA, 256 exp, L1 PLE | `TP=2` | `104.8 tok/s` B=1 (`9.54 ms`), `192.0 tok/s` greedy DFlash2 (3.85 accept), `16.37 ms` B=8 verify, `4,052 tok/s` prefill | `111 tok/s` B=1, `319-381 tok/s` DFlash2, `9.9k tok/s` prefill | `110+ tok/s` B=1, `400+ tok/s` tree spec, `10k+ tok/s` prefill |
 | Big MoE | `Qwen3.8-Flash-Next` | 48L (`qwen4_exp`), 4-stream HC, QSA, 512 exp, L1 PLE | `TP=3` | Engine/planner ready (`qwen4_exp`, `TP=3`, host PLE); no local checkpoint yet | `203.8 tok/s` (TP=2, PCIe-bound) | 100% VRAM experts on TP=3 (`~21 GiB/card`), host-pinned L1 PLE, `250+ tok/s` |
 
 ## Stage 1: unified Qwen geometry, `TP=1/2/3`, and BAR1 P2P
@@ -62,7 +62,10 @@ QSA layer, 40 layers, `TP=2`) and stop guessing at the kernel ISA.
 
 ## Stage 2: RDNA4 decode and prefill speed
 
-> **Status:** In progress. Items 1, 2, and 4 (Waves 1–3) complete: `M=64` plain8 WMMA, 32×32 BF16 WMMA, 1-pass `moe_group`, FP16 SDMA P2P (`B>=64`), chunked BF16-WMMA WY GDN (`chunk=64`), and FlashAttention-2 FP16-WMMA causal prefill (`Qwen4-35B-A3B` prefill `709` -> `3,885 tok/s`, `B=1` `93.0 tok/s`; `Qwen3.8-27B` prefill `668` -> `1,651 tok/s`, `B=1` `35.0 tok/s`). Moving to item 3 (`B=1` and `B=8/16` decode fusion) next.
+> **Status:** Complete. All four deliverables landed and passed full CPU/GPU/oracle parity (`qwen4_prefill_vs_decode_state_parity` `cos=1.0000000, max_abs=0.0000000`, `qwen4_dflash2_lossless_greedy_parity`, `qwen38_27b_gpu_vs_oracle_and_tp_parity`):
+> - Server-admitted `B<=8` decode and `B<=16` verify HIP graphs + GPU top-K/softmax-stats sampling (`fk_sample_topk_shard`, `<=2 KB/row` DtoH with exact CPU parity).
+> - Decode/verify kernel optimization: 512-thread `hc_norm_quant_inject` & `had_quant_2048`, zero-barrier wave32 `had_quant_128` & `moe_route_256`, 8-warp `moe_down_unrot_reduce_k8`, 512-thread `float4` `rmsnorm`, 64-block `argmax_fast` -> `Qwen4-35B-A3B` `B=1` `9.54 ms/step` (`104.8 tok/s`), `B=8` `16.37 ms/step` (`488.8 tok/s` ceiling), greedy DFlash2 `192.0 tok/s`; `Qwen3.8-27B` `B=1` `27.48 ms/step` (`36.4 tok/s`).
+> - Dedicated `B>=64` (`MAX_BATCH=256`) prefill path: `NW=8` `M=64` plain8 WMMA, dual-tiled HC, 32×32 BF16 WMMA, 1-pass `moe_group`, FP16 SDMA P2P, chunk=64 BF16-WMMA WY GDN, and FP16-WMMA FlashAttention-2 -> `Qwen4-35B-A3B` prefill `709` -> `4,052 tok/s` (`5.72×`), `Qwen3.8-27B` `668` -> `1,724 tok/s` (`2.58×`).
 
 Hit Radiance-class raw step latency and prefill throughput across all three models at once.
 
