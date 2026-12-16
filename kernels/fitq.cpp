@@ -2604,6 +2604,7 @@ __global__ void k_fitq_hc_norm_quant_inject(const float * __restrict__ x,
     float * ndst = normed + (int64_t) b * 8192 + off;
 
     const int blk_base = wid * 16;
+    #pragma unroll 4
     for (int bi = 0; bi < 16; bi++) {
         const int blk = blk_base + bi;
         const int a_i = blk >> 5;
