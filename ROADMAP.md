@@ -15,13 +15,13 @@ All benchmarks target ArchBox (3x R9700, 96 GB total VRAM, 128 GB DDR4) using lo
 
 | Tier | Model | Arch (`3 GDN : 1 Attn`) | Target TP | Current `1337` | Radiance R9700 baseline | Goal |
 |---|---|---|---|---|---|---|
-| Dense | `Qwen3.8-27B` | 64L (`qwen3_5`), 1-stream RMS, dense GQA, SwiGLU | `TP=1, 2, 3` | Engine/oracle/tokenizer ready; FITQ conversion & live parity in flight (#10) | `59-74 tok/s` (TP=2) | Match or beat Radiance on TP=2; scale to TP=3 |
+| Dense | `Qwen3.8-27B` | 64L (`qwen3_5`), 1-stream RMS, dense GQA, SwiGLU | `TP=1, 2, 3` | Parity verified (`0.99998` cos vs CPU oracle); `plain8`: `19.3 / 31.4 / 38.4 tok/s` B=1 (`TP=1/2/3`) | `59-74 tok/s` (TP=2) | Match or beat Radiance on TP=2; scale to TP=3 |
 | Mid MoE | `Qwen4-35B-A3B` | 40L (`qwen4_moe`), 4-stream HC, QSA, 256 exp, L1 PLE | `TP=2` | `81 tok/s` B=1, `164-277 tok/s` DFlash2, `709 tok/s` prefill | `111 tok/s` B=1, `319-381 tok/s` DFlash2, `9.9k tok/s` prefill | `110+ tok/s` B=1, `400+ tok/s` tree spec, `10k+ tok/s` prefill |
 | Big MoE | `Qwen3.8-Flash-Next` | 48L (`qwen4_exp`), 4-stream HC, QSA, 512 exp, L1 PLE | `TP=3` | Engine/planner ready (`qwen4_exp`, `TP=3`, host PLE); no local checkpoint yet | `203.8 tok/s` (TP=2, PCIe-bound) | 100% VRAM experts on TP=3 (`~21 GiB/card`), host-pinned L1 PLE, `250+ tok/s` |
 
 ## Stage 1: unified Qwen geometry, `TP=1/2/3`, and BAR1 P2P
 
-> **Status:** Implementation landed on `main` (PRs #6–#11). Exit gate pending live `Qwen3.8-27B` FITQ conversion and GPU/oracle parity (#10); `Qwen3.8-Flash-Next` awaiting local checkpoint.
+> **Status:** Complete for `Qwen4-35B-A3B` and `Qwen3.8-27B` (PRs #6–#11, #10 verified on `TP=1/2/3`). `Qwen3.8-Flash-Next` engine/planner support is landed and unit-tested, awaiting a local checkpoint.
 
 Generalize the Qwen4 TP=2 engine to cover the `qwen4_moe`, `qwen4_exp`, and `qwen3_5` families across one, two, or three GPUs.
 
