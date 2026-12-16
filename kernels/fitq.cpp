@@ -4838,8 +4838,11 @@ void fk_bf16_gemm(hipStream_t s, const uint16_t * w, const float * x, float * y,
     } else if (B == 1) {
         hipLaunchKernelGGL((k_fitq_bf16_gemm_4w<1>), dim3((uint32_t) ((M + 3) / 4), 1), dim3(128), 0, s,
                            w, x, y, M, K, B, y_stride);
-    } else if (B < 16) {
+    } else if (B <= 8) {
         hipLaunchKernelGGL((k_fitq_bf16_gemm_4w<8>), dim3((uint32_t) ((M + 3) / 4), (uint32_t) ((B + 7) / 8)), dim3(128), 0, s,
+                           w, x, y, M, K, B, y_stride);
+    } else if (B <= 16) {
+        hipLaunchKernelGGL((k_fitq_bf16_gemm_4w<4>), dim3((uint32_t) ((M + 3) / 4), (uint32_t) ((B + 3) / 4)), dim3(128), 0, s,
                            w, x, y, M, K, B, y_stride);
     } else {
         hipLaunchKernelGGL((k_fitq_bf16_gemm_4w<16>), dim3((uint32_t) ((M + 3) / 4), (uint32_t) ((B + 15) / 16)), dim3(128), 0, s,
