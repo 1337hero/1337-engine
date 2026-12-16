@@ -736,7 +736,7 @@ fn qwen38_27b_validate_tp_plans() {
     let fq = Fitq::open(dir).expect("open Qwen3.8-27B-FITQ");
     let geom = QwenGeom::from_config_and_fitq(dir, &fq, PlePlacement::Vram)
         .expect("parse Qwen3.8-27B geom");
-    assert_eq!(geom.model_type, "qwen3_5");
+    assert_eq!(geom.model_type, "qwen3_5_text");
     assert_eq!(geom.n_layers, 64);
     assert_eq!(geom.hidden, 5120);
     for tp in [1usize, 2, 3] {
@@ -832,8 +832,10 @@ fn qwen38_27b_gpu_vs_oracle_and_tp_parity() {
                 );
             }
         }
-        let logits_cos = cosine(&oracle_logits, &gpu_logits);
-        let logits_max = max_abs(&oracle_logits, &gpu_logits);
+        let vocab = eng.geom().vocab;
+        let gpu_last_logits = &gpu_logits[(raw_ids.len() - 1) * vocab..];
+        let logits_cos = cosine(&oracle_logits, gpu_last_logits);
+        let logits_max = max_abs(&oracle_logits, gpu_last_logits);
         eprintln!(
             "  {:20} cos={logits_cos:.6} max_abs={logits_max:.3e} top1 gpu={gpu_best} ({:?}) oracle={oracle_best} ({:?})",
             "logits",
