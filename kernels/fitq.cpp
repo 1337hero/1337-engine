@@ -2983,7 +2983,7 @@ __global__ void k_fitq_hc_lora_act_quant(const float * __restrict__ lora_in,
     if (t == 0) xtot[b] = wsum[0] + wsum[1] + wsum[2] + wsum[3];
 }
 
-template <int BT>
+template <int BT, int WPS>
 __global__ void k_fitq_hc_up_combine(const uint8_t * __restrict__ u8_w, const _Float16 * __restrict__ s_row,
                                      const uint32_t * __restrict__ out_signs,
                                      const int8_t * __restrict__ xq, const float * __restrict__ xd, int xs,
@@ -2993,8 +2993,8 @@ __global__ void k_fitq_hc_up_combine(const uint8_t * __restrict__ u8_w, const _F
     const int b0 = blockIdx.y * BT;
     const int nb = (B - b0) < BT ? (B - b0) : BT;
     const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
-    const int s = wid >> 2;
-    const int w_in_s = wid & 3;
+    const int s = wid / WPS;
+    const int w_in_s = wid % WPS;
     const int d0 = g * 128;
     const int r0 = s * H + d0;
     const int hc_dim = 4 * H;
@@ -3018,7 +3018,7 @@ __global__ void k_fitq_hc_up_combine(const uint8_t * __restrict__ u8_w, const _F
 
     __shared__ float y_sh[BT][4][128];
     const uint8_t * w_row_base = u8_w + (int64_t) r0 * hc_rank;
-    const int rb = w_in_s * 32;
+    const int rb = w_in_s * (128 / WPS);
     if (hc_rank == 256) {
         int x0[BT], x1[BT];
         float dx[BT];
@@ -3032,7 +3032,7 @@ __global__ void k_fitq_hc_up_combine(const uint8_t * __restrict__ u8_w, const _F
         }
         const uint2 * wbase = (const uint2 *) w_row_base;
         #pragma unroll 4
-        for (int ri = 0; ri < 32; ri += 4) {
+        for (int ri = 0; ri < 128 / WPS; ri += 4) {
             const int r = rb + ri;
             const uint2 a0 = wbase[(int64_t) (r + 0) * 32 + lane];
             const uint2 a1 = wbase[(int64_t) (r + 1) * 32 + lane];
@@ -3063,7 +3063,7 @@ __global__ void k_fitq_hc_up_combine(const uint8_t * __restrict__ u8_w, const _F
             }
         }
     } else {
-        for (int ri = 0; ri < 32; ri++) {
+        for (int ri = 0; ri < 128 / WPS; ri++) {
             const int r = rb + ri;
             const uint8_t * wr = w_row_base + (int64_t) r * hc_rank;
             const float sr = (float) s_row[r0 + r];
@@ -3094,7 +3094,7 @@ __global__ void k_fitq_hc_up_combine(const uint8_t * __restrict__ u8_w, const _F
     }
     __syncthreads();
 
-    for (int t = w_in_s; t < nb; t += 4) {
+    for (int t = w_in_s; t < nb; t += WPS) {
         float v0 = y_sh[t][s][4 * lane + 0];
         float v1 = y_sh[t][s][4 * lane + 1];
         float v2 = y_sh[t][s][4 * lane + 2];
@@ -5128,15 +5128,15 @@ void fk_hc_up_combine(hipStream_t s, const uint8_t * u8_w, const void * s_row, c
                       const float * normed, float * mixed, int H, int hc_rank, int B) {
     const uint32_t gx = (uint32_t) (H / 128);
     if (B == 1) {
-        hipLaunchKernelGGL((k_fitq_hc_up_combine<1>), dim3(gx, 1), dim3(512), 0, s,
+        hipLaunchKernelGGL((k_fitq_hc_up_combine<1, 8>), dim3(gx, 1), dim3(1024), 0, s,
                            u8_w, (const _Float16 *) s_row, out_signs, xq, xd, xs, normed, mixed,
                            H, hc_rank, B);
     } else if (B <= 16) {
-        hipLaunchKernelGGL((k_fitq_hc_up_combine<4>), dim3(gx, (uint32_t) ((B + 3) / 4)), dim3(512), 0, s,
+        hipLaunchKernelGGL((k_fitq_hc_up_combine<4, 4>), dim3(gx, (uint32_t) ((B + 3) / 4)), dim3(512), 0, s,
                            u8_w, (const _Float16 *) s_row, out_signs, xq, xd, xs, normed, mixed,
                            H, hc_rank, B);
     } else {
-        hipLaunchKernelGGL((k_fitq_hc_up_combine<16>), dim3(gx, (uint32_t) ((B + 15) / 16)), dim3(512), 0, s,
+        hipLaunchKernelGGL((k_fitq_hc_up_combine<16, 4>), dim3(gx, (uint32_t) ((B + 15) / 16)), dim3(512), 0, s,
                            u8_w, (const _Float16 *) s_row, out_signs, xq, xd, xs, normed, mixed,
                            H, hc_rank, B);
     }
