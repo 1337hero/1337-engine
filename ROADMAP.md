@@ -34,11 +34,38 @@ Generalize the Qwen4 TP=2 engine to cover the `qwen4_moe`, `qwen4_exp`, and `qwe
 - Delete the host-pinned `fk_xchg` DDR4 bounce buffer and replace it with direct BAR1 P2P pull allreduce inside `hc_inject` and `rmsnorm` with atomic step flags for `TP=2` and `TP=3` (no-op on `TP=1`).
 - Exit gate: zero-diff greedy parity on `Qwen4-35B-A3B` (`TP=2`), plus oracle parity and end-to-end generation on locally converted `Qwen3.8-27B` (`TP=1/2/3`) and `Qwen3.8-Flash-Next` (`TP=3`).
 
+## Stage 1.A: HIP graphs, RDNA4 occupancy, and ISA gating
+
+> **Status:** Not started. Pulled forward from Stage 2 because the graph win is the
+> measurement baseline for every other Stage 2 change.
+
+Cut the ~2400 host kernel launches per `B=1` step (~28 per rank per GDN layer, ~36 per
+QSA layer, 40 layers, `TP=2`) and stop guessing at the kernel ISA.
+
+- Replace the per-kernel `hipEventRecord` layer in `src/qwen/profile.rs` with `rocprofv3
+  --kernel-trace --stats` plus a `hipcc --save-temps` VGPR/ISA gate (`build.rs` already
+  exposes `LEET_KERNEL_FLAGS`). Sum(duration x count) against wall time gives the
+  launch-gap fraction; host-side `forward_inner` time against synced wall time says
+  whether the step is submission-bound.
+- Template `IS_T6` in `k_fitq_moe_pairs_k256` and `k_fitq_moe_grouped_k256`. At `98`
+  VGPR the grouped down-projection sits 2 over the 96-VGPR / 12-wave cliff, and the
+  runtime `if (is_t6)` blocks load scheduling inside the unrolled K-loop (`2186` insns,
+  `16` `v_wmma`, `107` `s_wait_loadcnt`). Target `<= 96` VGPR, 16 waves/SIMD.
+- Move `pos0` from a host kernel argument to a device-resident position buffer across
+  the 8 Qwen and 3 DFlash2 kernels that take it, so the step becomes shape-fixed.
+- Capture fixed-shape HIP Graphs per rank: decode `B=1` (`commit=true`) and verify
+  `B=16` (`commit=false`), each in a below-budget and above-budget QSA variant. Keep
+  token and PLE row-id uploads, the end-of-step `best` DtoH, and host-driven
+  `commit_verify` outside the graph.
+- Exit gate: unchanged greedy parity on `Qwen4-35B-A3B` `TP=2` at `B=1` and `N=16`
+  verify, `ms/step` recorded before and after the `IS_T6` template and the graph
+  capture, and a VGPR table in the PR body.
+
 ## Stage 2: RDNA4 decode and prefill speed
 
 Hit Radiance-class raw step latency and prefill throughput across all three models at once.
 
-- Capture fixed-shape HIP Graphs for decode and verify (`B=1`, `B=8`, `B=16`) driven by device-resident position and token buffers to cut ~500 host kernel launches per step.
+- Extend the Stage 1.A HIP graphs to `B=8` and to the sampled path, so every shape the server admits replays from a graph.
 - Move argmax, temperature, top-k, and top-p sampling onto the GPU to eliminate `1 MB/row` FP32 logit DtoH copies during `T > 0` verification.
 - Profile and fuse `B=1` and `B=8/16` critical paths across `27B`, `35B`, and `Flash-Next` (`12.3 ms` -> `~8.5-9.0 ms` target on Qwen4 `B=1`).
 - Build a dedicated prefill path (`709` -> `10k+ tok/s`):
