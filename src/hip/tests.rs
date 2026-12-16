@@ -985,7 +985,7 @@ fn gpu_bf16_wmma_32x32_and_shared_mlp_match_scalar() {
     {
         let m = 256usize;
         let k = 512usize;
-        let b = 53usize;
+        let b = 73usize;
         let w: Vec<u16> = (0..m * k)
             .map(|i| {
                 let f = (((i.wrapping_mul(29) % 200) as f32) - 100.0) * 0.004;
@@ -1301,7 +1301,7 @@ fn gpu_qsa_attn_flash_matches_scalar() {
         let hkv = 2usize;
         let kv_group_size = 4usize;
         let pos0 = 73usize;
-        let b = 53usize;
+        let b = 73usize;
         let kv_len = pos0 + b;
 
         let q_in: Vec<f32> = (0..b * hq * 256)

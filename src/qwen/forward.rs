@@ -241,7 +241,7 @@ impl QwenEngine {
                         r.pos_buf.ptr(),
                         i32::from(commit),
                     );
-                    if b >= 32 && commit {
+                    if b >= 64 && commit {
                         hip::fk_gdn_wy_prefill(
                             r.s,
                             r.gdn_states[gdn_idx].ptr(),
@@ -763,14 +763,17 @@ impl QwenEngine {
             },
         }
         Self::run_proj(r, &r.w.lm_head, r.mixed.ptr(), r.logits.ptr(), head_b, true);
-        // SAFETY: `r.logits` holds `head_b * vocab_n` floats and `r.best` holds `MAX_BATCH * 2` ints.
+        // SAFETY: `r.logits` holds `head_b * vocab_n` floats, `r.sample_part_*` hold
+        // `64 * 256 >= 64 * head_b` entries, and `r.best` holds `MAX_BATCH * 2` ints.
         unsafe {
-            hip::fk_argmax(
+            hip::fk_argmax_fast(
                 r.s,
                 r.logits.ptr(),
                 r.w.vocab_n as i64,
                 r.w.vocab_n as i64,
                 head_b as i32,
+                r.sample_part_v.ptr(),
+                r.sample_part_i.ptr(),
                 r.best.ptr(),
             );
         }
