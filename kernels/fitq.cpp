@@ -2715,7 +2715,47 @@ __global__ void k_fitq_moe_grouped(const uint32_t * __restrict__ all_streams,
 }
 
 // Grouped MoE down kernel for cols == 256 (NW=1, 4 tiles/block, ZERO LDS reduction!).
-__global__ void k_fitq_moe_grouped_k256(const uint32_t * __restrict__ all_streams,
+template <bool IS_T6>
+static __device__ __forceinline__ void moe_grouped_k256_body(
+    const uint32_t * __restrict__ streams,
+    const _Float16 * __restrict__ all_srow, const float * __restrict__ exp_units,
+    const int8_t * __restrict__ xq, const float * __restrict__ xd,
+    const float * __restrict__ xtot, int xs,
+    float * __restrict__ y, int rows, int e, int tile, int hi, int lo, int p, int cnt) {
+    constexpr int W = IS_T6 ? 48 : 32;
+    constexpr float CENTRE = IS_T6 ? (28800.0f / 256.0f) : (7296.0f / 256.0f);
+    const uint32_t * tbase = streams + (int64_t) tile * 16 * W;
+    v8f acc = {0, 0, 0, 0, 0, 0, 0, 0};
+    #pragma unroll 1
+    for (int blk = 0; blk < 8; blk++) {
+        const int64_t cell = (int64_t) blk * xs + p;
+        v2i b0 = {0, 0}, b1 = {0, 0};
+        float dx = 0.0f;
+        if (lo < cnt) {
+            dx = xd[cell];
+            memcpy(&b0, xq + cell * 32 + hi * 8, 8);
+            memcpy(&b1, xq + cell * 32 + 16 + hi * 8, 8);
+        }
+        v8i c = {0, 0, 0, 0, 0, 0, 0, 0};
+        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+            false, decode_fitq_tile_lane<IS_T6>(tbase + (2 * blk) * W, lo, hi), true, b0, c, false);
+        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+            false, decode_fitq_tile_lane<IS_T6>(tbase + (2 * blk + 1) * W, lo, hi), true, b1, c, false);
+        #pragma unroll
+        for (int k = 0; k < 8; k++) acc[k] += (float) c[k] * dx;
+    }
+    if (lo < cnt) {
+        const float corr = CENTRE * xtot[p];
+        v8h sr;
+        memcpy(&sr, all_srow + (int64_t) e * rows + tile * 16 + hi * 8, 16);
+        float * ydst = y + (int64_t) p * rows + tile * 16 + hi * 8;
+        const float unit = exp_units[e];
+        #pragma unroll
+        for (int k = 0; k < 8; k++) ydst[k] = (acc[k] - corr) * unit * (float) sr[k];
+    }
+}
+
+__global__ __launch_bounds__(128, 16) void k_fitq_moe_grouped_k256(const uint32_t * __restrict__ all_streams,
                                         const int64_t * __restrict__ exp_word_off,
                                         const uint8_t * __restrict__ exp_is_t6,
                                         const _Float16 * __restrict__ all_srow,
@@ -2737,48 +2777,11 @@ __global__ void k_fitq_moe_grouped_k256(const uint32_t * __restrict__ all_stream
     const int e = grp_exp[g];
     const int cnt = grp_cnt[g];
     const int p = (lo < cnt) ? grp_pairs[g * 16 + lo] : 0;
-    const int is_t6 = (int) exp_is_t6[e];
-    const int w_words = is_t6 ? 48 : 32;
     const uint32_t * streams = all_streams + exp_word_off[e];
-    const _Float16 * s_row = all_srow + (int64_t) e * rows;
-    const float unit = exp_units[e];
-
-    v8f acc = {0, 0, 0, 0, 0, 0, 0, 0};
-    #pragma unroll
-    for (int blk = 0; blk < 8; blk++) {
-        const uint32_t * t0 = streams + ((int64_t) tile * 16 + 2 * blk)     * w_words;
-        const uint32_t * t1 = streams + ((int64_t) tile * 16 + 2 * blk + 1) * w_words;
-        v2i a0, a1;
-        if (is_t6) {
-            a0 = decode_fitq_tile_lane<true>(t0, lo, hi);
-            a1 = decode_fitq_tile_lane<true>(t1, lo, hi);
-        } else {
-            a0 = decode_fitq_tile_lane<false>(t0, lo, hi);
-            a1 = decode_fitq_tile_lane<false>(t1, lo, hi);
-        }
-        v2i b0 = {0, 0}, b1 = {0, 0};
-        float dx = 0.0f;
-        if (lo < cnt) {
-            const int64_t cell = (int64_t) blk * xs + p;
-            dx = xd[cell];
-            memcpy(&b0, xq + cell * 32 + hi * 8, 8);
-            memcpy(&b1, xq + cell * 32 + 16 + hi * 8, 8);
-        }
-        v8i c = {0, 0, 0, 0, 0, 0, 0, 0};
-        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0, true, b0, c, false);
-        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1, true, b1, c, false);
-        #pragma unroll
-        for (int k = 0; k < 8; k++) acc[k] += (float) c[k] * dx;
-    }
-
-    if (lo < cnt) {
-        const float centre = is_t6 ? (28800.0f / 256.0f) : (7296.0f / 256.0f);
-        const float corr = centre * xtot[p];
-        v8h sr;
-        memcpy(&sr, s_row + tile * 16 + hi * 8, 16);
-        float * ydst = y + (int64_t) p * rows + tile * 16 + hi * 8;
-        #pragma unroll
-        for (int k = 0; k < 8; k++) ydst[k] = (acc[k] - corr) * unit * (float) sr[k];
+    if (exp_is_t6[e]) {
+        moe_grouped_k256_body<true>(streams, all_srow, exp_units, xq, xd, xtot, xs, y, rows, e, tile, hi, lo, p, cnt);
+    } else {
+        moe_grouped_k256_body<false>(streams, all_srow, exp_units, xq, xd, xtot, xs, y, rows, e, tile, hi, lo, p, cnt);
     }
 }
 
