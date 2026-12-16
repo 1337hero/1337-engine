@@ -956,3 +956,81 @@ fn qwen4_verify_b16_graph_parity() {
     let ms = t0.elapsed().as_secs_f64() * 1000.0 / 10.0;
     eprintln!("qwen4 N=16 graphed verify: {ms:.2} ms/step");
 }
+
+#[test]
+#[ignore = "requires 2x ROCm GPUs and Qwen4-35B-A3B-FITQ checkpoint on disk"]
+fn qwen4_gpu_sampling_parity_and_speed() {
+    use crate::sampler::{Rng, SampleParams, sample};
+
+    let dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
+    let tok = Tokenizer::from_qwen4_dir(dir).unwrap();
+    let tmpl = ChatTemplate::qwen4();
+    let msgs = serde_json::json!([{"role": "user", "content": "Explain how a ring buffer works in systems programming."}]);
+    let mut kw = serde_json::Map::new();
+    kw.insert("enable_thinking".into(), serde_json::Value::Bool(false));
+    let ids = tmpl.encode(&tok, &msgs, None, &kw).unwrap();
+
+    let mut eng = QwenEngine::load(dir, 512, 2, PlePlacement::Vram).unwrap();
+    let first = eng.prefill(&ids).unwrap();
+    let block = vec![first; 8];
+    let _ = eng.verify_block(&block).unwrap();
+
+    for params in [
+        SampleParams {
+            temperature: 0.7,
+            top_p: 0.9,
+            top_k: 40,
+            min_p: 0.01,
+            seed: 0,
+        },
+        SampleParams {
+            temperature: 0.8,
+            top_p: 0.95,
+            top_k: 0,
+            min_p: 0.0,
+            seed: 0,
+        },
+    ] {
+        for row in 0..8 {
+            let logits = eng.row_logits(row);
+            for seed in 1..=5u64 {
+                let mut r_cpu = Rng::new(seed);
+                let mut r_gpu = Rng::new(seed);
+                let exp = sample(&logits, &params, &mut r_cpu);
+                let got = eng
+                    .sample_row_gpu(row, &params, &mut r_gpu)
+                    .expect("live LLM logits should stay bounded inside GPU top-K");
+                assert_eq!(got, exp, "row={row} seed={seed} params={params:?}");
+            }
+        }
+    }
+
+    let p = SampleParams {
+        temperature: 0.7,
+        top_p: 0.9,
+        top_k: 40,
+        min_p: 0.01,
+        seed: 0,
+    };
+    let mut rng = Rng::new(42);
+    let t_cpu = Instant::now();
+    for _ in 0..5 {
+        for row in 0..8 {
+            let logits = eng.row_logits(row);
+            let _ = sample(&logits, &p, &mut rng);
+        }
+    }
+    let cpu_ms = t_cpu.elapsed().as_secs_f64() * 1000.0 / 5.0;
+
+    let t_gpu = Instant::now();
+    for _ in 0..5 {
+        for row in 0..8 {
+            let _ = eng.sample_row_gpu(row, &p, &mut rng).unwrap();
+        }
+    }
+    let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1000.0 / 5.0;
+    eprintln!(
+        "qwen4 8-row sampled verify overhead (top_k=40, top_p=0.9): CPU 1MB DtoH+sort={cpu_ms:.2} ms -> GPU={gpu_ms:.2} ms ({:.1}x faster)",
+        cpu_ms / gpu_ms
+    );
+}

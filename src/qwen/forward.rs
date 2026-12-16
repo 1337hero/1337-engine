@@ -3,12 +3,12 @@
 use std::collections::BTreeMap;
 
 use crate::hip;
-use crate::qwen::dflash::{DF2_BLOCK, DF2_TAP_LAYERS};
+use crate::qwen::dflash::DF2_TAP_LAYERS;
 use crate::qwen::geom::{AttnKind, FfnKind, GdnGateAct};
 use crate::qwen::is_parity_layer;
 use crate::qwen::weights::{AttnWeights, FfnWeights, FinalNormWeights};
 
-use super::engine::{MAX_BATCH, QwenEngine};
+use super::engine::{MAX_BATCH, QwenEngine, VERIFY_MAX_BATCH};
 
 /// Controls which rows run through final norm, `lm_head`, and `fk_argmax`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -847,7 +847,8 @@ impl QwenEngine {
 
         let can_graph = dumps.is_none()
             && head_b > 0
-            && ((b == 1 && commit) || (!commit && (b == DF2_BLOCK || b == 16)));
+            && ((!commit && b <= VERIFY_MAX_BATCH)
+                || (commit && (b == 1 || (b <= 8 && head_b == b))));
 
         if can_graph {
             let key = GraphKey {

@@ -33,6 +33,12 @@ pub trait ServeBackend {
     fn draft(&mut self, lasts: &[(usize, u32)], n: usize) -> Vec<Vec<u32>>;
     fn accept(&mut self, slot: usize, n: usize);
     fn logits(&self, row: usize) -> Vec<f32>;
+
+    /// Sample one token directly from `row`'s device logits without downloading the full
+    /// vocabulary. Returns `None` without consuming `rng` to fall back to `logits(row)`.
+    fn sample_row(&self, _row: usize, _params: &SampleParams, _rng: &mut Rng) -> Option<u32> {
+        None
+    }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -552,6 +558,12 @@ fn choose<E: ServeBackend>(
     let greedy = job.sampling.greedy();
     if greedy && job.logprobs.is_none() {
         return (out.token, None);
+    }
+    if !greedy
+        && job.logprobs.is_none()
+        && let Some(token) = eng.sample_row(row, &job.sampling, rng)
+    {
+        return (token, None);
     }
     let logits = eng.logits(row);
     let token = if greedy {

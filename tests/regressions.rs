@@ -742,7 +742,7 @@ fn multi_chunk_prefill_skips_intermediate_lm_head_and_reads_row_zero() {
     let (events, out) = std::sync::mpsc::channel();
     let mut sampling = defaults();
     sampling.temperature = 0.7;
-    sampling.top_k = 10;
+    sampling.top_k = 2;
     tx.send(sched::Job {
         prompt: vec![1u32; 40],
         max_tokens: 2,

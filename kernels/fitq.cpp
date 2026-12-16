@@ -91,15 +91,17 @@ __global__ void k_fitq_had_quant(const float * __restrict__ x, const uint32_t * 
                 }
             }
         }
-        local_sum = fsum_wave(local_sum);
-        __shared__ float wtot[8];
-        if (lane == 0) wtot[wid] = local_sum;
-        __syncthreads();
-        if (t == 0) {
-            float tot = 0.0f;
-            for (int w = 0; w < 8; w++) tot += wtot[w];
-            if (K == bsize) xtot[b] = tot;
-            else if (tot != 0.0f) atomicAdd(&xtot[b], tot);
+        if (xtot) {
+            local_sum = fsum_wave(local_sum);
+            __shared__ float wtot[8];
+            if (lane == 0) wtot[wid] = local_sum;
+            __syncthreads();
+            if (t == 0) {
+                float tot = 0.0f;
+                for (int w = 0; w < 8; w++) tot += wtot[w];
+                if (K == bsize) xtot[b] = tot;
+                else if (tot != 0.0f) atomicAdd(&xtot[b], tot);
+            }
         }
         return;
     }
@@ -149,17 +151,19 @@ __global__ void k_fitq_had_quant(const float * __restrict__ x, const uint32_t * 
             local_sum += d * qsum;
         }
     }
-    local_sum = fsum_wave(local_sum);
-    __shared__ float wtot[8];
-    if ((t & 31) == 0) wtot[t >> 5] = local_sum;
-    __syncthreads();
-    if (t == 0) {
-        float tot = 0.0f;
-        for (int w = 0; w < 8; w++) tot += wtot[w];
-        if (K == bsize) {
-            xtot[b] = tot;
-        } else if (tot != 0.0f) {
-            atomicAdd(&xtot[b], tot);
+    if (xtot) {
+        local_sum = fsum_wave(local_sum);
+        __shared__ float wtot[8];
+        if ((t & 31) == 0) wtot[t >> 5] = local_sum;
+        __syncthreads();
+        if (t == 0) {
+            float tot = 0.0f;
+            for (int w = 0; w < 8; w++) tot += wtot[w];
+            if (K == bsize) {
+                xtot[b] = tot;
+            } else if (tot != 0.0f) {
+                atomicAdd(&xtot[b], tot);
+            }
         }
     }
 }
@@ -3069,6 +3073,202 @@ __global__ void k_df2_top16_merge(const int32_t * __restrict__ part_i, const flo
     }
 }
 
+// Bitonic sort 512 elements descending by (val, -id) in shared memory (Block: 256).
+__device__ __forceinline__ void bitonic_sort_512_desc(float * tv, int32_t * ti, int t) {
+    for (int k = 2; k <= 512; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            #pragma unroll
+            for (int pass = 0; pass < 2; pass++) {
+                const int i = t + pass * 256;
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    const bool up = (i & k) == 0;
+                    const bool sw = up ? !idx_key_better(tv[i], ti[i], tv[ixj], ti[ixj])
+                                       : idx_key_better(tv[i], ti[i], tv[ixj], ti[ixj]);
+                    if (sw) {
+                        const float v = tv[i]; tv[i] = tv[ixj]; tv[ixj] = v;
+                        const int32_t x = ti[i]; ti[i] = ti[ixj]; ti[ixj] = x;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+// Merge running top-256 `av/ai` (descending) with top-256 of sorted tile `tv/ti` (descending).
+__device__ __forceinline__ void bitonic_merge_top256(float * av, int32_t * ai,
+                                                     const float * tv, const int32_t * ti,
+                                                     float * mv, int32_t * mi, int t) {
+    mv[t] = av[t];
+    mi[t] = ai[t];
+    mv[256 + t] = tv[255 - t];
+    mi[256 + t] = ti[255 - t];
+    __syncthreads();
+    for (int j = 256; j > 0; j >>= 1) {
+        #pragma unroll
+        for (int pass = 0; pass < 2; pass++) {
+            const int i = t + pass * 256;
+            const int ixj = i ^ j;
+            if (ixj > i) {
+                if (!idx_key_better(mv[i], mi[i], mv[ixj], mi[ixj])) {
+                    const float v = mv[i]; mv[i] = mv[ixj]; mv[ixj] = v;
+                    const int32_t x = mi[i]; mi[i] = mi[ixj]; mi[ixj] = x;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    av[t] = mv[t];
+    ai[t] = mi[t];
+    __syncthreads();
+}
+
+// Exact parallel top-K (K <= 256) + exact (max, sum_exp) over one vocab shard (Grid: 64, Block: 256).
+__global__ void k_sample_topk_part(const float * __restrict__ logits, int n, int vocab0, int k_req,
+                                   int32_t * __restrict__ part_i, float * __restrict__ part_v,
+                                   float * __restrict__ part_stats) {
+    const int chunk = blockIdx.x, t = threadIdx.x;
+    const int n_parts = gridDim.x;
+    const int csize = (n + n_parts - 1) / n_parts;
+    const int i0 = chunk * csize;
+    const int i1 = (i0 + csize) < n ? (i0 + csize) : n;
+
+    __shared__ float av[256], tv[512], mv[512], wm[8], wl[8];
+    __shared__ int32_t ai[256], ti[512], mi[512];
+    av[t] = -INFINITY;
+    ai[t] = 0x7fffffff;
+    __syncthreads();
+
+    float m = -INFINITY;
+    float l = 0.0f;
+
+    for (int base = i0; base < i1; base += 512) {
+        #pragma unroll
+        for (int pass = 0; pass < 2; pass++) {
+            const int idx = t + pass * 256;
+            const int pos = base + idx;
+            if (pos < i1) {
+                const float v = logits[pos];
+                tv[idx] = v;
+                ti[idx] = pos + vocab0;
+                if (v > -INFINITY) {
+                    const float mn = fmaxf(m, v);
+                    l = (m > -INFINITY ? l * expf(m - mn) : 0.0f) + expf(v - mn);
+                    m = mn;
+                }
+            } else {
+                tv[idx] = -INFINITY;
+                ti[idx] = 0x7fffffff;
+            }
+        }
+        __syncthreads();
+        bitonic_sort_512_desc(tv, ti, t);
+        bitonic_merge_top256(av, ai, tv, ti, mv, mi, t);
+    }
+
+    if (t < k_req) {
+        part_i[chunk * k_req + t] = ai[t];
+        part_v[chunk * k_req + t] = av[t];
+    }
+
+    // Reduce (m, l) across wave32, then across 8 warps.
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float om = __shfl_xor(m, off, 32);
+        const float ol = __shfl_xor(l, off, 32);
+        const float mn = fmaxf(m, om);
+        if (mn > -INFINITY) {
+            const float a = (m > -INFINITY) ? l * expf(m - mn) : 0.0f;
+            const float b = (om > -INFINITY) ? ol * expf(om - mn) : 0.0f;
+            l = a + b;
+            m = mn;
+        }
+    }
+    if ((t & 31) == 0) {
+        wm[t >> 5] = m;
+        wl[t >> 5] = l;
+    }
+    __syncthreads();
+    if (t == 0) {
+        double gm = -INFINITY;
+        double gl = 0.0;
+        for (int w = 0; w < 8; w++) {
+            const double cm = (double) wm[w];
+            const double cl = (double) wl[w];
+            if (cm > -INFINITY) {
+                if (gm == -INFINITY) {
+                    gm = cm;
+                    gl = cl;
+                } else {
+                    const double mn = gm > cm ? gm : cm;
+                    gl = gl * exp(gm - mn) + cl * exp(cm - mn);
+                    gm = mn;
+                }
+            }
+        }
+        part_stats[2 * chunk + 0] = (float) gm;
+        part_stats[2 * chunk + 1] = (float) gl;
+    }
+}
+
+__global__ void k_sample_topk_merge(const int32_t * __restrict__ part_i, const float * __restrict__ part_v,
+                                    const float * __restrict__ part_stats, int n_parts, int k_req,
+                                    int32_t * __restrict__ out_i, float * __restrict__ out_v,
+                                    float * __restrict__ out_stats) {
+    const int t = threadIdx.x;
+    const int total = n_parts * k_req;
+
+    __shared__ float av[256], tv[512], mv[512];
+    __shared__ int32_t ai[256], ti[512], mi[512];
+    av[t] = -INFINITY;
+    ai[t] = 0x7fffffff;
+    __syncthreads();
+
+    for (int base = 0; base < total; base += 512) {
+        #pragma unroll
+        for (int pass = 0; pass < 2; pass++) {
+            const int idx = t + pass * 256;
+            const int pos = base + idx;
+            if (pos < total) {
+                tv[idx] = part_v[pos];
+                ti[idx] = part_i[pos];
+            } else {
+                tv[idx] = -INFINITY;
+                ti[idx] = 0x7fffffff;
+            }
+        }
+        __syncthreads();
+        bitonic_sort_512_desc(tv, ti, t);
+        bitonic_merge_top256(av, ai, tv, ti, mv, mi, t);
+    }
+
+    if (t < k_req) {
+        out_i[t] = ai[t];
+        out_v[t] = av[t];
+    }
+    if (t == 0) {
+        double gm = -INFINITY;
+        double gl = 0.0;
+        for (int c = 0; c < n_parts; c++) {
+            const double cm = (double) part_stats[2 * c + 0];
+            const double cl = (double) part_stats[2 * c + 1];
+            if (cm > -INFINITY) {
+                if (gm == -INFINITY) {
+                    gm = cm;
+                    gl = cl;
+                } else {
+                    const double mn = gm > cm ? gm : cm;
+                    gl = gl * exp(gm - mn) + cl * exp(cm - mn);
+                    gm = mn;
+                }
+            }
+        }
+        out_stats[0] = (float) gm;
+        out_stats[1] = (float) gl;
+    }
+}
+
 // DFlash2 candidate selector edge scoring with exact BF16 codebooks!
 // Grid: (7, 16), Block: 32 (1 wave per (pos l in 0..7, pred p in 0..16), 8 dims/lane = 256 rank).
 __global__ void k_df2_selector_score(const uint16_t * __restrict__ pred_cb,
@@ -3598,7 +3798,7 @@ void fk_shared_down_add(hipStream_t s, const uint16_t * w, const float * act, co
 void fk_had_quant(hipStream_t s, const float * x, const uint32_t * sign_bits, int K, int rot_in, int B,
                   int8_t * xq, float * xd, float * xtot, int xs) {
     const int bsize = rot_in > 1 ? rot_in : K;
-    if (K != bsize) {
+    if (xtot && K != bsize) {
         (void) hipMemsetAsync(xtot, 0, (size_t) B * sizeof(float), s);
     }
     const dim3 grid((uint32_t) (K / bsize), (uint32_t) B);
@@ -3649,6 +3849,16 @@ void fk_moe_pairs(hipStream_t s, const uint32_t * all_streams, const int64_t * e
     const dim3 grid((uint32_t) (rows / 16), (uint32_t) n_pairs);
     hipLaunchKernelGGL((k_fitq_moe_pairs<4>), grid, dim3(128), 0, s, all_streams, exp_word_off, exp_is_t6,
                        (const _Float16 *) all_srow, exp_units, rows, cols, tok_idx, exp_ids, xq, xd, xtot, xs, y);
+}
+
+void fk_sample_topk_shard(hipStream_t s, const float * logits, int n, int vocab0, int k_req,
+                          int32_t * part_i, float * part_v, float * part_stats,
+                          int32_t * out_i, float * out_v, float * out_stats) {
+    const int n_parts = 64;
+    hipLaunchKernelGGL(k_sample_topk_part, dim3((uint32_t) n_parts), dim3(256), 0, s,
+                       logits, n, vocab0, k_req, part_i, part_v, part_stats);
+    hipLaunchKernelGGL(k_sample_topk_merge, dim3(1), dim3(256), 0, s,
+                       part_i, part_v, part_stats, n_parts, k_req, out_i, out_v, out_stats);
 }
 
 } // extern "C"

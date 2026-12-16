@@ -585,4 +585,17 @@ unsafe extern "C" {
         scores: *mut f32,
     );
     pub fn fk_df2_walk(s: Stream, scores: *const f32, cand: *const i32, draft_ids: *mut i32);
+    pub fn fk_sample_topk_shard(
+        s: Stream,
+        logits: *const f32,
+        n: i32,
+        vocab0: i32,
+        k_req: i32,
+        part_i: *mut i32,
+        part_v: *mut f32,
+        part_stats: *mut f32,
+        out_i: *mut i32,
+        out_v: *mut f32,
+        out_stats: *mut f32,
+    );
 }
