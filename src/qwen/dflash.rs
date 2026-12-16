@@ -94,7 +94,7 @@ pub struct DFlash2Drafter {
     host_draft_meta: Box<[i32; 2]>,
 }
 
-const DF2_XS: usize = 64;
+const DF2_XS: usize = 256;
 
 fn bytes_to_u16(raw: &[u8]) -> Vec<u16> {
     raw.as_chunks::<2>()

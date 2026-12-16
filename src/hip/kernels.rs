@@ -52,6 +52,20 @@ unsafe extern "C" {
         n: i32,
         y_stride: i32,
     );
+    pub fn fk_plain8_tiled_m64(
+        s: Stream,
+        u8_tiled: *const u8,
+        s_row: *const u16,
+        xq: *const i8,
+        xd: *const f32,
+        xs: i32,
+        b_off: i32,
+        y: *mut f32,
+        rows: i64,
+        cols: i32,
+        n: i32,
+        y_stride: i32,
+    );
     pub fn fk_plain8_sdot4(
         s: Stream,
         u8_w: *const u8,
@@ -585,6 +599,27 @@ unsafe extern "C" {
         scores: *mut f32,
     );
     pub fn fk_df2_walk(s: Stream, scores: *const f32, cand: *const i32, draft_ids: *mut i32);
+    pub fn fk_sdma_reduce_hc_inject(
+        s: Stream,
+        own_in: *const f32,
+        peer0_in: *const f32,
+        peer1_in: *const f32,
+        hidden: *mut f32,
+        inj_logits: *const f32,
+        b: i32,
+        hidden_dim: i32,
+        tp: i32,
+    );
+    pub fn fk_sdma_reduce_add(
+        s: Stream,
+        own_in: *const f32,
+        peer0_in: *const f32,
+        peer1_in: *const f32,
+        residual_in: *const f32,
+        out: *mut f32,
+        n_elems: i32,
+        tp: i32,
+    );
     pub fn fk_sample_topk_shard(
         s: Stream,
         logits: *const f32,

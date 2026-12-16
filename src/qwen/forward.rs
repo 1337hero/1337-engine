@@ -445,7 +445,7 @@ impl QwenEngine {
                 };
                 let n_pairs = (b * top_k) as i32;
                 let gu_rows = (2 * moe.inter_local) as i32;
-                let xs = r.xs;
+                let xs = i32::try_from((b * top_k).max(b)).expect("MoE xs overflow");
                 // SAFETY: all MoE weight, routing, and scratch buffers live on `r.dev`.
                 unsafe {
                     hip::fk_bf16_gemm(

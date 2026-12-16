@@ -6,7 +6,7 @@ use std::ptr;
 use std::time::Instant;
 
 use crate::fitq::Fitq;
-use crate::hip::{self, CapturedGraph, DevBuf, FinegrainedBuf, Stream};
+use crate::hip::{self, CapturedGraph, DevBuf, Event, FinegrainedBuf, Stream};
 use crate::qwen::PleHasher;
 use crate::qwen::dflash::{DF2_DRAFT_K, DFlash2Drafter};
 use crate::qwen::forward::{GraphKey, HeadMode};
@@ -21,7 +21,7 @@ use crate::qwen::weights::{
 use crate::sampler::{Rng, SampleParams, sample_from_top_candidates};
 use crate::sched::{RowOut, ServeBackend, StepMode};
 
-pub(crate) const MAX_BATCH: usize = 64;
+pub(crate) const MAX_BATCH: usize = 256;
 pub(crate) const VERIFY_MAX_BATCH: usize = 16;
 const SAMPLE_PARTS: usize = 64;
 const SAMPLE_K_MAX: usize = 256;
@@ -116,6 +116,9 @@ pub(super) struct RankState {
     pub(super) sample_out_i: DevBuf<i32>,
     pub(super) sample_out_v: DevBuf<f32>,
     pub(super) sample_out_stats: DevBuf<f32>,
+    pub(super) sdma_recv: [DevBuf<f32>; 2],
+    pub(super) sdma_own_ready: Event,
+    pub(super) sdma_recv_done: Event,
 }
 
 impl Drop for QwenEngine {
@@ -124,6 +127,8 @@ impl Drop for QwenEngine {
         self.graphs.clear();
         for r in &self.ranks {
             hip::set_device(r.dev);
+            hip::event_destroy(r.sdma_own_ready);
+            hip::event_destroy(r.sdma_recv_done);
             // SAFETY: `self.sync_all()` above drained `r.s`, `self.graphs` are already destroyed,
             // and remaining field drops only call `hipFree`.
             unsafe { hip::stream_destroy(r.s) };
@@ -397,6 +402,12 @@ impl QwenEngine {
                 sample_out_i: DevBuf::new(SAMPLE_K_MAX),
                 sample_out_v: DevBuf::new(SAMPLE_K_MAX),
                 sample_out_stats: DevBuf::new(2),
+                sdma_recv: [
+                    DevBuf::new(if tp > 1 { MAX_BATCH * hidden } else { 0 }),
+                    DevBuf::new(if tp > 2 { MAX_BATCH * hidden } else { 0 }),
+                ],
+                sdma_own_ready: hip::event_create_notiming(),
+                sdma_recv_done: hip::event_create_notiming(),
             };
             hip::sync(s);
             ranks.push(rs);
@@ -630,7 +641,84 @@ impl QwenEngine {
     }
 
     pub(super) fn exchange_residual(&self, b: usize) {
-        for i in 0..self.ranks.len() {
+        let tp = self.ranks.len();
+        if tp > 1 && b >= 64 {
+            let hidden = self.geom.hidden;
+            let elems = b * hidden;
+            for r in &self.ranks {
+                hip::set_device(r.dev);
+                hip::event_record(r.sdma_own_ready, r.s);
+            }
+            for (i, r) in self.ranks.iter().enumerate() {
+                hip::set_device(r.dev);
+                let mut slot = 0usize;
+                for (p, peer) in self.ranks.iter().enumerate() {
+                    if p == i {
+                        continue;
+                    }
+                    hip::stream_wait_event(r.s, peer.sdma_own_ready);
+                    // SAFETY: `peer.own_out` and `r.sdma_recv[slot]` are allocated for `MAX_BATCH * hidden`.
+                    unsafe {
+                        hip::copy_peer(
+                            r.sdma_recv[slot].ptr(),
+                            r.dev,
+                            peer.own_out.ptr(),
+                            peer.dev,
+                            elems,
+                            r.s,
+                        );
+                    }
+                    slot += 1;
+                }
+                hip::event_record(r.sdma_recv_done, r.s);
+            }
+            let tp_i32 = i32::try_from(tp).expect("TP rank count overflow");
+            let b_i32 = i32::try_from(b).expect("batch size overflow");
+            let hidden_i32 = i32::try_from(hidden).expect("hidden size overflow");
+            let elems_i32 = i32::try_from(elems).expect("allreduce size overflow");
+            for (i, r) in self.ranks.iter().enumerate() {
+                hip::set_device(r.dev);
+                for (p, peer) in self.ranks.iter().enumerate() {
+                    if p != i {
+                        hip::stream_wait_event(r.s, peer.sdma_recv_done);
+                    }
+                }
+                let p0 = r.sdma_recv[0].ptr();
+                let p1 = if tp > 2 {
+                    r.sdma_recv[1].ptr()
+                } else {
+                    std::ptr::null()
+                };
+                // SAFETY: `sdma_recv` holds peer contributions completed on `r.s` above.
+                unsafe {
+                    match self.geom.residual {
+                        ResidualKind::HyperConn4 { .. } => hip::fk_sdma_reduce_hc_inject(
+                            r.s,
+                            r.own_out.ptr(),
+                            p0,
+                            p1,
+                            r.h4.ptr(),
+                            r.hc_inj.ptr(),
+                            b_i32,
+                            hidden_i32,
+                            tp_i32,
+                        ),
+                        ResidualKind::RmsNorm => hip::fk_sdma_reduce_add(
+                            r.s,
+                            r.own_out.ptr(),
+                            p0,
+                            p1,
+                            r.h4.ptr(),
+                            r.h4.ptr(),
+                            elems_i32,
+                            tp_i32,
+                        ),
+                    }
+                }
+            }
+            return;
+        }
+        for i in 0..tp {
             self.exchange_residual_rank(i, b);
         }
     }
@@ -656,7 +744,7 @@ impl QwenEngine {
         quantize: bool,
     ) {
         debug_assert!(y_stride >= w.rows);
-        let xs = r.xs;
+        let xs = i32::try_from(b).expect("batch size overflow");
         // SAFETY: `x`, `y`, `w`, and rank scratch buffers are allocated on `r.dev` for `MAX_BATCH`.
         unsafe {
             if quantize {
@@ -674,9 +762,7 @@ impl QwenEngine {
                     xs,
                 );
             }
-            let mut b_off = 0usize;
-            while b_off < b {
-                let n = (b - b_off).min(16);
+            if b <= 16 {
                 hip::fk_plain8_tiled(
                     r.s,
                     w.u8_w.ptr(),
@@ -684,14 +770,28 @@ impl QwenEngine {
                     r.xq.ptr(),
                     r.xd.ptr(),
                     xs,
-                    b_off as i32,
-                    y.add(b_off * y_stride),
+                    0,
+                    y,
                     w.rows as i64,
                     w.cols as i32,
-                    n as i32,
+                    b as i32,
                     y_stride as i32,
                 );
-                b_off += n;
+            } else {
+                hip::fk_plain8_tiled_m64(
+                    r.s,
+                    w.u8_w.ptr(),
+                    w.s_row.ptr(),
+                    r.xq.ptr(),
+                    r.xd.ptr(),
+                    xs,
+                    0,
+                    y,
+                    w.rows as i64,
+                    w.cols as i32,
+                    b as i32,
+                    y_stride as i32,
+                );
             }
             if w.rot_out == 128 {
                 let optr = w.out_signs.as_ref().map_or(std::ptr::null(), |b| b.ptr());
@@ -737,7 +837,7 @@ impl QwenEngine {
             },
             ProjDev::Plain8(p) => Self::run_plain8_strided(r, p, x, y, y_stride, b, quantize),
             ProjDev::Packed(p) => {
-                let xs = r.xs;
+                let xs = i32::try_from(b).expect("batch size overflow");
                 // SAFETY: `x`, `y`, `p`, and rank scratch buffers live on `r.dev` for `MAX_BATCH`.
                 unsafe {
                     if quantize {
@@ -856,7 +956,7 @@ impl QwenEngine {
     }
 
     pub(super) fn run_hc_mix(r: &RankState, hc: &HcWeights, b: usize, geom: &QwenGeom) {
-        let xs = r.xs;
+        let xs = i32::try_from(b).expect("batch size overflow");
         let h = geom.hidden as i32;
         let hc_dim = geom.hc_dim() as i32;
         let hc_rank = geom.hc_rank() as i32;
@@ -898,19 +998,36 @@ impl QwenEngine {
                 b as i32,
                 geom.rms_norm_eps,
             );
-            hip::fk_plain8_sdot4(
-                r.s,
-                hc.w_down.u8_w.ptr(),
-                hc.w_down.s_row.ptr(),
-                r.xq.ptr(),
-                r.xd.ptr(),
-                xs,
-                r.hc_lora.ptr(),
-                hc_rank,
-                hc_dim,
-                b as i32,
-                hc_rank,
-            );
+            if b > 16 {
+                hip::fk_plain8_tiled_m64(
+                    r.s,
+                    hc.w_down_tiled.ptr(),
+                    hc.w_down.s_row.ptr(),
+                    r.xq.ptr(),
+                    r.xd.ptr(),
+                    xs,
+                    0,
+                    r.hc_lora.ptr(),
+                    hc_rank as i64,
+                    hc_dim,
+                    b as i32,
+                    hc_rank,
+                );
+            } else {
+                hip::fk_plain8_sdot4(
+                    r.s,
+                    hc.w_down.u8_w.ptr(),
+                    hc.w_down.s_row.ptr(),
+                    r.xq.ptr(),
+                    r.xd.ptr(),
+                    xs,
+                    r.hc_lora.ptr(),
+                    hc_rank,
+                    hc_dim,
+                    b as i32,
+                    hc_rank,
+                );
+            }
             hip::fk_hc_lora_act_quant(
                 r.s,
                 r.hc_lora.ptr(),
@@ -925,20 +1042,48 @@ impl QwenEngine {
                 hc.w_up.rot_in as i32,
                 b as i32,
             );
-            hip::fk_hc_up_combine(
-                r.s,
-                hc.w_up.u8_w.ptr(),
-                hc.w_up.s_row.ptr(),
-                up_sout,
-                r.xq.ptr(),
-                r.xd.ptr(),
-                xs,
-                r.hc_normed.ptr(),
-                r.mixed.ptr(),
-                h,
-                hc_rank,
-                b as i32,
-            );
+            if b > 16 {
+                hip::fk_plain8_tiled_m64(
+                    r.s,
+                    hc.w_up_tiled.ptr(),
+                    hc.w_up.s_row.ptr(),
+                    r.xq.ptr(),
+                    r.xd.ptr(),
+                    xs,
+                    0,
+                    r.hc_mix_w.ptr(),
+                    hc_dim as i64,
+                    hc_rank,
+                    b as i32,
+                    hc_dim,
+                );
+                if hc.w_up.rot_out == 128 {
+                    hip::fk_had_out128(r.s, r.hc_mix_w.ptr(), up_sout, hc_dim, b as i32, hc_dim);
+                }
+                hip::fk_hc_mix_combine(
+                    r.s,
+                    r.hc_mix_w.ptr(),
+                    r.hc_normed.ptr(),
+                    r.mixed.ptr(),
+                    h,
+                    b as i32,
+                );
+            } else {
+                hip::fk_hc_up_combine(
+                    r.s,
+                    hc.w_up.u8_w.ptr(),
+                    hc.w_up.s_row.ptr(),
+                    up_sout,
+                    r.xq.ptr(),
+                    r.xd.ptr(),
+                    xs,
+                    r.hc_normed.ptr(),
+                    r.mixed.ptr(),
+                    h,
+                    hc_rank,
+                    b as i32,
+                );
+            }
         }
     }
 
