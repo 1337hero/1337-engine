@@ -328,6 +328,58 @@ __global__ void k_fitq_packed(const uint32_t * __restrict__ streams, const _Floa
 }
 
 // Grouped MoE expert dispatch supporting per-expert mixed t4/t6 codes within the same layer!
+template <bool IS_T6, int NW>
+static __device__ __forceinline__ void moe_pairs_body(
+    const uint32_t * __restrict__ trow,
+    float (* __restrict__ sum)[2][8],
+    const _Float16 * __restrict__ all_srow, const float * __restrict__ exp_units,
+    const int8_t * __restrict__ xq, const float * __restrict__ xd,
+    const float * __restrict__ xtot, int xs, float * __restrict__ y,
+    int rows, int cols, int e, int p, int b, int tr, int hi, int lo) {
+    constexpr int W = IS_T6 ? 48 : 32;
+    constexpr float CENTRE = IS_T6 ? (28800.0f / 256.0f) : (7296.0f / 256.0f);
+    const int wid = threadIdx.x >> 5;
+    const int nb = cols / 32;
+    v8f acc = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int blk = wid; blk < nb; blk += NW) {
+        v2i b0 = {0, 0}, b1 = {0, 0};
+        float dx = 0.0f;
+        if (lo == 0) {
+            const int64_t cell = (int64_t) blk * xs + b;
+            dx = xd[cell];
+            memcpy(&b0, xq + cell * 32 + hi * 8, 8);
+            memcpy(&b1, xq + cell * 32 + 16 + hi * 8, 8);
+        }
+        v8i c = {0, 0, 0, 0, 0, 0, 0, 0};
+        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+            false, decode_fitq_tile_lane<IS_T6>(trow + (2 * blk) * W, lo, hi), true, b0, c, false);
+        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+            false, decode_fitq_tile_lane<IS_T6>(trow + (2 * blk + 1) * W, lo, hi), true, b1, c, false);
+        if (lo == 0) {
+            #pragma unroll
+            for (int k = 0; k < 8; k++) acc[k] += (float) c[k] * dx;
+        }
+    }
+    if (lo == 0) {
+        #pragma unroll
+        for (int k = 0; k < 8; k++) sum[wid][hi][k] = acc[k];
+    }
+    __syncthreads();
+    if (wid == 0 && lo == 0) {
+        for (int w = 1; w < NW; w++) {
+            #pragma unroll
+            for (int k = 0; k < 8; k++) acc[k] += sum[w][hi][k];
+        }
+        const float corr = CENTRE * xtot[b];
+        const float unit = exp_units[e];
+        v8h sr;
+        memcpy(&sr, all_srow + (int64_t) e * rows + tr * 16 + hi * 8, 16);
+        float * ydst = y + (int64_t) p * rows + tr * 16 + hi * 8;
+        #pragma unroll
+        for (int k = 0; k < 8; k++) ydst[k] = (acc[k] - corr) * unit * (float) sr[k];
+    }
+}
+
 template <int NW>
 __global__ void k_fitq_moe_pairs(const uint32_t * __restrict__ all_streams, const int64_t * __restrict__ exp_word_off,
                                  const uint8_t * __restrict__ exp_is_t6, const _Float16 * __restrict__ all_srow,
@@ -340,49 +392,18 @@ __global__ void k_fitq_moe_pairs(const uint32_t * __restrict__ all_streams, cons
     const int b = tok_idx[p];
     const int e_id = exp_ids[p];
     if (e_id < 0) return;
-    const bool is_t6 = exp_is_t6[e_id] != 0;
-    const int w_words = is_t6 ? 48 : 32;
-    const float centre = is_t6 ? (28800.0f / 256.0f) : (7296.0f / 256.0f);
     const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int lo = lane & 15, hi = lane >> 4;
-    const int nb = cols / 32, ntc = cols / 16;
-
+    const int ntc = cols / 16;
+    const int w_words = exp_is_t6[e_id] ? 48 : 32;
     const uint32_t * trow = all_streams + exp_word_off[e_id] + tr * (int64_t) ntc * w_words;
-    v8f acc = {0, 0, 0, 0, 0, 0, 0, 0};
-    for (int blk = wid; blk < nb; blk += NW) {
-        const v2i a0 = is_t6 ? decode_fitq_tile_lane<true>(trow + (2 * blk) * 48, lo, hi)
-                             : decode_fitq_tile_lane<false>(trow + (2 * blk) * 32, lo, hi);
-        const v2i a1 = is_t6 ? decode_fitq_tile_lane<true>(trow + (2 * blk + 1) * 48, lo, hi)
-                             : decode_fitq_tile_lane<false>(trow + (2 * blk + 1) * 32, lo, hi);
-        v2i b0 = {0, 0}, b1 = {0, 0};
-        float dx = 0.0f;
-        if (lo == 0) {
-            const int64_t cell = (int64_t) blk * xs + b;
-            dx = xd[cell];
-            memcpy(&b0, xq + cell * 32 + hi * 8, 8);
-            memcpy(&b1, xq + cell * 32 + 16 + hi * 8, 8);
-        }
-        v8i c = {0, 0, 0, 0, 0, 0, 0, 0};
-        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0, true, b0, c, false);
-        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1, true, b1, c, false);
-        if (lo == 0) {
-            for (int e = 0; e < 8; e++) acc[e] += (float) c[e] * dx;
-        }
-    }
     __shared__ float sum[NW][2][8];
-    if (lo == 0) {
-        for (int e = 0; e < 8; e++) sum[wid][hi][e] = acc[e];
-    }
-    __syncthreads();
-    if (wid == 0 && lo == 0) {
-        for (int w = 1; w < NW; w++)
-            for (int e = 0; e < 8; e++) acc[e] += sum[w][hi][e];
-        const float corr = centre * xtot[b];
-        const float unit = exp_units[e_id];
-        v8h sr;
-        memcpy(&sr, all_srow + (int64_t) e_id * rows + tr * 16 + hi * 8, 16);
-        float * ydst = y + (int64_t) p * rows + tr * 16 + hi * 8;
-        for (int e = 0; e < 8; e++) ydst[e] = (acc[e] - corr) * unit * (float) sr[e];
+    if (exp_is_t6[e_id]) {
+        moe_pairs_body<true, NW>(trow, sum, all_srow, exp_units, xq, xd, xtot, xs, y,
+                                 rows, cols, e_id, p, b, tr, hi, lo);
+    } else {
+        moe_pairs_body<false, NW>(trow, sum, all_srow, exp_units, xq, xd, xtot, xs, y,
+                                  rows, cols, e_id, p, b, tr, hi, lo);
     }
 }
 
@@ -2244,7 +2265,47 @@ __global__ void k_fitq_shared_down_add(const uint16_t * __restrict__ w, const fl
 
 // Fast specialized MoE down kernel for cols == 256 (nb == 8): 1 wave per 16-row tile, 4 tiles (64 rows)
 // per block -> 4x fewer blocks, ZERO LDS reduction, ZERO __syncthreads()!
-__global__ void k_fitq_moe_pairs_k256(const uint32_t * __restrict__ all_streams,
+template <bool IS_T6>
+static __device__ __forceinline__ void moe_pairs_k256_body(
+    const uint32_t * __restrict__ streams,
+    const _Float16 * __restrict__ all_srow, const float * __restrict__ exp_units,
+    const int8_t * __restrict__ xq, const float * __restrict__ xd,
+    const float * __restrict__ xtot, int xs,
+    float * __restrict__ y, int rows, int e, int p, int b, int tile, int hi, int lo) {
+    constexpr int W = IS_T6 ? 48 : 32;
+    constexpr float CENTRE = IS_T6 ? (28800.0f / 256.0f) : (7296.0f / 256.0f);
+    const uint32_t * tbase = streams + (int64_t) tile * 16 * W;
+    v8f acc = {0, 0, 0, 0, 0, 0, 0, 0};
+    #pragma unroll 1
+    for (int blk = 0; blk < 8; blk++) {
+        v2i b0 = {0, 0}, b1 = {0, 0};
+        float dx = 0.0f;
+        if (lo == 0) {
+            const int64_t cell = (int64_t) blk * xs + b;
+            dx = xd[cell];
+            memcpy(&b0, xq + cell * 32 + hi * 8, 8);
+            memcpy(&b1, xq + cell * 32 + 16 + hi * 8, 8);
+        }
+        v8i c = {0, 0, 0, 0, 0, 0, 0, 0};
+        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+            false, decode_fitq_tile_lane<IS_T6>(tbase + (2 * blk) * W, lo, hi), true, b0, c, false);
+        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+            false, decode_fitq_tile_lane<IS_T6>(tbase + (2 * blk + 1) * W, lo, hi), true, b1, c, false);
+        #pragma unroll
+        for (int k = 0; k < 8; k++) acc[k] += (float) c[k] * dx;
+    }
+    if (lo == 0) {
+        const float corr = CENTRE * xtot[b];
+        v8h sr;
+        memcpy(&sr, all_srow + (int64_t) e * rows + tile * 16 + hi * 8, 16);
+        float * ydst = y + (int64_t) p * rows + tile * 16 + hi * 8;
+        const float unit = exp_units[e];
+        #pragma unroll
+        for (int k = 0; k < 8; k++) ydst[k] = (acc[k] - corr) * unit * (float) sr[k];
+    }
+}
+
+__global__ __launch_bounds__(128, 16) void k_fitq_moe_pairs_k256(const uint32_t * __restrict__ all_streams,
                                       const int64_t * __restrict__ exp_word_off,
                                       const uint8_t * __restrict__ exp_is_t6,
                                       const _Float16 * __restrict__ all_srow,
@@ -2261,50 +2322,12 @@ __global__ void k_fitq_moe_pairs_k256(const uint32_t * __restrict__ all_streams,
     const int b = tok_idx[p];
     const int e = exp_ids[p];
     if (e < 0) return;
-    const int is_t6 = (int) exp_is_t6[e];
-    const int w_words = is_t6 ? 48 : 32;
     const uint32_t * streams = all_streams + exp_word_off[e];
-    const _Float16 * s_row = all_srow + (int64_t) e * rows;
-    const float unit = exp_units[e];
     const int hi = lane >> 4, lo = lane & 15;
-    const int nt_c = 16;
-
-    v8f acc = {0, 0, 0, 0, 0, 0, 0, 0};
-    #pragma unroll
-    for (int blk = 0; blk < 8; blk++) {
-        const uint32_t * t0 = streams + ((int64_t) tile * nt_c + 2 * blk)     * w_words;
-        const uint32_t * t1 = streams + ((int64_t) tile * nt_c + 2 * blk + 1) * w_words;
-        v2i a0, a1;
-        if (is_t6) {
-            a0 = decode_fitq_tile_lane<true>(t0, lo, hi);
-            a1 = decode_fitq_tile_lane<true>(t1, lo, hi);
-        } else {
-            a0 = decode_fitq_tile_lane<false>(t0, lo, hi);
-            a1 = decode_fitq_tile_lane<false>(t1, lo, hi);
-        }
-        v2i b0 = {0, 0}, b1 = {0, 0};
-        float dx = 0.0f;
-        if (lo == 0) {
-            const int64_t cell = (int64_t) blk * xs + b;
-            dx = xd[cell];
-            memcpy(&b0, xq + cell * 32 + hi * 8, 8);
-            memcpy(&b1, xq + cell * 32 + 16 + hi * 8, 8);
-        }
-        v8i c = {0, 0, 0, 0, 0, 0, 0, 0};
-        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0, true, b0, c, false);
-        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1, true, b1, c, false);
-        #pragma unroll
-        for (int k = 0; k < 8; k++) acc[k] += (float) c[k] * dx;
-    }
-
-    if (lo == 0) {
-        const float centre = is_t6 ? (28800.0f / 256.0f) : (7296.0f / 256.0f);
-        const float corr = centre * xtot[b];
-        v8h sr;
-        memcpy(&sr, s_row + tile * 16 + hi * 8, 16);
-        float * ydst = y + (int64_t) p * rows + tile * 16 + hi * 8;
-        #pragma unroll
-        for (int k = 0; k < 8; k++) ydst[k] = (acc[k] - corr) * unit * (float) sr[k];
+    if (exp_is_t6[e]) {
+        moe_pairs_k256_body<true>(streams, all_srow, exp_units, xq, xd, xtot, xs, y, rows, e, p, b, tile, hi, lo);
+    } else {
+        moe_pairs_k256_body<false>(streams, all_srow, exp_units, xq, xd, xtot, xs, y, rows, e, p, b, tile, hi, lo);
     }
 }
 
@@ -2634,6 +2657,58 @@ __global__ void k_fitq_moe_group(const int32_t * __restrict__ tok_idx, const int
 
 // Grouped MoE packed GEMM (cols > 256, e.g. gate_up [512, 2048]): packs up to 16 tokens per expert
 // into a single 16x16x16 WMMA call so each expert's t4/t6 weights are decoded ONCE!
+template <bool IS_T6, int NW>
+static __device__ __forceinline__ void moe_grouped_body(
+    const uint32_t * __restrict__ trow,
+    float (* __restrict__ sum)[2][16][8],
+    const _Float16 * __restrict__ all_srow, const float * __restrict__ exp_units,
+    const int8_t * __restrict__ xq, const float * __restrict__ xd,
+    const float * __restrict__ xtot, int xs, float * __restrict__ y,
+    int rows, int cols, int e, int tile, int hi, int lo, int b, int cnt,
+    int g, const int32_t * __restrict__ grp_pairs) {
+    constexpr int W = IS_T6 ? 48 : 32;
+    constexpr float CENTRE = IS_T6 ? (28800.0f / 256.0f) : (7296.0f / 256.0f);
+    const int wid = threadIdx.x >> 5;
+    const int nb = cols >> 5;
+    v8f acc = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int blk = wid; blk < nb; blk += NW) {
+        v2i b0 = {0, 0}, b1 = {0, 0};
+        float dx = 0.0f;
+        if (lo < cnt) {
+            const int64_t cell = (int64_t) blk * xs + b;
+            dx = xd[cell];
+            memcpy(&b0, xq + cell * 32 + hi * 8, 8);
+            memcpy(&b1, xq + cell * 32 + 16 + hi * 8, 8);
+        }
+        v8i c = {0, 0, 0, 0, 0, 0, 0, 0};
+        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+            false, decode_fitq_tile_lane<IS_T6>(trow + (2 * blk) * W, lo, hi), true, b0, c, false);
+        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+            false, decode_fitq_tile_lane<IS_T6>(trow + (2 * blk + 1) * W, lo, hi), true, b1, c, false);
+        #pragma unroll
+        for (int k = 0; k < 8; k++) acc[k] += (float) c[k] * dx;
+    }
+    if (lo < cnt) {
+        #pragma unroll
+        for (int k = 0; k < 8; k++) sum[wid][hi][lo][k] = acc[k];
+    }
+    __syncthreads();
+    if (wid == 0 && lo < cnt) {
+        for (int w = 1; w < NW; w++) {
+            #pragma unroll
+            for (int k = 0; k < 8; k++) acc[k] += sum[w][hi][lo][k];
+        }
+        const float corr = CENTRE * xtot[b];
+        v8h sr;
+        memcpy(&sr, all_srow + (int64_t) e * rows + tile * 16 + hi * 8, 16);
+        const int p = grp_pairs[g * 16 + lo];
+        float * ydst = y + (int64_t) p * rows + tile * 16 + hi * 8;
+        const float unit = exp_units[e];
+        #pragma unroll
+        for (int k = 0; k < 8; k++) ydst[k] = (acc[k] - corr) * unit * (float) sr[k];
+    }
+}
+
 template <int NW>
 __global__ void k_fitq_moe_grouped(const uint32_t * __restrict__ all_streams,
                                    const int64_t * __restrict__ exp_word_off,
@@ -2651,66 +2726,21 @@ __global__ void k_fitq_moe_grouped(const uint32_t * __restrict__ all_streams,
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int tid = threadIdx.x;
-    const int wid = tid >> 5, lane = tid & 31;
+    const int lane = tid & 31;
     const int hi = lane >> 4, lo = lane & 15;
     const int tile = blockIdx.x;
     const int e = grp_exp[g];
     const int cnt = grp_cnt[g];
     const int b = (lo < cnt) ? grp_toks[g * 16 + lo] : 0;
-    const int is_t6 = (int) exp_is_t6[e];
-    const int w_words = is_t6 ? 48 : 32;
-    const uint32_t * streams = all_streams + exp_word_off[e];
-    const _Float16 * s_row = all_srow + (int64_t) e * rows;
-    const float unit = exp_units[e];
     const int nt_c = cols >> 4;
-    const int nb = cols >> 5;
-
-    v8f acc = {0, 0, 0, 0, 0, 0, 0, 0};
-    for (int blk = wid; blk < nb; blk += NW) {
-        const uint32_t * t0 = streams + ((int64_t) tile * nt_c + 2 * blk)     * w_words;
-        const uint32_t * t1 = streams + ((int64_t) tile * nt_c + 2 * blk + 1) * w_words;
-        v2i a0, a1;
-        if (is_t6) {
-            a0 = decode_fitq_tile_lane<true>(t0, lo, hi);
-            a1 = decode_fitq_tile_lane<true>(t1, lo, hi);
-        } else {
-            a0 = decode_fitq_tile_lane<false>(t0, lo, hi);
-            a1 = decode_fitq_tile_lane<false>(t1, lo, hi);
-        }
-        v2i b0 = {0, 0}, b1 = {0, 0};
-        float dx = 0.0f;
-        if (lo < cnt) {
-            const int64_t cell = (int64_t) blk * xs + b;
-            dx = xd[cell];
-            memcpy(&b0, xq + cell * 32 + hi * 8, 8);
-            memcpy(&b1, xq + cell * 32 + 16 + hi * 8, 8);
-        }
-        v8i c = {0, 0, 0, 0, 0, 0, 0, 0};
-        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0, true, b0, c, false);
-        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1, true, b1, c, false);
-        #pragma unroll
-        for (int k = 0; k < 8; k++) acc[k] += (float) c[k] * dx;
-    }
-
+    const uint32_t * trow = all_streams + exp_word_off[e] + (int64_t) tile * nt_c * (exp_is_t6[e] ? 48 : 32);
     __shared__ float sum[NW][2][16][8];
-    if (lo < cnt) {
-        #pragma unroll
-        for (int k = 0; k < 8; k++) sum[wid][hi][lo][k] = acc[k];
-    }
-    __syncthreads();
-    if (wid == 0 && lo < cnt) {
-        for (int w = 1; w < NW; w++) {
-            #pragma unroll
-            for (int k = 0; k < 8; k++) acc[k] += sum[w][hi][lo][k];
-        }
-        const float centre = is_t6 ? (28800.0f / 256.0f) : (7296.0f / 256.0f);
-        const float corr = centre * xtot[b];
-        v8h sr;
-        memcpy(&sr, s_row + tile * 16 + hi * 8, 16);
-        const int p = grp_pairs[g * 16 + lo];
-        float * ydst = y + (int64_t) p * rows + tile * 16 + hi * 8;
-        #pragma unroll
-        for (int k = 0; k < 8; k++) ydst[k] = (acc[k] - corr) * unit * (float) sr[k];
+    if (exp_is_t6[e]) {
+        moe_grouped_body<true, NW>(trow, sum, all_srow, exp_units, xq, xd, xtot, xs, y,
+                                   rows, cols, e, tile, hi, lo, b, cnt, g, grp_pairs);
+    } else {
+        moe_grouped_body<false, NW>(trow, sum, all_srow, exp_units, xq, xd, xtot, xs, y,
+                                    rows, cols, e, tile, hi, lo, b, cnt, g, grp_pairs);
     }
 }
 
