@@ -278,51 +278,71 @@ pub fn unpack_signs(raw: &[u8], n: usize) -> Vec<u8> {
 }
 
 pub fn f16_slice_to_f32(raw: &[u8]) -> Vec<f32> {
-    raw.chunks_exact(2)
-        .map(|b| f16_bits_to_f32(u16::from_le_bytes([b[0], b[1]])))
+    raw.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| f16_bits_to_f32(u16::from_le_bytes(b)))
         .collect()
 }
 
 pub fn exact_to_f32(dtype: &str, raw: &[u8]) -> Result<Vec<f32>, String> {
     Ok(match dtype {
         "F32" => raw
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| f32::from_le_bytes(b))
             .collect(),
         "F16" => f16_slice_to_f32(raw),
         "BF16" => raw
-            .chunks_exact(2)
-            .map(|b| bf16_bits_to_f32(u16::from_le_bytes([b[0], b[1]])))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| bf16_bits_to_f32(u16::from_le_bytes(b)))
             .collect(),
         "F64" => raw
-            .chunks_exact(8)
-            .map(|b| f64::from_le_bytes(b.try_into().unwrap()) as f32)
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&b| f64::from_le_bytes(b) as f32)
             .collect(),
         "BOOL" | "U8" => raw.iter().map(|&x| x as f32).collect(),
         "I8" => raw.iter().map(|&x| (x as i8) as f32).collect(),
         "U16" => raw
-            .chunks_exact(2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]) as f32)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| u16::from_le_bytes(b) as f32)
             .collect(),
         "I16" => raw
-            .chunks_exact(2)
-            .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| i16::from_le_bytes(b) as f32)
             .collect(),
         "U32" => raw
-            .chunks_exact(4)
-            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| u32::from_le_bytes(b) as f32)
             .collect(),
         "I32" => raw
-            .chunks_exact(4)
-            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| i32::from_le_bytes(b) as f32)
             .collect(),
         "U64" => raw
-            .chunks_exact(8)
-            .map(|b| u64::from_le_bytes(b.try_into().unwrap()) as f32)
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&b| u64::from_le_bytes(b) as f32)
             .collect(),
         "I64" => raw
-            .chunks_exact(8)
-            .map(|b| i64::from_le_bytes(b.try_into().unwrap()) as f32)
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&b| i64::from_le_bytes(b) as f32)
             .collect(),
         "F8_E4M3" => raw.iter().map(|&v| f8_to_f32(v, 4, 3, 7, true)).collect(),
         "F8_E5M2" => raw.iter().map(|&v| f8_to_f32(v, 5, 2, 15, false)).collect(),
@@ -467,10 +487,10 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
         msg.push(0);
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        for (dst, &word) in w[..16].iter_mut().zip(chunk.as_chunks::<4>().0) {
+            *dst = u32::from_be_bytes(word);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);

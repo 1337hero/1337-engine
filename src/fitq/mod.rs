@@ -232,8 +232,10 @@ impl Fitq {
         }
         let raw = self.read_span(*data).map_err(|e| format!("{name}: {e}"))?;
         Ok(raw
-            .chunks_exact(8)
-            .map(|b| i64::from_le_bytes(b.try_into().expect("8-byte chunk")))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&b| i64::from_le_bytes(b))
             .collect())
     }
 
@@ -905,8 +907,8 @@ mod tests {
         {
             let mut max_d = 0.0f64;
             let mut max_m = 0.0f64;
-            for (&g, eb) in gr.iter().zip(er.chunks_exact(4)) {
-                let e = f32::from_le_bytes([eb[0], eb[1], eb[2], eb[3]]) as f64;
+            for (&g, &eb) in gr.iter().zip(er.as_chunks::<4>().0) {
+                let e = f32::from_le_bytes(eb) as f64;
                 let g = g as f64;
                 assert!(g.is_finite() && e.is_finite(), "{ctx} row {r} non-finite");
                 max_d = max_d.max((g - e).abs());

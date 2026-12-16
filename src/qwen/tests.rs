@@ -172,8 +172,10 @@ fn read_f32_le(path: &str) -> Vec<f32> {
     let b = std::fs::read(path).unwrap_or_else(|e| {
         panic!("read {path}: {e} — run `1337-engine qsa-oracle <model-dir> full 6000` first")
     });
-    b.chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+    b.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
         .collect()
 }
 
@@ -181,8 +183,10 @@ fn read_i32_le(path: &str) -> Vec<i32> {
     let b = std::fs::read(path).unwrap_or_else(|e| {
         panic!("read {path}: {e} — run `1337-engine qsa-oracle <model-dir> full 6000` first")
     });
-    b.chunks_exact(4)
-        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+    b.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| i32::from_le_bytes(c))
         .collect()
 }
 
@@ -190,8 +194,10 @@ fn read_u16_le(path: &str) -> Vec<u16> {
     let b = std::fs::read(path).unwrap_or_else(|e| {
         panic!("read {path}: {e} — run `1337-engine qsa-oracle <model-dir> full 6000` first")
     });
-    b.chunks_exact(2)
-        .map(|c| u16::from_le_bytes(c.try_into().unwrap()))
+    b.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
         .collect()
 }
 
