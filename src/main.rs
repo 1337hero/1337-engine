@@ -5,6 +5,7 @@ mod chat;
 #[allow(dead_code)]
 mod fitq;
 mod hip;
+mod kbench;
 mod oracle;
 mod qwen;
 mod sampler;
@@ -37,13 +38,18 @@ usage: 1337-engine <command> <model-dir|model.fitq> [args]
   parity   <out-dir>              fp32 CPU oracle checkpoints, same layout as dump-oracle
   serve    [flags]                OpenAI / Anthropic / llama-native HTTP server
              --host H --port P --ctx N --alias NAME
-             --draft <dir> --draft-n K --no-draft --no-think --tp N --ple-host"
+             --draft <dir> --draft-n K --no-draft --no-think --tp N --ple-host
+  kbench   [flags]                graph-timed cold-MALL kernel microbenchmarks
+             --kernel NAME --verify-only --bench-only --iters N --trials N"
     );
     ExitCode::from(2)
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 2 && args[1] == "kbench" {
+        return kbench::run(&args[2..]);
+    }
     if args.len() < 3 {
         return usage();
     }
