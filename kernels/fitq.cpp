@@ -3038,7 +3038,40 @@ __global__ void k_fitq_hc_up_combine(const uint8_t * __restrict__ u8_w, const _F
     __shared__ float y_sh[BT][4][128];
     const uint8_t * w_row_base = u8_w + (int64_t) r0 * hc_rank;
     const int rb = w_in_s * (128 / WPS);
-    if (hc_rank == 256) {
+    if (hc_rank == 256 && BT >= 4) {
+        // WMMA path: A = weights (16 rows x 16 K, signed), B = activations (16 tokens x 16 K).
+        // Two 16-wide K tiles per 32-element quant block, scaled by xd_sh before accumulating.
+        constexpr int TILES = (128 / WPS) / 16;
+        const int lo = lane & 15, hi = lane >> 4;
+        v8f acc[TILES] = {};
+        for (int blk = 0; blk < 8; blk++) {
+            const float dxv = (lo < nb) ? xd_sh[lo][blk] : 0.0f;
+            #pragma unroll
+            for (int tl = 0; tl < TILES; tl++) {
+                v8i c = {0, 0, 0, 0, 0, 0, 0, 0};
+                #pragma unroll
+                for (int kk = 0; kk < 2; kk++) {
+                    const int k = blk * 2 + kk;
+                    const uint2 u = *(const uint2 *) (w_row_base + (int64_t) (rb + tl * 16 + lo) * 256 + k * 16 + hi * 8);
+                    const v2i a = { (int) (u.x ^ 0x80808080u), (int) (u.y ^ 0x80808080u) };
+                    const v2i b = { xq_sh[lo][k * 4 + hi * 2], xq_sh[lo][k * 4 + hi * 2 + 1] };
+                    c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
+                }
+                #pragma unroll
+                for (int e = 0; e < 8; e++) acc[tl][e] += (float) c[e] * dxv;
+            }
+        }
+        if (lo < nb) {
+            #pragma unroll
+            for (int tl = 0; tl < TILES; tl++) {
+                #pragma unroll
+                for (int e = 0; e < 8; e++) {
+                    const int r = rb + tl * 16 + hi * 8 + e;
+                    y_sh[lo][s][r] = acc[tl][e] * (float) s_row[r0 + r];
+                }
+            }
+        }
+    } else if (hc_rank == 256) {
         int x0[BT], x1[BT];
         float dx[BT];
         #pragma unroll
