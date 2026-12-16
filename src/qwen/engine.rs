@@ -19,7 +19,7 @@ use crate::qwen::weights::{
 };
 use crate::sched::{RowOut, ServeBackend, StepMode};
 
-pub(super) const MAX_BATCH: usize = 64;
+pub(crate) const MAX_BATCH: usize = 64;
 
 pub(super) struct P2pRank {
     pub(super) scratch: FinegrainedBuf<f32>,
