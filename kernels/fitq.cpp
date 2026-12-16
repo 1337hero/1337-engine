@@ -5212,6 +5212,9 @@ void fk_shared_gate_up_swiglu(hipStream_t s, const uint16_t * w_gate, const uint
     if (B == 1) {
         hipLaunchKernelGGL((k_fitq_shared_gate_up_swiglu<1>), dim3(gx, 1), dim3(128), 0, s,
                            w_gate, w_up, w_gsc, x, act, gsc_out, sh_local, K, B);
+    } else if (B <= 16) {
+        hipLaunchKernelGGL((k_fitq_shared_gate_up_swiglu<4>), dim3(gx, (uint32_t) ((B + 3) / 4)), dim3(128), 0, s,
+                           w_gate, w_up, w_gsc, x, act, gsc_out, sh_local, K, B);
     } else {
         hipLaunchKernelGGL((k_fitq_shared_gate_up_swiglu<8>), dim3(gx, (uint32_t) ((B + 7) / 8)), dim3(128), 0, s,
                            w_gate, w_up, w_gsc, x, act, gsc_out, sh_local, K, B);
