@@ -890,3 +890,44 @@ fn qwen38_27b_gpu_vs_oracle_and_tp_parity() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires 2x ROCm GPUs and Qwen4-35B-A3B-FITQ checkpoint on disk"]
+fn qwen4_prefill_selective_lm_head_parity() {
+    let model_dir = std::env::var("QWEN4_MODEL_DIR")
+        .unwrap_or_else(|_| "/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ".into());
+    let mut eng = QwenEngine::load(Path::new(&model_dir), 512, 2, PlePlacement::Vram)
+        .expect("load QwenEngine");
+    let prompt = synthetic_ids(70);
+    assert!(prompt.len() > MAX_BATCH);
+
+    // Multi-chunk prefill: chunk 0 skips lm_head (HeadMode::None), chunk 1 scores only row b-1
+    // into row 0 (HeadMode::LastRow).
+    let prefill_tok = eng.prefill(&prompt).expect("selective prefill");
+    let prefill_logits = eng.row_logits(0);
+
+    // Reference: score every row of every chunk with HeadMode::AllRows.
+    eng.reset();
+    let (am0, _) = eng
+        .forward_chunk(&prompt[..MAX_BATCH], false, None)
+        .expect("ref chunk 0");
+    assert_eq!(am0.len(), MAX_BATCH);
+    let (am1, all_logits) = eng
+        .forward_chunk(&prompt[MAX_BATCH..], true, None)
+        .expect("ref chunk 1");
+    let tail = prompt.len() - MAX_BATCH;
+    let vocab = eng.geom().vocab;
+    let ref_tok = am1[tail - 1];
+    let ref_logits = &all_logits[(tail - 1) * vocab..tail * vocab];
+
+    assert_eq!(prefill_tok, ref_tok, "selective prefill argmax mismatch");
+    let max_diff = prefill_logits
+        .iter()
+        .zip(ref_logits)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff <= 1e-3,
+        "selective prefill logits diverged from AllRows: max_diff={max_diff}"
+    );
+}

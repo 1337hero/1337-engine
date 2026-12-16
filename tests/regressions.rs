@@ -16,17 +16,40 @@ mod sched;
 mod tokenizer;
 
 mod engine {
-    use crate::sched::{RowOut, ServeBackend};
+    use crate::sched::{RowOut, ServeBackend, StepMode};
+    use std::sync::{Arc, Mutex};
 
     pub struct Engine {
         pub calls: u32,
-        pub logit_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        pub last_scored_rows: usize,
+        pub logit_reads: Arc<std::sync::atomic::AtomicUsize>,
+        pub recorded_steps: Arc<Mutex<Vec<(usize, StepMode)>>>,
+        pub recorded_logit_rows: Arc<Mutex<Vec<usize>>>,
+    }
+    impl Engine {
+        pub fn new(logit_reads: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+            Self {
+                calls: 0,
+                last_scored_rows: 0,
+                logit_reads,
+                recorded_steps: Arc::new(Mutex::new(Vec::new())),
+                recorded_logit_rows: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
     }
     impl ServeBackend for Engine {
-        fn reset(&mut self, _: usize) {}
+        fn reset(&mut self, _: usize) {
+            self.last_scored_rows = 0;
+        }
         fn accept(&mut self, _: usize, _: usize) {}
         /// Logit 2 on the token the last step chose, 1 on the next id, 0 elsewhere.
-        fn logits(&self, _: usize) -> Vec<f32> {
+        fn logits(&self, row: usize) -> Vec<f32> {
+            assert!(
+                row < self.last_scored_rows,
+                "logit row {row} out of range (last step scored {} rows)",
+                self.last_scored_rows
+            );
+            self.recorded_logit_rows.lock().unwrap().push(row);
             self.logit_reads
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let chosen = (64 + self.calls) as usize;
@@ -38,10 +61,35 @@ mod engine {
         fn draft(&mut self, _: &[(usize, u32)], _: usize) -> Vec<Vec<u32>> {
             unreachable!()
         }
-        fn step(&mut self, _: &[(usize, &[u32], bool)]) -> Vec<RowOut> {
-            let token = 65 + self.calls;
-            self.calls += 1;
-            vec![RowOut { token }]
+        fn step(&mut self, groups: &[(usize, &[u32], StepMode)]) -> Vec<RowOut> {
+            assert_eq!(groups.len(), 1);
+            let (_, tokens, mode) = groups[0];
+            self.recorded_steps
+                .lock()
+                .unwrap()
+                .push((tokens.len(), mode));
+            match mode {
+                StepMode::PrefillOnly => {
+                    self.last_scored_rows = 0;
+                    Vec::new()
+                }
+                StepMode::PrefillLast => {
+                    let token = 65 + self.calls;
+                    self.calls += 1;
+                    self.last_scored_rows = 1;
+                    vec![RowOut { token }]
+                }
+                StepMode::VerifyAll => {
+                    self.last_scored_rows = tokens.len();
+                    (0..tokens.len())
+                        .map(|_| {
+                            let token = 65 + self.calls;
+                            self.calls += 1;
+                            RowOut { token }
+                        })
+                        .collect()
+                }
+            }
         }
     }
 }
@@ -107,10 +155,7 @@ fn run_job(max_tokens: usize, stop: Vec<String>, ctx: usize, logprobs: Option<us
     .unwrap();
     let logit_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let driver = sched::Driver::new(
-        engine::Engine {
-            calls: 0,
-            logit_reads: logit_reads.clone(),
-        },
+        engine::Engine::new(logit_reads.clone()),
         tok,
         1,
         sched::Config {
@@ -688,4 +733,60 @@ fn qwen38_chat_tool_flow_end_to_end() {
     let decoded = tok.decode(&ids);
     assert!(decoded.contains("Weather in Paris?"));
     assert!(decoded.contains("Sunny, 22C"));
+}
+
+#[test]
+fn multi_chunk_prefill_skips_intermediate_lm_head_and_reads_row_zero() {
+    let tok = byte_tok();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (events, out) = std::sync::mpsc::channel();
+    let mut sampling = defaults();
+    sampling.temperature = 0.7;
+    sampling.top_k = 10;
+    tx.send(sched::Job {
+        prompt: vec![1u32; 40],
+        max_tokens: 2,
+        sampling,
+        stop: Vec::new(),
+        logprobs: Some(2),
+        tx: events,
+    })
+    .unwrap();
+
+    let logit_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let eng = engine::Engine::new(logit_reads.clone());
+    let recorded_steps = eng.recorded_steps.clone();
+    let recorded_logit_rows = eng.recorded_logit_rows.clone();
+    let driver = sched::Driver::new(
+        eng,
+        tok,
+        1,
+        sched::Config {
+            draft_n: 0,
+            ctx: 64,
+            chunk: 16,
+        },
+    );
+    let thread = std::thread::spawn(move || driver.run(rx));
+    let completion_tokens = loop {
+        match out.recv_timeout(std::time::Duration::from_secs(2)).unwrap() {
+            sched::Event::Done(d) => break d.completion_tokens,
+            sched::Event::Text(_) | sched::Event::Logprobs(_) => {}
+        }
+    };
+    drop(tx);
+    thread.join().unwrap();
+
+    assert_eq!(completion_tokens, 2);
+    assert_eq!(
+        *recorded_steps.lock().unwrap(),
+        vec![
+            (16, sched::StepMode::PrefillOnly),
+            (16, sched::StepMode::PrefillOnly),
+            (8, sched::StepMode::PrefillLast),
+            (1, sched::StepMode::VerifyAll),
+        ]
+    );
+    assert_eq!(*recorded_logit_rows.lock().unwrap(), vec![0, 0]);
+    assert_eq!(logit_reads.load(std::sync::atomic::Ordering::Relaxed), 2);
 }

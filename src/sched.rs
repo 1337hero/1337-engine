@@ -15,10 +15,21 @@ pub struct RowOut {
     pub token: u32,
 }
 
+/// What `ServeBackend::step` should commit and score for a token group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StepMode {
+    /// Commit recurrent/KV state and skip final norm, `lm_head`, and argmax.
+    PrefillOnly,
+    /// Commit recurrent/KV state and score only the last token into logit row 0.
+    PrefillLast,
+    /// Speculative verify without committing state; score every token into rows `0..tokens.len()`.
+    VerifyAll,
+}
+
 /// Inference engine interface consumed by [`Driver`].
 pub trait ServeBackend {
     fn reset(&mut self, slot: usize);
-    fn step(&mut self, groups: &[(usize, &[u32], bool)]) -> Vec<RowOut>;
+    fn step(&mut self, groups: &[(usize, &[u32], StepMode)]) -> Vec<RowOut>;
     fn draft(&mut self, lasts: &[(usize, u32)], n: usize) -> Vec<Vec<u32>>;
     fn accept(&mut self, slot: usize, n: usize);
     fn logits(&self, row: usize) -> Vec<f32>;
@@ -291,13 +302,22 @@ impl<E: ServeBackend> Driver<E> {
         }
         let a = self.slots[i].active.as_ref().unwrap();
         let chunk: Vec<u32> = a.job.prompt[a.fed..a.fed + want.min(room)].to_vec();
-        let out = self.eng.step(&[(i, &chunk, true)]);
+        let is_final = a.fed + chunk.len() == a.job.prompt.len();
+        let mode = if is_final {
+            StepMode::PrefillLast
+        } else {
+            StepMode::PrefillOnly
+        };
+        let out = self.eng.step(&[(i, &chunk, mode)]);
         let slot = &mut self.slots[i];
         slot.cached.extend(&chunk);
         let a = slot.active.as_mut().unwrap();
         a.fed += chunk.len();
-        if a.fed == a.job.prompt.len() {
-            // The engine scores every row of a small batch but only the last row of a large one.
+        if is_final {
+            assert!(
+                !out.is_empty(),
+                "PrefillLast must return at least one scored row"
+            );
             let row = out.len() - 1;
             let (tok, logprob) = choose(&self.eng, &out[row], row, &a.job, &mut a.rng);
             a.t_first = Some(Instant::now());
@@ -333,10 +353,10 @@ impl<E: ServeBackend> Driver<E> {
             .zip(&drafts)
             .map(|(&(_, last), d)| std::iter::once(last).chain(d.iter().copied()).collect())
             .collect();
-        let groups: Vec<(usize, &[u32], bool)> = slots
+        let groups: Vec<(usize, &[u32], StepMode)> = slots
             .iter()
             .zip(&rows)
-            .map(|(&i, r)| (i, r.as_slice(), false))
+            .map(|(&i, r)| (i, r.as_slice(), StepMode::VerifyAll))
             .collect();
         let tv = Instant::now();
         let out = self.eng.step(&groups);
