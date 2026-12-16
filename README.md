@@ -5,23 +5,24 @@ FITQ-native Rust + HIP inference engine for hybrid Qwen models (**Qwen4-35B-A3B*
 ## Architecture
 
 - **Unified Qwen runtime (`src/qwen/`):** runtime `QwenGeom` parsed from `config.json` + `.fitq` metadata covering `qwen4_moe` (40L, 4-stream Hyper-Connections, QSA, 256-exp MoE, Layer-1 PLE), `qwen4_exp` (48L, 512-exp MoE, host-mapped PLE), and `qwen3_5` (64L dense GQA + SwiGLU, 1-stream RMSNorm), all streaming FITQ v1 (`plain8` + split-trellis `t4`/`t6`) directly on GPU.
-- **Tensor Parallelism (`TP=1/2/3`) & BAR1 P2P:** `ShardPlan` cuts along 128-element FITQ Hadamard blocks, supports both intra-expert and whole-expert (`OwnedExperts`) MoE sharding, replicates KV/indexer heads when `kv_heads < tp`, supports VRAM-sharded or zero-copy host-mapped Layer-1 PLE, and performs 2 allreduces/layer directly over PCIe BAR1 P2P (`fk_p2p_*`). On `Qwen4-35B-A3B` (`TP=2`), footprint is ~16.2 GiB VRAM per 32 GiB R9700.
+- **Tensor Parallelism (`TP=1/2/3`), HIP Graphs, & Hybrid P2P:** `ShardPlan` cuts along 128-element FITQ Hadamard blocks, supports both intra-expert and whole-expert (`OwnedExperts`) MoE sharding, replicates KV/indexer heads when `kv_heads < tp`, supports VRAM-sharded or zero-copy host-mapped Layer-1 PLE, and replays every server-admitted `B<=8` decode and `B<=16` verify shape (below- and above-budget QSA, plus DFlash2 `draft_hidden`) from per-rank HIP Graphs with device-side `pos0`. Decode/verify uses zero-sync BAR1 P2P (`fk_p2p_*`); `B>=64` prefill switches to hardware SDMA `hipMemcpyPeerAsync` + `hipStreamWaitEvent` allreduce.
+- **GPU Sampling & RDNA4 ISA Gate:** `fk_sample_topk_shard` computes per-shard top-`K` (`K<=256`) and exact softmax stats on GPU (`<=2 KB/row` DtoH vs `1 MB/row` FP32 logits) with exact CPU parity. `build.rs` compiles `kernels/fitq.cpp` with `--save-temps` and fails the build on any hot-kernel scratch spill or `>96` VGPR regression (`LEET_ISA_REPORT=1` prints the VGPR/wave table).
 - **Tokenizers & chat protocols:** Qwen4 (`tiktoken.model` BPE + segment chat) and Qwen3.8 (`tokenizer.json` BPE/NFC + ChatML).
 - **QSA sparse attention:** QSA layers attend a fixed `indexer_budget = 2048` tokens (512 groups of `indexer_compress_ratio = 4`, both from `config.json`). Group keys are the 4-token mean, zero-centred RMSNormed and RoPE'd at the group start; each query scores complete groups as `Σ_h relu(q_h · kc_g) / √128`, keeps the top 512 (lower group id wins ties) plus the ≤3 tail tokens of the incomplete group, and runs 8-way split-K online softmax over only those groups (`fk_qsa_attn_sparse` + `fk_qsa_attn_merge`). Below the budget (`pos + b ≤ 2048`) the dense path attends every token. The indexer is replicated across ranks, so selection costs no communication.
 - **Speculative Decoding:** 5-layer parallel block drafter (`Qwen4-35B-A3B-DFlash2-FITQ-t6/drafter.fitq`, 469 MB on GPU 0, `0.18s` load, block size 8 = 1 anchor + 7 drafts) sharing the TP=2 `lm_head` with rollback-safe PLE/GDN/QSA state snapshots and GPU-grouped MoE verification.
 - **Minimal dependencies:** only `serde_json`, `unicode-general-category`, and `unicode-normalization` in `Cargo.toml`; single HIP kernel file `kernels/fitq.cpp`.
 
-## Measured Performance (Qwen4-35B-A3B, 2× R9700, `--release`, TP=2)
+## Measured Performance (2× R9700, `--release`, `TP=2`)
 
-| Workload | Metric | Result |
+| Model / Workload | Metric | Result |
 |---|---|---|
-| Single-token decode (`B=1`, `--no-draft`) | latency / throughput | `12.32 ms/step` (**81.2 tok/s**) |
-| Verify step (`B=8`) | latency / ceiling | `20.80 ms/step` (**384.5 tok/s** ceiling) |
-| Short prompt prefill | throughput | **709 tok/s** |
-| DFlash2 lossless greedy — Rust code (200 tok, `--no-think`) | throughput (`tok/step`) | **164.4 tok/s** (`4.23 tok/step`, 0-byte diff vs `--no-draft`) |
-| DFlash2 lossless greedy — Math reasoning (256 tok, thinking on) | throughput (`tok/step`) | **277.0 tok/s** (`7.29 tok/step`) |
-| Live HTTP `/v1/chat/completions` — Rust code (160 tok) | throughput / TTFT | **200.2 tok/s** / `39.8 ms` TTFT |
-| Single-token decode vs context (`B=1`, `--no-draft`, `qwen4_qsa_decode_latency_flat` synthetic prompt) | throughput at 1K / 8K / 32K / 64K ctx | 66.2 / **81.4** / 72.7 / 63.3 tok/s |
+| `Qwen4-35B-A3B` single-token decode (`B=1`, HIP graph) | latency / throughput | `11.00 ms/step` (**90.9 tok/s**) |
+| `Qwen4-35B-A3B` verify step (`B=8` / `N=16`, HIP graph) | latency / ceiling | `17.84 ms` (**448 tok/s** ceiling) / `22.10 ms` |
+| `Qwen4-35B-A3B` 2048-token prefill (`B=256`, `M=64` WMMA + SDMA P2P) | latency / throughput | `753.9 ms` (**2,717 tok/s**) |
+| `Qwen4-35B-A3B` fixed-prompt greedy DFlash2 (`bench --greedy`, 128 tok, `--no-think`) | throughput (`tok/step`) | **139.0 tok/s** (`140.6` best, `2.95 tok/step`, 128/128 exact) |
+| `Qwen4-35B-A3B` DFlash2 lossless greedy — Math reasoning (256 tok, thinking on) | throughput (`tok/step`) | **277.0 tok/s** (`7.29 tok/step`) |
+| `Qwen3.8-27B` single-token decode (`B=1`, `plain8`, HIP graph) | latency / throughput | `28.89 ms/step` (**34.6 tok/s**) |
+| `Qwen3.8-27B` 2048-token prefill (`B=256`, `M=64` WMMA + SDMA P2P) | latency / throughput | `1,575 ms` (**1,300 tok/s**) |
 
 ## Build
 
@@ -50,8 +51,15 @@ MODEL=/path/to/Qwen4-35B-A3B-FITQ
 ./target/release/1337-engine gen "$MODEL" "Write a Rust binary search." --no-think --n 200
 ./target/release/1337-engine gen "$MODEL" "What is 17 * 23?" --n 256 --no-draft
 
-# B=1 / B=8 decode benchmark + per-phase and Layer-0 kernel microbench
-./target/release/1337-engine bench "$MODEL"
+# B=1 / B=8 decode, layer-0 microbench, and 2048-token prefill benchmark
+./target/release/1337-engine bench "$MODEL" --prefill 2048
+
+# Deterministic greedy fixed-prompt decode + DFlash2 A/B benchmark (prints token hash & parity)
+./target/release/1337-engine bench "$MODEL" --greedy --runs 4 --n 128
+
+# Hardware kernel trace via rocprofv3 (zero host-sync overhead)
+./target/release/1337-engine profile "$MODEL" --batch 1 --steps 8
+./target/release/1337-engine profile "$MODEL" --batch 256 --steps 2
 
 # Multi-protocol HTTP server (OpenAI Chat/Completions/Responses, Anthropic Messages, llama-native)
 ./target/release/1337-engine serve "$MODEL" --host 127.0.0.1 --port 8996 --ctx 65536
