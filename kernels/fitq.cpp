@@ -5129,8 +5129,8 @@ void fk_hc_up_combine(hipStream_t s, const uint8_t * u8_w, const void * s_row, c
         hipLaunchKernelGGL((k_fitq_hc_up_combine<1>), dim3(gx, 1), dim3(512), 0, s,
                            u8_w, (const _Float16 *) s_row, out_signs, xq, xd, xs, normed, mixed,
                            H, hc_rank, B);
-    } else if (B < 16) {
-        hipLaunchKernelGGL((k_fitq_hc_up_combine<8>), dim3(gx, (uint32_t) ((B + 7) / 8)), dim3(512), 0, s,
+    } else if (B <= 16) {
+        hipLaunchKernelGGL((k_fitq_hc_up_combine<4>), dim3(gx, (uint32_t) ((B + 3) / 4)), dim3(512), 0, s,
                            u8_w, (const _Float16 *) s_row, out_signs, xq, xd, xs, normed, mixed,
                            H, hc_rank, B);
     } else {
