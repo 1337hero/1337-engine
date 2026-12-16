@@ -2712,13 +2712,13 @@ __global__ void k_fitq_hc_norm_quant_inject(const float * __restrict__ x,
 // Fast sdot4 plain8 GEMV/GEMM for small-M or large-K matrices (e.g. w_down [256, 8192]).
 // 1 wave per row, 4 waves/block (128 threads), uint4 loads (16 u8s/lane = 512 bytes/wave coalesced),
 // reuses weights across up to BT tokens!
-template <int BT>
+template <int BT, int KS>
 __global__ void k_fitq_plain8_sdot4(const uint8_t * __restrict__ u8_w, const _Float16 * __restrict__ s_row,
                                     const int8_t * __restrict__ xq, const float * __restrict__ xd,
                                     int xs, float * __restrict__ y, int M, int K, int B, int y_stride) {
     const int wid = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int m = blockIdx.x * 4 + wid;
+    const int m = (KS == 1) ? (blockIdx.x * 4 + wid) : (int) blockIdx.x;
     if (m >= M) return;
     const int b0 = blockIdx.y * BT;
     const int nb = (B - b0) < BT ? (B - b0) : BT;
@@ -2731,7 +2731,8 @@ __global__ void k_fitq_plain8_sdot4(const uint8_t * __restrict__ u8_w, const _Fl
     #pragma unroll
     for (int t = 0; t < BT; t++) acc[t] = 0.0f;
 
-    for (int iv = lane; iv < nvec; iv += 32) {
+    const int iv0 = (KS == 1) ? lane : (wid * 32 + lane);
+    for (int iv = iv0; iv < nvec; iv += 32 * KS) {
         const uint4 wq = wv[iv];
         const int w0 = (int) (wq.x ^ 0x80808080u);
         const int w1 = (int) (wq.y ^ 0x80808080u);
@@ -2754,11 +2755,29 @@ __global__ void k_fitq_plain8_sdot4(const uint8_t * __restrict__ u8_w, const _Fl
         }
     }
     const float sr = (float) s_row[m];
-    #pragma unroll
-    for (int t = 0; t < BT; t++) {
-        if (t < nb) {
-            const float sum = fsum_wave(acc[t]);
-            if (lane == 0) y[(int64_t) (b0 + t) * y_stride + m] = sum * sr;
+    if (KS == 1) {
+        #pragma unroll
+        for (int t = 0; t < BT; t++) {
+            if (t < nb) {
+                const float sum = fsum_wave(acc[t]);
+                if (lane == 0) y[(int64_t) (b0 + t) * y_stride + m] = sum * sr;
+            }
+        }
+    } else {
+        __shared__ float red[KS][BT];
+        #pragma unroll
+        for (int t = 0; t < BT; t++) {
+            if (t < nb) {
+                const float sum = fsum_wave(acc[t]);
+                if (lane == 0) red[wid][t] = sum;
+            }
+        }
+        __syncthreads();
+        if (wid == 0 && lane < nb) {
+            float tot = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < KS; w++) tot += red[w][lane];
+            y[(int64_t) (b0 + lane) * y_stride + m] = tot * sr;
         }
     }
 }
@@ -5102,14 +5121,14 @@ void fk_plain8_sdot4(hipStream_t s, const uint8_t * u8_w, const void * s_row,
                      const int8_t * xq, const float * xd, int xs,
                      float * y, int M, int K, int B, int y_stride) {
     if (B == 1) {
-        hipLaunchKernelGGL((k_fitq_plain8_sdot4<1>), dim3((uint32_t) ((M + 3) / 4), 1), dim3(128), 0, s,
+        hipLaunchKernelGGL((k_fitq_plain8_sdot4<1, 4>), dim3((uint32_t) M, 1), dim3(128), 0, s,
                            u8_w, (const _Float16 *) s_row, xq, xd, xs, y, M, K, B, y_stride);
     } else if (B <= 16) {
-        hipLaunchKernelGGL((k_fitq_plain8_sdot4<4>),
+        hipLaunchKernelGGL((k_fitq_plain8_sdot4<4, 1>),
                            dim3((uint32_t) ((M + 3) / 4), (uint32_t) ((B + 3) / 4)), dim3(128), 0, s,
                            u8_w, (const _Float16 *) s_row, xq, xd, xs, y, M, K, B, y_stride);
     } else {
-        hipLaunchKernelGGL((k_fitq_plain8_sdot4<16>),
+        hipLaunchKernelGGL((k_fitq_plain8_sdot4<16, 1>),
                            dim3((uint32_t) ((M + 3) / 4), (uint32_t) ((B + 15) / 16)), dim3(128), 0, s,
                            u8_w, (const _Float16 *) s_row, xq, xd, xs, y, M, K, B, y_stride);
     }
