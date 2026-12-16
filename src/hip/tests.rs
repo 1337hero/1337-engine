@@ -1139,3 +1139,263 @@ fn gpu_bf16_wmma_32x32_and_shared_mlp_match_scalar() {
     // SAFETY: `s` was synced above and all device allocations using it have dropped.
     unsafe { stream_destroy(s) };
 }
+
+#[test]
+#[ignore = "requires ROCm GPU"]
+fn gpu_gdn_wy_wmma_matches_sequential() {
+    set_device(0);
+    let s = stream_create();
+    {
+        let hk = 4usize;
+        let hv = 8usize;
+        let conv_dim = (2 * hk + hv) * 128;
+        let z_stride = hv * 128;
+        let ab_stride = 2 * hv;
+        let eps = 1e-6f32;
+
+        for (b, gate_is_silu) in [(128usize, 0i32), (97usize, 1i32)] {
+            let n_chunks = b.div_ceil(64);
+            let state0: Vec<f32> = (0..hv * 128 * 128)
+                .map(|i| (((i.wrapping_mul(17) % 200) as f32) - 100.0) * 0.002)
+                .collect();
+            let qkv: Vec<f32> = (0..b * conv_dim)
+                .map(|i| (((i.wrapping_mul(31) % 200) as f32) - 100.0) * 0.01)
+                .collect();
+            let z: Vec<f32> = (0..b * z_stride)
+                .map(|i| (((i.wrapping_mul(13) % 200) as f32) - 100.0) * 0.02)
+                .collect();
+            let a_in: Vec<f32> = (0..b * ab_stride)
+                .map(|i| -1.5 + ((i * 7) % 30) as f32 * 0.1)
+                .collect();
+            let b_in: Vec<f32> = (0..b * ab_stride)
+                .map(|i| -1.0 + ((i * 11) % 20) as f32 * 0.1)
+                .collect();
+            let a_log = vec![0x3f80u16; hv];
+            let dt_bias = vec![0x3f00u16; hv];
+            let norm_w = vec![0x3f80u16; 128];
+
+            let d_s_seq = DevBuf::from_slice(&state0, s);
+            let d_s_wy = DevBuf::from_slice(&state0, s);
+            let d_qkv = DevBuf::from_slice(&qkv, s);
+            let d_z = DevBuf::from_slice(&z, s);
+            let d_a = DevBuf::from_slice(&a_in, s);
+            let d_b = DevBuf::from_slice(&b_in, s);
+            let d_alog = DevBuf::from_slice(&a_log, s);
+            let d_dtb = DevBuf::from_slice(&dt_bias, s);
+            let d_nw = DevBuf::from_slice(&norm_w, s);
+            let d_o_seq = DevBuf::<f32>::new(b * hv * 128);
+            let d_o_wy = DevBuf::<f32>::new(b * hv * 128);
+            let d_wy_w = DevBuf::<u16>::new(n_chunks * 64 * hv * 128);
+            let d_wy_u = DevBuf::<f32>::new(n_chunks * 64 * hv * 128);
+            let d_wy_q = DevBuf::<u16>::new(n_chunks * 64 * hv * 128);
+            let d_wy_k = DevBuf::<u16>::new(n_chunks * 64 * hv * 128);
+            let d_wy_qk = DevBuf::<u16>::new(n_chunks * hv * 64 * 64);
+            let d_wy_ge = DevBuf::<f32>::new(n_chunks * hv);
+
+            unsafe {
+                for t in 0..b {
+                    fk_gdn_step(
+                        s,
+                        d_s_seq.ptr(),
+                        std::ptr::null_mut(),
+                        d_qkv.ptr().add(t * conv_dim),
+                        d_z.ptr().add(t * z_stride),
+                        d_a.ptr().add(t * ab_stride),
+                        d_b.ptr().add(t * ab_stride),
+                        d_alog.ptr(),
+                        d_dtb.ptr(),
+                        d_nw.ptr(),
+                        d_o_seq.ptr().add(t * hv * 128),
+                        hk as i32,
+                        hv as i32,
+                        z_stride as i32,
+                        ab_stride as i32,
+                        1,
+                        eps,
+                        1,
+                        gate_is_silu,
+                    );
+                }
+                fk_gdn_wy_prefill(
+                    s,
+                    d_s_wy.ptr(),
+                    d_qkv.ptr(),
+                    d_z.ptr(),
+                    d_a.ptr(),
+                    d_b.ptr(),
+                    d_alog.ptr(),
+                    d_dtb.ptr(),
+                    d_nw.ptr(),
+                    d_o_wy.ptr(),
+                    d_wy_w.ptr(),
+                    d_wy_u.ptr(),
+                    d_wy_q.ptr(),
+                    d_wy_k.ptr(),
+                    d_wy_qk.ptr(),
+                    d_wy_ge.ptr(),
+                    hk as i32,
+                    hv as i32,
+                    z_stride as i32,
+                    ab_stride as i32,
+                    b as i32,
+                    eps,
+                    gate_is_silu,
+                );
+            }
+
+            let mut o_seq = vec![0.0f32; b * hv * 128];
+            let mut o_wy = vec![0.0f32; b * hv * 128];
+            let mut s_seq = vec![0.0f32; hv * 128 * 128];
+            let mut s_wy = vec![0.0f32; hv * 128 * 128];
+            unsafe {
+                d_o_seq.download(&mut o_seq, s);
+                d_o_wy.download(&mut o_wy, s);
+                d_s_seq.download(&mut s_seq, s);
+                d_s_wy.download(&mut s_wy, s);
+            }
+            sync(s);
+
+            let cos = |a: &[f32], b: &[f32]| -> f64 {
+                let mut dot = 0.0f64;
+                let mut na = 0.0f64;
+                let mut nb = 0.0f64;
+                for (&x, &y) in a.iter().zip(b) {
+                    dot += x as f64 * y as f64;
+                    na += x as f64 * x as f64;
+                    nb += y as f64 * y as f64;
+                }
+                dot / (na.sqrt() * nb.sqrt())
+            };
+            let max_o = o_seq
+                .iter()
+                .zip(&o_wy)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let max_s = s_seq
+                .iter()
+                .zip(&s_wy)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let co = cos(&o_seq, &o_wy);
+            let cs = cos(&s_seq, &s_wy);
+            eprintln!(
+                "GDN WY WMMA B={b} silu={gate_is_silu}: max_o={max_o:.5} cos_o={co:.7} | max_s={max_s:.5} cos_s={cs:.7}"
+            );
+            assert!(
+                co > 0.9999 && cs > 0.9999,
+                "GDN WY WMMA diverged at B={b}: cos_o={co} cos_s={cs}"
+            );
+        }
+    }
+    // SAFETY: `s` was synced above and all device allocations using it have dropped.
+    unsafe { stream_destroy(s) };
+}
+
+#[test]
+#[ignore = "requires ROCm GPU"]
+fn gpu_qsa_attn_flash_matches_scalar() {
+    set_device(0);
+    let s = stream_create();
+    {
+        let hq = 8usize;
+        let hkv = 2usize;
+        let kv_group_size = 4usize;
+        let pos0 = 73usize;
+        let b = 53usize;
+        let kv_len = pos0 + b;
+
+        let q_in: Vec<f32> = (0..b * hq * 256)
+            .map(|i| (((i.wrapping_mul(19) % 200) as f32) - 100.0) * 0.015)
+            .collect();
+        let qg_in: Vec<f32> = (0..b * hq * 512)
+            .map(|i| (((i.wrapping_mul(29) % 200) as f32) - 100.0) * 0.01)
+            .collect();
+        let f32_to_f16 = |v: f32| -> u16 {
+            let bits = v.to_bits();
+            let sign = ((bits >> 16) & 0x8000) as u16;
+            let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+            let mant = (bits >> 13) & 0x03ff;
+            if exp <= 0 {
+                sign
+            } else if exp >= 31 {
+                sign | 0x7c00
+            } else {
+                sign | ((exp as u16) << 10) | (mant as u16)
+            }
+        };
+        let kc: Vec<u16> = (0..kv_len * hkv * 256)
+            .map(|i| f32_to_f16((((i.wrapping_mul(37) % 200) as f32) - 100.0) * 0.015))
+            .collect();
+        let vc: Vec<u16> = (0..kv_len * hkv * 256)
+            .map(|i| f32_to_f16((((i.wrapping_mul(43) % 200) as f32) - 100.0) * 0.015))
+            .collect();
+
+        let d_q = DevBuf::from_slice(&q_in, s);
+        let d_qg = DevBuf::from_slice(&qg_in, s);
+        let d_kc = DevBuf::from_slice(&kc, s);
+        let d_vc = DevBuf::from_slice(&vc, s);
+        let d_pos = DevBuf::<i32>::new(1);
+        let d_out_flash = DevBuf::<f32>::new(b * hq * 256);
+        let d_out_ref = DevBuf::<f32>::new(b * hq * 256);
+
+        let pos_start = [pos0 as i32];
+        unsafe {
+            d_pos.upload(&pos_start, s);
+            fk_qsa_attn(
+                s,
+                d_q.ptr(),
+                d_qg.ptr(),
+                d_kc.ptr(),
+                d_vc.ptr(),
+                d_out_flash.ptr(),
+                hq as i32,
+                hkv as i32,
+                0,
+                0,
+                kv_group_size as i32,
+                d_pos.ptr(),
+                b as i32,
+            );
+            // Reference: run B=1 scalar k_fitq_qsa_attn for each token t in 0..b.
+            for t in 0..b {
+                let pt = [(pos0 + t) as i32];
+                d_pos.upload(&pt, s);
+                fk_qsa_attn(
+                    s,
+                    d_q.ptr().add(t * hq * 256),
+                    d_qg.ptr().add(t * hq * 512),
+                    d_kc.ptr(),
+                    d_vc.ptr(),
+                    d_out_ref.ptr().add(t * hq * 256),
+                    hq as i32,
+                    hkv as i32,
+                    0,
+                    0,
+                    kv_group_size as i32,
+                    d_pos.ptr(),
+                    1,
+                );
+                sync(s);
+            }
+        }
+        let mut hf = vec![0.0f32; b * hq * 256];
+        let mut hr = vec![0.0f32; b * hq * 256];
+        unsafe {
+            d_out_flash.download(&mut hf, s);
+            d_out_ref.download(&mut hr, s);
+        }
+        sync(s);
+        let max_diff = hf
+            .iter()
+            .zip(&hr)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!("qsa_attn_flash B={b} pos0={pos0}: max_diff={max_diff:.6}");
+        assert!(
+            max_diff < 5e-3,
+            "qsa_attn_flash diverged: max_diff={max_diff}"
+        );
+    }
+    // SAFETY: `s` was synced above and all device allocations using it have dropped.
+    unsafe { stream_destroy(s) };
+}

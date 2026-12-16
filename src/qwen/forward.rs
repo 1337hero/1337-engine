@@ -241,32 +241,60 @@ impl QwenEngine {
                         r.pos_buf.ptr(),
                         i32::from(commit),
                     );
-                    let snap_ptr = if commit {
-                        std::ptr::null_mut()
+                    if b >= 32 && commit {
+                        hip::fk_gdn_wy_prefill(
+                            r.s,
+                            r.gdn_states[gdn_idx].ptr(),
+                            r.qkv_out.ptr(),
+                            r.qkv_in.ptr().add(conv_dim),
+                            r.ab_buf.ptr(),
+                            r.ab_buf.ptr().add(gdn.hv_local),
+                            gdn.a_log.ptr(),
+                            gdn.dt_bias.ptr(),
+                            gdn.norm_w.ptr(),
+                            r.attn_core.ptr(),
+                            r.gdn_wy_w.ptr(),
+                            r.gdn_wy_u.ptr(),
+                            r.gdn_wy_q.ptr(),
+                            r.gdn_wy_k.ptr(),
+                            r.gdn_wy_qk.ptr(),
+                            r.gdn_wy_g_end.ptr(),
+                            gdn.hk_local as i32,
+                            gdn.hv_local as i32,
+                            qkvz_stride as i32,
+                            ab_stride as i32,
+                            b as i32,
+                            eps,
+                            gate_is_silu,
+                        );
                     } else {
-                        r.verify_gdn_states[gdn_idx].ptr()
-                    };
-                    hip::fk_gdn_step(
-                        r.s,
-                        r.gdn_states[gdn_idx].ptr(),
-                        snap_ptr,
-                        r.qkv_out.ptr(),
-                        r.qkv_in.ptr().add(conv_dim),
-                        r.ab_buf.ptr(),
-                        r.ab_buf.ptr().add(gdn.hv_local),
-                        gdn.a_log.ptr(),
-                        gdn.dt_bias.ptr(),
-                        gdn.norm_w.ptr(),
-                        r.attn_core.ptr(),
-                        gdn.hk_local as i32,
-                        gdn.hv_local as i32,
-                        qkvz_stride as i32,
-                        ab_stride as i32,
-                        b as i32,
-                        eps,
-                        i32::from(commit),
-                        gate_is_silu,
-                    );
+                        let snap_ptr = if commit {
+                            std::ptr::null_mut()
+                        } else {
+                            r.verify_gdn_states[gdn_idx].ptr()
+                        };
+                        hip::fk_gdn_step(
+                            r.s,
+                            r.gdn_states[gdn_idx].ptr(),
+                            snap_ptr,
+                            r.qkv_out.ptr(),
+                            r.qkv_in.ptr().add(conv_dim),
+                            r.ab_buf.ptr(),
+                            r.ab_buf.ptr().add(gdn.hv_local),
+                            gdn.a_log.ptr(),
+                            gdn.dt_bias.ptr(),
+                            gdn.norm_w.ptr(),
+                            r.attn_core.ptr(),
+                            gdn.hk_local as i32,
+                            gdn.hv_local as i32,
+                            qkvz_stride as i32,
+                            ab_stride as i32,
+                            b as i32,
+                            eps,
+                            i32::from(commit),
+                            gate_is_silu,
+                        );
+                    }
                 }
 
                 Self::run_proj(

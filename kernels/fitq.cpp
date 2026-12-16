@@ -978,6 +978,409 @@ __global__ void k_fitq_gdn_step(float * __restrict__ state, float * __restrict__
     }
 }
 
+// Chunked BF16-WMMA WY Gated DeltaNet prefill (chunk = 64, commit = 1, snap_states = null, B >= 32).
+// Kernel 1 (parallel over ALL (head, chunk) blocks): L2-norm Q/K, build L and QK via BF16 WMMA,
+// invert (I + L) in FP32, and compute W = T @ (beta*exp(G)*K) and U = T @ (beta*V) via BF16 WMMA.
+// Grid: (hv, ceil(B/64)), Block: 128 (4 warps). LDS: ~49 KB.
+__global__ void k_fitq_gdn_wy_prep(const float * __restrict__ qkv, const float * __restrict__ a_in,
+                                   const float * __restrict__ b_in, const uint16_t * __restrict__ a_log,
+                                   const uint16_t * __restrict__ dt_bias,
+                                   uint16_t * __restrict__ wy_w, float * __restrict__ wy_u,
+                                   uint16_t * __restrict__ wy_q, uint16_t * __restrict__ wy_k,
+                                   uint16_t * __restrict__ wy_qk, float * __restrict__ wy_g_end,
+                                   int hk, int hv, int ab_stride, int B, float eps) {
+    const int h = blockIdx.x;
+    const int chunk = blockIdx.y;
+    const int c0 = chunk * 64;
+    const int C = (B - c0) < 64 ? (B - c0) : 64;
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    const int hi = lane >> 4, lo = lane & 15;
+    const int kh = h / (hv / hk);
+    const int conv_dim = (2 * hk + hv) * 128;
+    const int n_chunks = (B + 63) >> 6;
+
+    __shared__ uint16_t k_sh[64][128];
+    __shared__ uint16_t q_sh[64][128];
+    __shared__ float l_sh[64][64];
+    __shared__ float row_l[64];
+    __shared__ float g_sh[64];
+    __shared__ float beta_sh[64];
+
+    // 1. Cumulative log-decay G[0..C] <= 0 and beta[0..C].
+    if (tid == 0) {
+        const float neg_exp_a = -expf(bf16_to_f32(a_log[h]));
+        const float dtb = bf16_to_f32(dt_bias[h]);
+        float g_acc = 0.0f;
+        for (int t = 0; t < C; t++) {
+            const int b = c0 + t;
+            const float ax = a_in[(int64_t) b * ab_stride + h] + dtb;
+            const float sp = ax > 20.0f ? ax : log1pf(expf(ax));
+            g_acc += neg_exp_a * sp;
+            g_sh[t] = g_acc;
+            beta_sh[t] = sigmoid_f(b_in[(int64_t) b * ab_stride + h]);
+        }
+        for (int t = C; t < 64; t++) {
+            g_sh[t] = g_acc;
+            beta_sh[t] = 0.0f;
+        }
+        wy_g_end[(int64_t) chunk * hv + h] = g_acc;
+    }
+    __syncthreads();
+
+    const float g_last = g_sh[C - 1];
+    uint16_t * wy_q_base = wy_q + ((int64_t) chunk * hv + h) * (64 * 128);
+    uint16_t * wy_k_base = wy_k + ((int64_t) chunk * hv + h) * (64 * 128);
+    uint16_t * wy_w_base = wy_w + ((int64_t) chunk * hv + h) * (64 * 128);
+    float * wy_u_base = wy_u + ((int64_t) chunk * hv + h) * (64 * 128);
+    uint16_t * wy_qk_base = wy_qk + ((int64_t) chunk * hv + h) * (64 * 64);
+    (void) n_chunks;
+
+    // 2. Load & L2-normalize Q (scaled by 1/sqrt(128)) and K; write pre-decayed wy_q & wy_k.
+    for (int t = wid; t < 64; t += 4) {
+        if (t < C) {
+            const float * qkv_b = qkv + (int64_t) (c0 + t) * conv_dim;
+            float qv[4], kv[4];
+            float qsq = 0.0f, ksq = 0.0f;
+            #pragma unroll
+            for (int s = 0; s < 4; s++) {
+                const int d = lane + s * 32;
+                qv[s] = qkv_b[kh * 128 + d];
+                kv[s] = qkv_b[(hk + kh) * 128 + d];
+                qsq += qv[s] * qv[s];
+                ksq += kv[s] * kv[s];
+            }
+            const float qinv = rsqrtf(fsum_wave(qsq) + eps) * rsqrtf(128.0f);
+            const float kinv = rsqrtf(fsum_wave(ksq) + eps);
+            const float eq = expf(g_sh[t]);
+            const float ek = expf(g_last - g_sh[t]);
+            #pragma unroll
+            for (int s = 0; s < 4; s++) {
+                const int d = lane + s * 32;
+                const float qn = qv[s] * qinv;
+                const float kn = kv[s] * kinv;
+                __bf16 qb = (__bf16) qn;
+                __bf16 kb = (__bf16) kn;
+                __bf16 qeb = (__bf16) (qn * eq);
+                __bf16 keb = (__bf16) (kn * ek);
+                memcpy(&q_sh[t][d], &qb, 2);
+                memcpy(&k_sh[t][d], &kb, 2);
+                memcpy(&wy_q_base[t * 128 + d], &qeb, 2);
+                memcpy(&wy_k_base[t * 128 + d], &keb, 2);
+            }
+        } else {
+            #pragma unroll
+            for (int s = 0; s < 4; s++) {
+                const int d = lane + s * 32;
+                q_sh[t][d] = 0;
+                k_sh[t][d] = 0;
+                wy_q_base[t * 128 + d] = 0;
+                wy_k_base[t * 128 + d] = 0;
+            }
+        }
+    }
+    __syncthreads();
+
+    // 3. Build L (strictly lower-tri beta*exp(Gi-Gj)*(K@K^T)) and wy_qk (lower-tri exp(Gi-Gj)*(Q@K^T)).
+    for (int tile_idx = wid; tile_idx < 16; tile_idx += 4) {
+        const int tm = tile_idx >> 2;
+        const int tn = tile_idx & 3;
+        if (tm < tn) {
+            #pragma unroll
+            for (int e = 0; e < 8; e++) {
+                const int i = tm * 16 + hi * 8 + e;
+                const int j = tn * 16 + lo;
+                l_sh[i][j] = 0.0f;
+                wy_qk_base[i * 64 + j] = 0;
+            }
+            continue;
+        }
+        v8f ak = {0, 0, 0, 0, 0, 0, 0, 0};
+        v8f aq = {0, 0, 0, 0, 0, 0, 0, 0};
+        #pragma unroll
+        for (int ks = 0; ks < 128; ks += 16) {
+            v8bf16 vk_m, vq_m, vk_n;
+            memcpy(&vk_m, &k_sh[tm * 16 + lo][ks + hi * 8], 16);
+            memcpy(&vq_m, &q_sh[tm * 16 + lo][ks + hi * 8], 16);
+            memcpy(&vk_n, &k_sh[tn * 16 + lo][ks + hi * 8], 16);
+            ak = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(vk_m, vk_n, ak);
+            aq = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(vq_m, vk_n, aq);
+        }
+        const int j = tn * 16 + lo;
+        const float gj = g_sh[j];
+        #pragma unroll
+        for (int e = 0; e < 8; e++) {
+            const int i = tm * 16 + hi * 8 + e;
+            if (i < C && j < C && i >= j) {
+                const float gd = expf(g_sh[i] - gj);
+                l_sh[i][j] = (i > j) ? (beta_sh[i] * gd * ak[e]) : 0.0f;
+                __bf16 qkb = (__bf16) (gd * aq[e]);
+                memcpy(&wy_qk_base[i * 64 + j], &qkb, 2);
+            } else {
+                l_sh[i][j] = 0.0f;
+                wy_qk_base[i * 64 + j] = 0;
+            }
+        }
+    }
+    __syncthreads();
+
+    // 4. Exact FP32 unit lower-triangular inversion T = (I + L)^{-1} in-place in l_sh.
+    if (tid < 64) l_sh[tid][tid] = 1.0f;
+    __syncthreads();
+    for (int i = 1; i < C; i++) {
+        if (tid < i) row_l[tid] = l_sh[i][tid];
+        __syncthreads();
+        if (tid < i) {
+            float acc = -row_l[tid];
+            for (int m = tid + 1; m < i; m++) acc -= row_l[m] * l_sh[m][tid];
+            l_sh[i][tid] = acc;
+        }
+        __syncthreads();
+    }
+
+    // 5. Prepare K_scaled = beta*exp(G)*K (in k_sh) and V_scaled = beta*V (in q_sh).
+    for (int t = wid; t < 64; t += 4) {
+        if (t < C) {
+            const float * v_row = qkv + (int64_t) (c0 + t) * conv_dim + (2 * hk + h) * 128;
+            const float b_t = beta_sh[t];
+            const float bk_t = b_t * expf(g_sh[t]);
+            #pragma unroll
+            for (int s = 0; s < 4; s++) {
+                const int d = lane + s * 32;
+                __bf16 ksb = (__bf16) (bf16_to_f32(k_sh[t][d]) * bk_t);
+                __bf16 vsb = (__bf16) (v_row[d] * b_t);
+                memcpy(&k_sh[t][d], &ksb, 2);
+                memcpy(&q_sh[t][d], &vsb, 2);
+            }
+        } else {
+            #pragma unroll
+            for (int s = 0; s < 4; s++) {
+                const int d = lane + s * 32;
+                k_sh[t][d] = 0;
+                q_sh[t][d] = 0;
+            }
+        }
+    }
+    __syncthreads();
+
+    // Pack T from l_sh (FP32) into t_sh (BF16) overlaid on l_sh's first 8 KB.
+    uint16_t (*t_sh)[64] = reinterpret_cast<uint16_t (*)[64]>(l_sh);
+    for (int idx = tid; idx < 64 * 64; idx += 128) {
+        const int r = idx >> 6, c = idx & 63;
+        __bf16 tb = (__bf16) l_sh[r][c];
+        // Wait: writing 16-bit into index < r*64+c while reading 32-bit at idx requires a barrier
+        // or writing in-order? Store into second half first, then no overlap!
+        row_l[0] = 0.0f; // unused guard
+        (void) tb;
+    }
+    // Safe non-overlapping pack: copy l_sh[0..64, 0..64] -> t_sh in 4 passes of 16 rows using registers!
+    __bf16 t_reg[32];
+    #pragma unroll
+    for (int p = 0; p < 32; p++) {
+        const int idx = p * 128 + tid;
+        t_reg[p] = (__bf16) l_sh[idx >> 6][idx & 63];
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int p = 0; p < 32; p++) {
+        const int idx = p * 128 + tid;
+        memcpy(&t_sh[idx >> 6][idx & 63], &t_reg[p], 2);
+    }
+    __syncthreads();
+
+    // 6. Compute W = T @ K_scaled ([64, 128] bf16) and U = T @ V_scaled ([64, 128] fp32) via WMMA.
+    for (int tile_idx = wid; tile_idx < 32; tile_idx += 4) {
+        const int tm = tile_idx >> 3;
+        const int tn = tile_idx & 7;
+        v8f aw = {0, 0, 0, 0, 0, 0, 0, 0};
+        v8f au = {0, 0, 0, 0, 0, 0, 0, 0};
+        const int d = tn * 16 + lo;
+        #pragma unroll
+        for (int ks = 0; ks < 64; ks += 16) {
+            v8bf16 vt, vk, vv;
+            uint16_t tk[8], tv[8];
+            memcpy(&vt, &t_sh[tm * 16 + lo][ks + hi * 8], 16);
+            #pragma unroll
+            for (int e = 0; e < 8; e++) {
+                tk[e] = k_sh[ks + hi * 8 + e][d];
+                tv[e] = q_sh[ks + hi * 8 + e][d];
+            }
+            memcpy(&vk, tk, 16);
+            memcpy(&vv, tv, 16);
+            aw = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(vt, vk, aw);
+            au = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(vt, vv, au);
+        }
+        #pragma unroll
+        for (int e = 0; e < 8; e++) {
+            const int i = tm * 16 + hi * 8 + e;
+            __bf16 wb = (__bf16) aw[e];
+            memcpy(&wy_w_base[i * 128 + d], &wb, 2);
+            wy_u_base[i * 128 + d] = au[e];
+        }
+    }
+}
+
+// Kernel 2: Chunk-sequential (4 iters for B=256) BF16-WMMA state scan + inter/intra output.
+// Grid: (hv, 4), Block: 128 (4 warps). Each block owns 32 state columns [col0..col0+31] in FP32.
+__global__ void k_fitq_gdn_wy_scan(float * __restrict__ state, const uint16_t * __restrict__ wy_w,
+                                   const float * __restrict__ wy_u, const uint16_t * __restrict__ wy_q,
+                                   const uint16_t * __restrict__ wy_k, const uint16_t * __restrict__ wy_qk,
+                                   const float * __restrict__ wy_g_end, float * __restrict__ out,
+                                   int hv, int B) {
+    const int h = blockIdx.x;
+    const int col0 = blockIdx.y * 32;
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    const int hi = lane >> 4, lo = lane & 15;
+    const int n_chunks = (B + 63) >> 6;
+
+    __shared__ float s_sh[128][32];       // 16 KB (FP32 state slice)
+    __shared__ uint16_t s_bf16[128][32];  // 8 KB
+    __shared__ uint16_t vnew_bf16[64][32];// 4 KB
+    __shared__ uint16_t a_sh[64][128];    // 16 KB (reused for W, Q, K)
+    __shared__ uint16_t qk_sh[64][64];    // 8 KB
+    // Total LDS = 52 KB <= 64 KB.
+
+    float * s_head = state + (int64_t) h * 16384;
+    for (int idx = tid; idx < 128 * 32; idx += 128) {
+        const int r = idx >> 5, d = idx & 31;
+        s_sh[r][d] = s_head[r * 128 + col0 + d];
+    }
+    __syncthreads();
+
+    for (int chunk = 0; chunk < n_chunks; chunk++) {
+        const int c0 = chunk * 64;
+        const int C = (B - c0) < 64 ? (B - c0) : 64;
+        const uint16_t * wy_w_base = wy_w + ((int64_t) chunk * hv + h) * (64 * 128);
+        const float * wy_u_base = wy_u + ((int64_t) chunk * hv + h) * (64 * 128);
+        const uint16_t * wy_q_base = wy_q + ((int64_t) chunk * hv + h) * (64 * 128);
+        const uint16_t * wy_k_base = wy_k + ((int64_t) chunk * hv + h) * (64 * 128);
+        const uint16_t * wy_qk_base = wy_qk + ((int64_t) chunk * hv + h) * (64 * 64);
+
+        // 1. Cast FP32 s_sh -> s_bf16 and load W_c into a_sh + qk into qk_sh.
+        for (int idx = tid; idx < 128 * 32; idx += 128) {
+            const int r = idx >> 5, d = idx & 31;
+            __bf16 sb = (__bf16) s_sh[r][d];
+            memcpy(&s_bf16[r][d], &sb, 2);
+        }
+        for (int idx = tid; idx < (64 * 128) / 8; idx += 128) {
+            const int r = idx >> 4, c = (idx & 15) << 3;
+            *(uint4 *) &a_sh[r][c] = *(const uint4 *) &wy_w_base[r * 128 + c];
+        }
+        for (int idx = tid; idx < (64 * 64) / 8; idx += 128) {
+            const int r = idx >> 3, c = (idx & 7) << 3;
+            *(uint4 *) &qk_sh[r][c] = *(const uint4 *) &wy_qk_base[r * 64 + c];
+        }
+        __syncthreads();
+
+        // 2. Vnew = U_c - W_c @ S -> vnew_bf16[64][32].
+        for (int tile_idx = wid; tile_idx < 8; tile_idx += 4) {
+            const int tm = tile_idx >> 1;
+            const int tn = tile_idx & 1;
+            const int d = tn * 16 + lo;
+            v8f acc = {0, 0, 0, 0, 0, 0, 0, 0};
+            #pragma unroll
+            for (int ks = 0; ks < 128; ks += 16) {
+                v8bf16 va, vb;
+                uint16_t tb[8];
+                memcpy(&va, &a_sh[tm * 16 + lo][ks + hi * 8], 16);
+                #pragma unroll
+                for (int e = 0; e < 8; e++) tb[e] = s_bf16[ks + hi * 8 + e][d];
+                memcpy(&vb, tb, 16);
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(va, vb, acc);
+            }
+            #pragma unroll
+            for (int e = 0; e < 8; e++) {
+                const int i = tm * 16 + hi * 8 + e;
+                const float vn = (i < C) ? (wy_u_base[i * 128 + col0 + d] - acc[e]) : 0.0f;
+                __bf16 vnb = (__bf16) vn;
+                memcpy(&vnew_bf16[i][d], &vnb, 2);
+            }
+        }
+        __syncthreads();
+
+        // 3. Load pre-decayed Q_c into a_sh, compute O = Q_c @ S + QK @ Vnew.
+        for (int idx = tid; idx < (64 * 128) / 8; idx += 128) {
+            const int r = idx >> 4, c = (idx & 15) << 3;
+            *(uint4 *) &a_sh[r][c] = *(const uint4 *) &wy_q_base[r * 128 + c];
+        }
+        __syncthreads();
+
+        for (int tile_idx = wid; tile_idx < 8; tile_idx += 4) {
+            const int tm = tile_idx >> 1;
+            const int tn = tile_idx & 1;
+            const int d = tn * 16 + lo;
+            v8f acc = {0, 0, 0, 0, 0, 0, 0, 0};
+            #pragma unroll
+            for (int ks = 0; ks < 128; ks += 16) {
+                v8bf16 va, vb;
+                uint16_t tb[8];
+                memcpy(&va, &a_sh[tm * 16 + lo][ks + hi * 8], 16);
+                #pragma unroll
+                for (int e = 0; e < 8; e++) tb[e] = s_bf16[ks + hi * 8 + e][d];
+                memcpy(&vb, tb, 16);
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(va, vb, acc);
+            }
+            #pragma unroll
+            for (int ks = 0; ks < 64; ks += 16) {
+                v8bf16 va, vb;
+                uint16_t tb[8];
+                memcpy(&va, &qk_sh[tm * 16 + lo][ks + hi * 8], 16);
+                #pragma unroll
+                for (int e = 0; e < 8; e++) tb[e] = vnew_bf16[ks + hi * 8 + e][d];
+                memcpy(&vb, tb, 16);
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(va, vb, acc);
+            }
+            #pragma unroll
+            for (int e = 0; e < 8; e++) {
+                const int i = tm * 16 + hi * 8 + e;
+                if (i < C) {
+                    out[(int64_t) (c0 + i) * hv * 128 + h * 128 + col0 + d] = acc[e];
+                }
+            }
+        }
+        __syncthreads();
+
+        // 4. Load pre-decayed K_c into a_sh, update FP32 S = exp(G_end)*S + K_c^T @ Vnew.
+        for (int idx = tid; idx < (64 * 128) / 8; idx += 128) {
+            const int r = idx >> 4, c = (idx & 15) << 3;
+            *(uint4 *) &a_sh[r][c] = *(const uint4 *) &wy_k_base[r * 128 + c];
+        }
+        __syncthreads();
+
+        const float g_end = expf(wy_g_end[(int64_t) chunk * hv + h]);
+        for (int tile_idx = wid; tile_idx < 16; tile_idx += 4) {
+            const int tm = tile_idx >> 1;
+            const int tn = tile_idx & 1;
+            const int r_lo = tm * 16 + lo;
+            const int d = tn * 16 + lo;
+            v8f acc = {0, 0, 0, 0, 0, 0, 0, 0};
+            #pragma unroll
+            for (int ks = 0; ks < 64; ks += 16) {
+                v8bf16 va, vb;
+                uint16_t ta[8], tb[8];
+                #pragma unroll
+                for (int e = 0; e < 8; e++) {
+                    ta[e] = a_sh[ks + hi * 8 + e][r_lo];
+                    tb[e] = vnew_bf16[ks + hi * 8 + e][d];
+                }
+                memcpy(&va, ta, 16);
+                memcpy(&vb, tb, 16);
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(va, vb, acc);
+            }
+            #pragma unroll
+            for (int e = 0; e < 8; e++) {
+                const int r = tm * 16 + hi * 8 + e;
+                s_sh[r][d] = s_sh[r][d] * g_end + acc[e];
+            }
+        }
+        __syncthreads();
+    }
+
+    for (int idx = tid; idx < 128 * 32; idx += 128) {
+        const int r = idx >> 5, d = idx & 31;
+        s_head[r * 128 + col0 + d] = s_sh[r][d];
+    }
+}
+
 // Column-split Gated DeltaNet recurrence for prefill (commit=1, snap_states=null, B>=8).
 // Splits each head's 128 independent state columns across 4 blocks of 32 columns -> Grid (hv, 4),
 // saturating all 64 R9700 CUs with 32 floats/thread (~56 VGPR) and 1.5 KB LDS.
@@ -1213,6 +1616,181 @@ __global__ void k_fitq_qsa_attn(const float * __restrict__ q_in, const float * _
                   a6 * inv_l * sigmoid_f(g1.z), a7 * inv_l * sigmoid_f(g1.w) };
     *(float4 *) (out + (int64_t) b * hq * 256 + h * 256 + d0) = o0;
     *(float4 *) (out + (int64_t) b * hq * 256 + h * 256 + d0 + 4) = o1;
+}
+
+// FlashAttention-2 FP16-WMMA dense causal GQA prefill for head_dim = 256 (B >= 16).
+// Tiles Br = 16 queries x Bc = 32 KV steps in 29 KB LDS; 4 warps/block (128 threads).
+// Exact match to k_fitq_qsa_attn (including sigmoid output gate); works for both QSA (pos <= budget)
+// and DenseGqa (all contexts). Grid: (hq, ceil(B/16)), Block: 128.
+__global__ void k_fitq_qsa_attn_flash(const float * __restrict__ q_in, const float * __restrict__ qg_in,
+                                      const _Float16 * __restrict__ kc, const _Float16 * __restrict__ vc,
+                                      float * __restrict__ out, int hq, int hkv, int q_head_start,
+                                      int kv_head_start, int kv_group_size,
+                                      const int32_t * __restrict__ pos0_ptr, int B) {
+    const int pos0 = *pos0_ptr;
+    const int h = blockIdx.x;
+    const int b0 = (int) blockIdx.y * 16;
+    const int nb = (B - b0) < 16 ? (B - b0) : 16;
+    if (nb <= 0) return;
+    const int kh = (q_head_start + h) / kv_group_size - kv_head_start;
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    const int hi = lane >> 4, lo = lane & 15;
+
+    __shared__ _Float16 q_sh[16][256];      // 8 KB
+    __shared__ _Float16 kv_sh[32][256];     // 16 KB (reused for K then V)
+    __shared__ float s_part[2][16][32];     // 4 KB (split-K partial Q@K^T)
+    __shared__ _Float16 p_sh[16][32];       // 1 KB
+    __shared__ float m_sh[16], l_sh[16], alpha_sh[16];
+
+    // 1. Load Q[b0..b0+nb, h, 0..256] scaled by 1/16 into q_sh as fp16.
+    const float sc = 1.0f / 16.0f;
+    for (int idx = tid; idx < (16 * 256) / 4; idx += 128) {
+        const int r = idx >> 6;
+        const int d = (idx & 63) << 2;
+        if (r < nb) {
+            const float4 qv = *(const float4 *) (q_in + (int64_t) (b0 + r) * hq * 256 + h * 256 + d);
+            q_sh[r][d + 0] = (_Float16) (qv.x * sc);
+            q_sh[r][d + 1] = (_Float16) (qv.y * sc);
+            q_sh[r][d + 2] = (_Float16) (qv.z * sc);
+            q_sh[r][d + 3] = (_Float16) (qv.w * sc);
+        } else {
+            q_sh[r][d + 0] = (_Float16) 0.0f;
+            q_sh[r][d + 1] = (_Float16) 0.0f;
+            q_sh[r][d + 2] = (_Float16) 0.0f;
+            q_sh[r][d + 3] = (_Float16) 0.0f;
+        }
+    }
+    if (tid < 16) {
+        m_sh[tid] = -1e30f;
+        l_sh[tid] = 0.0f;
+        alpha_sh[tid] = 1.0f;
+    }
+    __syncthreads();
+
+    v8f o_acc[4];
+    #pragma unroll
+    for (int dt = 0; dt < 4; dt++) o_acc[dt] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    const int kv_end = pos0 + b0 + nb;
+    const int64_t kv_stride = (int64_t) hkv * 256;
+    const _Float16 * k_head = kc + (int64_t) kh * 256;
+    const _Float16 * v_head = vc + (int64_t) kh * 256;
+
+    for (int kv0 = 0; kv0 < kv_end; kv0 += 32) {
+        const int nk = (kv_end - kv0) < 32 ? (kv_end - kv0) : 32;
+
+        // A. Load K[kv0..kv0+nk, 0..256] into kv_sh (coalesced uint4 = 8 fp16s/load).
+        for (int idx = tid; idx < (32 * 256) / 8; idx += 128) {
+            const int r = idx >> 5;
+            const int d = (idx & 31) << 3;
+            if (r < nk) {
+                *(uint4 *) &kv_sh[r][d] = *(const uint4 *) (k_head + (int64_t) (kv0 + r) * kv_stride + d);
+            } else {
+                *(uint4 *) &kv_sh[r][d] = make_uint4(0, 0, 0, 0);
+            }
+        }
+        __syncthreads();
+
+        // B. Q[16, 256] @ K[32, 256]^T -> s_part[k_half][16][32].
+        // wid 0,1 compute kt=0 (cols 0..15) split across K=0..127 and K=128..255;
+        // wid 2,3 compute kt=1 (cols 16..31) split across K=0..127 and K=128..255.
+        const int kt = wid >> 1;
+        const int khalf = wid & 1;
+        v8f sc_acc = {0, 0, 0, 0, 0, 0, 0, 0};
+        #pragma unroll
+        for (int ks = khalf * 128; ks < (khalf + 1) * 128; ks += 16) {
+            v8h vq, vk;
+            memcpy(&vq, &q_sh[lo][ks + hi * 8], 16);
+            memcpy(&vk, &kv_sh[kt * 16 + lo][ks + hi * 8], 16);
+            sc_acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vq, vk, sc_acc);
+        }
+        const int k_col = kt * 16 + lo;
+        #pragma unroll
+        for (int e = 0; e < 8; e++) {
+            s_part[khalf][hi * 8 + e][k_col] = sc_acc[e];
+        }
+        __syncthreads();
+
+        // C. Online softmax: each warp handles 4 query rows; 32 lanes cover all 32 KV cols in 1 wave!
+        for (int rr = 0; rr < 4; rr++) {
+            const int r = wid * 4 + rr;
+            if (r < nb) {
+                const int kpos = kv0 + lane;
+                const bool valid = kpos <= (pos0 + b0 + r);
+                const float score = valid ? (s_part[0][r][lane] + s_part[1][r][lane]) : -1e30f;
+                const float m_tile = fmax_wave(score);
+                const float m_old = m_sh[r];
+                const float m_new = fmaxf(m_old, m_tile);
+                const float al = expf(m_old - m_new);
+                const float pv = valid ? expf(score - m_new) : 0.0f;
+                const float l_tile = fsum_wave(pv);
+                p_sh[r][lane] = (_Float16) pv;
+                if (lane == 0) {
+                    alpha_sh[r] = al;
+                    l_sh[r] = l_sh[r] * al + l_tile;
+                    m_sh[r] = m_new;
+                }
+            } else {
+                p_sh[r][lane] = (_Float16) 0.0f;
+            }
+        }
+        __syncthreads();
+
+        // D. Load V[kv0..kv0+nk, 0..256] into kv_sh (coalesced uint4).
+        for (int idx = tid; idx < (32 * 256) / 8; idx += 128) {
+            const int r = idx >> 5;
+            const int d = (idx & 31) << 3;
+            if (r < nk) {
+                *(uint4 *) &kv_sh[r][d] = *(const uint4 *) (v_head + (int64_t) (kv0 + r) * kv_stride + d);
+            } else {
+                *(uint4 *) &kv_sh[r][d] = make_uint4(0, 0, 0, 0);
+            }
+        }
+        __syncthreads();
+
+        // E. Rescale o_acc and accumulate O^T = V^T[256, 32] @ P^T[32, 16] via FP16 WMMA.
+        const float al = alpha_sh[lo];
+        #pragma unroll
+        for (int dt = 0; dt < 4; dt++) {
+            #pragma unroll
+            for (int e = 0; e < 8; e++) o_acc[dt][e] *= al;
+            const int d_col = (wid * 4 + dt) * 16 + lo;
+            #pragma unroll
+            for (int ks = 0; ks < 32; ks += 16) {
+                v8h vv, vp;
+                _Float16 tv[8];
+                #pragma unroll
+                for (int e = 0; e < 8; e++) tv[e] = kv_sh[ks + hi * 8 + e][d_col];
+                memcpy(&vv, tv, 16);
+                memcpy(&vp, &p_sh[lo][ks + hi * 8], 16);
+                o_acc[dt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(vv, vp, o_acc[dt]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // Epilogue: normalize by 1/l[lo], apply sigmoid output gate, write coalesced.
+    if (lo < nb) {
+        const float inv_l = 1.0f / l_sh[lo];
+        const float * gbase = qg_in + (int64_t) (b0 + lo) * hq * 512 + h * 512 + 256;
+        float * obase = out + (int64_t) (b0 + lo) * hq * 256 + h * 256;
+        #pragma unroll
+        for (int dt = 0; dt < 4; dt++) {
+            const int d0 = (wid * 4 + dt) * 16 + hi * 8;
+            const float4 g0 = *(const float4 *) (gbase + d0);
+            const float4 g1 = *(const float4 *) (gbase + d0 + 4);
+            float4 o0 = {
+                o_acc[dt][0] * inv_l * sigmoid_f(g0.x), o_acc[dt][1] * inv_l * sigmoid_f(g0.y),
+                o_acc[dt][2] * inv_l * sigmoid_f(g0.z), o_acc[dt][3] * inv_l * sigmoid_f(g0.w),
+            };
+            float4 o1 = {
+                o_acc[dt][4] * inv_l * sigmoid_f(g1.x), o_acc[dt][5] * inv_l * sigmoid_f(g1.y),
+                o_acc[dt][6] * inv_l * sigmoid_f(g1.z), o_acc[dt][7] * inv_l * sigmoid_f(g1.w),
+            };
+            *(float4 *) (obase + d0) = o0;
+            *(float4 *) (obase + d0 + 4) = o1;
+        }
+    }
 }
 
 // ===================== Qwen4 QSA sparse indexer =====================
@@ -1819,20 +2397,26 @@ __global__ void k_fitq_hc_norm_quant_inject(const float * __restrict__ x,
             const int blk = a * 32 + bi;
             const int64_t cell = (int64_t) blk * xs + b;
             xq[cell * 32 + lane] = qs;
-            const float qsum = fsum_wave((float) qs);
-            if (lane == 0) {
+            if (xtot) {
+                const float qsum = fsum_wave((float) qs);
+                if (lane == 0) {
+                    xd[cell] = d;
+                    local_sum += d * qsum;
+                }
+            } else if (lane == 0) {
                 xd[cell] = d;
-                local_sum += d * qsum;
             }
         }
     }
-    local_sum = fsum_wave(local_sum);
-    if (lane == 0) sh_red[wid] = local_sum;
-    __syncthreads();
-    if (t == 0) {
-        float tot = 0.0f;
-        for (int w = 0; w < 8; w++) tot += sh_red[w];
-        xtot[b] = tot;
+    if (xtot) {
+        local_sum = fsum_wave(local_sum);
+        if (lane == 0) sh_red[wid] = local_sum;
+        __syncthreads();
+        if (t == 0) {
+            float tot = 0.0f;
+            for (int w = 0; w < 8; w++) tot += sh_red[w];
+            xtot[b] = tot;
+        }
     }
 }
 
@@ -3922,6 +4506,23 @@ void fk_gdn_conv(hipStream_t s, const float * qkv_in, const uint16_t * conv_w, f
                        qkv_in, conv_w, conv_state, qkv_out, conv_dim, in_stride, B, state_pos_ptr, commit);
 }
 
+void fk_gdn_wy_prefill(hipStream_t s, float * state, const float * qkv, const float * z,
+                       const float * a_in, const float * b_in, const uint16_t * a_log,
+                       const uint16_t * dt_bias, const uint16_t * norm_w, float * out,
+                       uint16_t * wy_w, float * wy_u, uint16_t * wy_q, uint16_t * wy_k,
+                       uint16_t * wy_qk, float * wy_g_end,
+                       int hk, int hv, int z_stride, int ab_stride,
+                       int B, float eps, int gate_is_silu) {
+    const uint32_t n_chunks = (uint32_t) ((B + 63) / 64);
+    hipLaunchKernelGGL(k_fitq_gdn_wy_prep, dim3((uint32_t) hv, n_chunks), dim3(128), 0, s,
+                       qkv, a_in, b_in, a_log, dt_bias, wy_w, wy_u, wy_q, wy_k, wy_qk, wy_g_end,
+                       hk, hv, ab_stride, B, eps);
+    hipLaunchKernelGGL(k_fitq_gdn_wy_scan, dim3((uint32_t) hv, 4), dim3(128), 0, s,
+                       state, wy_w, wy_u, wy_q, wy_k, wy_qk, wy_g_end, out, hv, B);
+    hipLaunchKernelGGL(k_fitq_gdn_norm_gate, dim3((uint32_t) hv, (uint32_t) B), dim3(32), 0, s,
+                       out, z, norm_w, hv, z_stride, eps, gate_is_silu);
+}
+
 void fk_gdn_step(hipStream_t s, float * state, float * snap_states, const float * qkv, const float * z,
                  const float * a_in, const float * b_in, const uint16_t * a_log, const uint16_t * dt_bias,
                  const uint16_t * norm_w, float * out, int hk, int hv, int z_stride, int ab_stride,
@@ -4041,6 +4642,13 @@ void fk_qsa_prep(hipStream_t s, const float * qg_in, const float * k_in, const f
 void fk_qsa_attn(hipStream_t s, const float * q_in, const float * qg_in, const void * kc, const void * vc,
                  float * out, int hq, int hkv, int q_head_start, int kv_head_start, int kv_group_size,
                  const int32_t * pos0_ptr, int B) {
+    if (B >= 32) {
+        hipLaunchKernelGGL(k_fitq_qsa_attn_flash,
+                           dim3((uint32_t) hq, (uint32_t) ((B + 15) / 16)), dim3(128), 0, s,
+                           q_in, qg_in, (const _Float16 *) kc, (const _Float16 *) vc, out, hq, hkv,
+                           q_head_start, kv_head_start, kv_group_size, pos0_ptr, B);
+        return;
+    }
     hipLaunchKernelGGL(k_fitq_qsa_attn, dim3((uint32_t) hq, (uint32_t) B), dim3(32), 0, s,
                        q_in, qg_in, (const _Float16 *) kc, (const _Float16 *) vc, out, hq, hkv,
                        q_head_start, kv_head_start, kv_group_size, pos0_ptr);
