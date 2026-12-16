@@ -489,6 +489,23 @@ fn bench_prefill(eng: &mut qwen::engine::QwenEngine, seed: &[u32], n_tokens: usi
     );
 }
 
+fn bench_prefill_chunk(eng: &mut qwen::engine::QwenEngine, seed: &[u32]) {
+    let ids = prefill_prompt(seed, qwen::engine::MAX_BATCH);
+    match eng.profile_chunk(&ids) {
+        Ok(rows) => {
+            let tot: f64 = rows.iter().map(|(_, v)| v).sum();
+            println!(
+                "\n=== Profile prefill chunk ({} tok, sum={tot:.2} ms) ===",
+                ids.len()
+            );
+            for (k, v) in &rows {
+                println!("  {k:22}: {v:6.2} ms ({:5.1}%)", 100.0 * v / tot);
+            }
+        }
+        Err(e) => eprintln!("prefill chunk profile skipped: {e}"),
+    }
+}
+
 fn bench_cmd(dir: &Path, args: &[String]) -> ExitCode {
     let prefill_tokens = match parse_prefill_tokens(args) {
         Ok(n) => n,
@@ -559,6 +576,7 @@ fn bench_cmd(dir: &Path, args: &[String]) -> ExitCode {
         Err(e) => eprintln!("microbench skipped: {e}"),
     }
     bench_prefill(&mut eng, &prompt, prefill_tokens);
+    bench_prefill_chunk(&mut eng, &prompt);
     ExitCode::SUCCESS
 }
 
