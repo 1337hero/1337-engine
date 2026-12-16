@@ -5102,9 +5102,9 @@ void fk_plain8_sdot4(hipStream_t s, const uint8_t * u8_w, const void * s_row,
     if (B == 1) {
         hipLaunchKernelGGL((k_fitq_plain8_sdot4<1>), dim3((uint32_t) ((M + 3) / 4), 1), dim3(128), 0, s,
                            u8_w, (const _Float16 *) s_row, xq, xd, xs, y, M, K, B, y_stride);
-    } else if (B < 16) {
-        hipLaunchKernelGGL((k_fitq_plain8_sdot4<8>),
-                           dim3((uint32_t) ((M + 3) / 4), (uint32_t) ((B + 7) / 8)), dim3(128), 0, s,
+    } else if (B <= 16) {
+        hipLaunchKernelGGL((k_fitq_plain8_sdot4<4>),
+                           dim3((uint32_t) ((M + 3) / 4), (uint32_t) ((B + 3) / 4)), dim3(128), 0, s,
                            u8_w, (const _Float16 *) s_row, xq, xd, xs, y, M, K, B, y_stride);
     } else {
         hipLaunchKernelGGL((k_fitq_plain8_sdot4<16>),
