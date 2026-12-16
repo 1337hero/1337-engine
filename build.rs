@@ -8,7 +8,8 @@ const HOT_KERNELS: &[(&str, &str, u32)] = &[
     ("moe_down_pairs", "k_fitq_moe_pairs_k256", 96),
     ("moe_gu_grouped", "k_fitq_moe_groupedILi4", 96),
     ("moe_gu_pairs", "k_fitq_moe_pairsILi", 96),
-    ("plain8_tiled", "k_fitq_plain8_tiled", 96),
+    ("plain8_tiled", "k_fitq_plain8_tiledILi8", 96),
+    ("plain8_tiled_m64", "k_fitq_plain8_tiled_m64", 96),
 ];
 
 #[derive(Default)]

@@ -18,7 +18,7 @@ const HOST_MALLOC_PORTABLE: u32 = 0x1;
 const HOST_MALLOC_MAPPED: u32 = 0x2;
 const HIP_ERROR_PEER_ACCESS_ALREADY_ENABLED: c_int = 704;
 
-pub const P2P_MAX_BLOCKS: usize = 256;
+pub const P2P_MAX_BLOCKS: usize = 1024;
 pub const P2P_CHUNK_ELEMS: usize = P2P_MAX_BLOCKS * 32 * 4;
 pub const P2P_DEFAULT_SPIN: i32 = 80_000_000;
 
@@ -59,8 +59,10 @@ unsafe extern "C" {
     fn hipStreamDestroy(s: Stream) -> c_int;
     fn hipStreamSynchronize(s: Stream) -> c_int;
     fn hipEventCreate(e: *mut Event) -> c_int;
+    fn hipEventCreateWithFlags(e: *mut Event, flags: u32) -> c_int;
     fn hipEventDestroy(e: Event) -> c_int;
     fn hipEventRecord(e: Event, s: Stream) -> c_int;
+    fn hipStreamWaitEvent(s: Stream, e: Event, flags: u32) -> c_int;
     fn hipEventSynchronize(e: Event) -> c_int;
     fn hipEventElapsedTime(ms: *mut f32, start: Event, stop: Event) -> c_int;
     fn hipStreamBeginCapture(s: Stream, mode: c_int) -> c_int;
@@ -179,12 +181,23 @@ pub fn event_create() -> Event {
     e
 }
 
+pub fn event_create_notiming() -> Event {
+    const HIP_EVENT_DISABLE_TIMING: u32 = 0x2;
+    let mut e = ptr::null_mut();
+    unsafe { ck(hipEventCreateWithFlags(&mut e, HIP_EVENT_DISABLE_TIMING)) };
+    e
+}
+
 pub fn event_destroy(e: Event) {
     unsafe { ck(hipEventDestroy(e)) };
 }
 
 pub fn event_record(e: Event, s: Stream) {
     unsafe { ck(hipEventRecord(e, s)) }
+}
+
+pub fn stream_wait_event(s: Stream, e: Event) {
+    unsafe { ck(hipStreamWaitEvent(s, e, 0)) }
 }
 
 pub fn event_elapsed_ms(start: Event, stop: Event) -> f32 {

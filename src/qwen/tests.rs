@@ -878,7 +878,7 @@ fn qwen4_prefill_selective_lm_head_parity() {
         .unwrap_or_else(|_| "/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ".into());
     let mut eng = QwenEngine::load(Path::new(&model_dir), 512, 2, PlePlacement::Vram)
         .expect("load QwenEngine");
-    let prompt = synthetic_ids(70);
+    let prompt = synthetic_ids(MAX_BATCH + 6);
     assert!(prompt.len() > MAX_BATCH);
 
     // Multi-chunk prefill: chunk 0 skips lm_head (HeadMode::None), chunk 1 scores only row b-1

@@ -760,3 +760,219 @@ fn gpu_sample_topk_shard_matches_cpu_exact() {
     // SAFETY: `s` was synced above and all device allocations using it have dropped.
     unsafe { stream_destroy(s) };
 }
+
+#[test]
+#[ignore = "requires ROCm GPU"]
+fn gpu_plain8_tiled_m64_matches_m16_exact() {
+    set_device(0);
+    let s = stream_create();
+    {
+        let rows = 128usize;
+        let cols = 512usize;
+        let xs = 64usize;
+        let n_blks = cols / 32;
+        let u8_tiled: Vec<u8> = (0..(rows / 16) * n_blks * 32 * 16)
+            .map(|i| ((i.wrapping_mul(37) ^ (i >> 3)) & 0xff) as u8)
+            .collect();
+        let s_row: Vec<u16> = vec![0x3800u16; rows]; // 0.5 in fp16
+        let xq: Vec<i8> = (0..n_blks * xs * 32)
+            .map(|i| ((i.wrapping_mul(13) % 251) as i32 - 125) as i8)
+            .collect();
+        let xd: Vec<f32> = (0..n_blks * xs)
+            .map(|i| 0.01 + ((i * 19) % 100) as f32 * 0.001)
+            .collect();
+
+        let d_w = DevBuf::from_slice(&u8_tiled, s);
+        let d_sr = DevBuf::from_slice(&s_row, s);
+        let d_xq = DevBuf::from_slice(&xq, s);
+        let d_xd = DevBuf::from_slice(&xd, s);
+
+        for n in [64usize, 53usize] {
+            let d_ref = DevBuf::<f32>::new(n * rows);
+            let d_m64 = DevBuf::<f32>::new(n * rows);
+            // SAFETY: all device buffers live on device 0 until `sync(s)`.
+            unsafe {
+                let mut off = 0usize;
+                while off < n {
+                    let chunk = (n - off).min(16);
+                    fk_plain8_tiled(
+                        s,
+                        d_w.ptr(),
+                        d_sr.ptr(),
+                        d_xq.ptr(),
+                        d_xd.ptr(),
+                        xs as i32,
+                        off as i32,
+                        d_ref.ptr().add(off * rows),
+                        rows as i64,
+                        cols as i32,
+                        chunk as i32,
+                        rows as i32,
+                    );
+                    off += chunk;
+                }
+                fk_plain8_tiled_m64(
+                    s,
+                    d_w.ptr(),
+                    d_sr.ptr(),
+                    d_xq.ptr(),
+                    d_xd.ptr(),
+                    xs as i32,
+                    0,
+                    d_m64.ptr(),
+                    rows as i64,
+                    cols as i32,
+                    n as i32,
+                    rows as i32,
+                );
+            }
+            let mut h_ref = vec![0.0f32; n * rows];
+            let mut h_m64 = vec![0.0f32; n * rows];
+            // SAFETY: host vecs remain live until `sync(s)`.
+            unsafe {
+                d_ref.download(&mut h_ref, s);
+                d_m64.download(&mut h_m64, s);
+            }
+            sync(s);
+            let max_diff = h_ref
+                .iter()
+                .zip(&h_m64)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-3,
+                "plain8_tiled_m64 diverged at N={n}: max_diff={max_diff}"
+            );
+        }
+    }
+    // SAFETY: `s` was synced above and all device allocations using it have dropped.
+    unsafe { stream_destroy(s) };
+}
+
+#[test]
+#[ignore = "requires ROCm GPU"]
+fn gpu_gdn_chunked_matches_sequential_exact() {
+    set_device(0);
+    let s = stream_create();
+    {
+        let hk = 4usize;
+        let hv = 8usize;
+        let conv_dim = (2 * hk + hv) * 128;
+        let z_stride = hv * 128;
+        let ab_stride = 2 * hv;
+        let eps = 1e-6f32;
+
+        for (b, gate_is_silu) in [(64usize, 0i32), (53usize, 1i32)] {
+            let state0: Vec<f32> = (0..hv * 128 * 128)
+                .map(|i| (((i.wrapping_mul(17) % 200) as f32) - 100.0) * 0.002)
+                .collect();
+            let qkv: Vec<f32> = (0..b * conv_dim)
+                .map(|i| (((i.wrapping_mul(31) % 200) as f32) - 100.0) * 0.01)
+                .collect();
+            let z: Vec<f32> = (0..b * z_stride)
+                .map(|i| (((i.wrapping_mul(13) % 200) as f32) - 100.0) * 0.02)
+                .collect();
+            let a_in: Vec<f32> = (0..b * ab_stride)
+                .map(|i| -1.5 + ((i * 7) % 30) as f32 * 0.1)
+                .collect();
+            let b_in: Vec<f32> = (0..b * ab_stride)
+                .map(|i| -1.0 + ((i * 11) % 20) as f32 * 0.1)
+                .collect();
+            let a_log = vec![0x3f80u16; hv]; // 1.0 in bf16
+            let dt_bias = vec![0x3f00u16; hv]; // 0.5 in bf16
+            let norm_w = vec![0x3f80u16; 128]; // 1.0 in bf16
+
+            let d_s_seq = DevBuf::from_slice(&state0, s);
+            let d_s_chk = DevBuf::from_slice(&state0, s);
+            let d_qkv = DevBuf::from_slice(&qkv, s);
+            let d_z = DevBuf::from_slice(&z, s);
+            let d_a = DevBuf::from_slice(&a_in, s);
+            let d_b = DevBuf::from_slice(&b_in, s);
+            let d_alog = DevBuf::from_slice(&a_log, s);
+            let d_dtb = DevBuf::from_slice(&dt_bias, s);
+            let d_nw = DevBuf::from_slice(&norm_w, s);
+            let d_o_seq = DevBuf::<f32>::new(b * hv * 128);
+            let d_o_chk = DevBuf::<f32>::new(b * hv * 128);
+
+            // SAFETY: all device buffers live on device 0 until `sync(s)` below.
+            unsafe {
+                // Ground truth: B sequential B=1 steps through k_fitq_gdn_step.
+                for t in 0..b {
+                    fk_gdn_step(
+                        s,
+                        d_s_seq.ptr(),
+                        std::ptr::null_mut(),
+                        d_qkv.ptr().add(t * conv_dim),
+                        d_z.ptr().add(t * z_stride),
+                        d_a.ptr().add(t * ab_stride),
+                        d_b.ptr().add(t * ab_stride),
+                        d_alog.ptr(),
+                        d_dtb.ptr(),
+                        d_nw.ptr(),
+                        d_o_seq.ptr().add(t * hv * 128),
+                        hk as i32,
+                        hv as i32,
+                        z_stride as i32,
+                        ab_stride as i32,
+                        1,
+                        eps,
+                        1,
+                        gate_is_silu,
+                    );
+                }
+                // Candidate: single chunked parallel call (B >= 16).
+                fk_gdn_step(
+                    s,
+                    d_s_chk.ptr(),
+                    std::ptr::null_mut(),
+                    d_qkv.ptr(),
+                    d_z.ptr(),
+                    d_a.ptr(),
+                    d_b.ptr(),
+                    d_alog.ptr(),
+                    d_dtb.ptr(),
+                    d_nw.ptr(),
+                    d_o_chk.ptr(),
+                    hk as i32,
+                    hv as i32,
+                    z_stride as i32,
+                    ab_stride as i32,
+                    b as i32,
+                    eps,
+                    1,
+                    gate_is_silu,
+                );
+            }
+
+            let mut o_seq = vec![0.0f32; b * hv * 128];
+            let mut o_chk = vec![0.0f32; b * hv * 128];
+            let mut s_seq = vec![0.0f32; hv * 128 * 128];
+            let mut s_chk = vec![0.0f32; hv * 128 * 128];
+            // SAFETY: host vecs remain live until `sync(s)`.
+            unsafe {
+                d_o_seq.download(&mut o_seq, s);
+                d_o_chk.download(&mut o_chk, s);
+                d_s_seq.download(&mut s_seq, s);
+                d_s_chk.download(&mut s_chk, s);
+            }
+            sync(s);
+
+            let max_o = o_seq
+                .iter()
+                .zip(&o_chk)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let max_s = s_seq
+                .iter()
+                .zip(&s_chk)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_o < 1e-4 && max_s < 1e-4,
+                "GDN chunked diverged for B={b} silu={gate_is_silu}: max_o={max_o} max_s={max_s}"
+            );
+        }
+    }
+    // SAFETY: `s` was synced above and all device allocations using it have dropped.
+    unsafe { stream_destroy(s) };
+}

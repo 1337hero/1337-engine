@@ -977,6 +977,130 @@ __global__ void k_fitq_gdn_step(float * __restrict__ state, float * __restrict__
     }
 }
 
+// Column-split Gated DeltaNet recurrence for prefill (commit=1, snap_states=null, B>=8).
+// Splits each head's 128 independent state columns across 4 blocks of 32 columns -> Grid (hv, 4),
+// saturating all 64 R9700 CUs with 32 floats/thread (~56 VGPR) and 1.5 KB LDS.
+__global__ void k_fitq_gdn_col4(float * __restrict__ state, const float * __restrict__ qkv,
+                                const float * __restrict__ a_in, const float * __restrict__ b_in,
+                                const uint16_t * __restrict__ a_log, const uint16_t * __restrict__ dt_bias,
+                                float * __restrict__ out, int hk, int hv, int ab_stride,
+                                int B, float eps) {
+    const int h = blockIdx.x;
+    const int col0 = blockIdx.y * 32;
+    const int tid = threadIdx.x;
+    const int d_loc = tid & 31;
+    const int grp = tid >> 5;
+    const int d_glob = col0 + d_loc;
+    const int kh = h / (hv / hk);
+    const int conv_dim = (2 * hk + hv) * 128;
+
+    float s_loc[32];
+    float * s_head = state + (int64_t) h * 16384;
+    #pragma unroll
+    for (int rr = 0; rr < 32; rr++) {
+        s_loc[rr] = s_head[(grp * 32 + rr) * 128 + d_glob];
+    }
+
+    const float neg_exp_a = -expf(bf16_to_f32(a_log[h]));
+    const float dtb = bf16_to_f32(dt_bias[h]);
+
+    __shared__ float q_sh[128], k_sh[128], red_sh[4][33];
+
+    for (int b = 0; b < B; b++) {
+        const float * qkv_b = qkv + (int64_t) b * conv_dim;
+        if (grp == 0) {
+            float qv[4], kv[4];
+            float qsq = 0.0f, ksq = 0.0f;
+            #pragma unroll
+            for (int s = 0; s < 4; s++) {
+                const int idx = d_loc + s * 32;
+                qv[s] = qkv_b[kh * 128 + idx];
+                kv[s] = qkv_b[(hk + kh) * 128 + idx];
+                qsq += qv[s] * qv[s];
+                ksq += kv[s] * kv[s];
+            }
+            const float qinv = rsqrtf(fsum_wave(qsq) + eps) * rsqrtf(128.0f);
+            const float kinv = rsqrtf(fsum_wave(ksq) + eps);
+            #pragma unroll
+            for (int s = 0; s < 4; s++) {
+                const int idx = d_loc + s * 32;
+                q_sh[idx] = qv[s] * qinv;
+                k_sh[idx] = kv[s] * kinv;
+            }
+        }
+        __syncthreads();
+
+        const float ax = a_in[(int64_t) b * ab_stride + h] + dtb;
+        const float sp = ax > 20.0f ? ax : log1pf(expf(ax));
+        const float decay = expf(neg_exp_a * sp);
+        const float beta = sigmoid_f(b_in[(int64_t) b * ab_stride + h]);
+
+        const float * k_grp = &k_sh[grp * 32];
+        const float * q_grp = &q_sh[grp * 32];
+
+        float kv_part = 0.0f;
+        #pragma unroll
+        for (int rr = 0; rr < 32; rr++) {
+            const float sv = s_loc[rr] * decay;
+            s_loc[rr] = sv;
+            kv_part += sv * k_grp[rr];
+        }
+        red_sh[grp][d_loc] = kv_part;
+        __syncthreads();
+
+        const float kv_tot = red_sh[0][d_loc] + red_sh[1][d_loc]
+                           + red_sh[2][d_loc] + red_sh[3][d_loc];
+        const float v_j = qkv_b[(2 * hk + h) * 128 + d_glob];
+        const float delta = (v_j - kv_tot) * beta;
+
+        float o_part = 0.0f;
+        #pragma unroll
+        for (int rr = 0; rr < 32; rr++) {
+            const float sv = s_loc[rr] + k_grp[rr] * delta;
+            s_loc[rr] = sv;
+            o_part += sv * q_grp[rr];
+        }
+        red_sh[grp][d_loc] = o_part;
+        __syncthreads();
+
+        if (grp == 0) {
+            out[(int64_t) b * hv * 128 + h * 128 + d_glob] =
+                red_sh[0][d_loc] + red_sh[1][d_loc] + red_sh[2][d_loc] + red_sh[3][d_loc];
+        }
+    }
+
+    #pragma unroll
+    for (int rr = 0; rr < 32; rr++) {
+        s_head[(grp * 32 + rr) * 128 + d_glob] = s_loc[rr];
+    }
+}
+
+// Per-(head, token) 128-dim RMSNorm + output gate in-place on GDN prefill output.
+// Grid: (hv, B), Block: 32 (1 wave32 per head-token, 4 elems/lane -> zero __syncthreads()).
+__global__ void k_fitq_gdn_norm_gate(float * __restrict__ out, const float * __restrict__ z,
+                                     const uint16_t * __restrict__ norm_w, int hv, int z_stride,
+                                     float eps, int gate_is_silu) {
+    const int h = blockIdx.x, b = blockIdx.y, lane = threadIdx.x;
+    float * row = out + ((int64_t) b * hv + h) * 128;
+    const float * zrow = z + (int64_t) b * z_stride + h * 128;
+    float o[4];
+    float osq = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < 4; s++) {
+        const int j = lane + s * 32;
+        o[s] = row[j];
+        osq += o[s] * o[s];
+    }
+    const float inv = rsqrtf(fsum_wave(osq) * (1.0f / 128.0f) + eps);
+    #pragma unroll
+    for (int s = 0; s < 4; s++) {
+        const int j = lane + s * 32;
+        const float zv = zrow[j];
+        const float gv = gate_is_silu ? silu_f(zv) : sigmoid_f(zv);
+        row[j] = (o[s] * inv * bf16_to_f32(norm_w[j])) * gv;
+    }
+}
+
 // Commit `n_accept` rows from a verify scratch buffer (row stride `src_stride`) into a ring buffer
 // of length `ring_len` starting at `pos0`.
 __global__ void k_fitq_commit_conv_ring(float * __restrict__ ring, const float * __restrict__ src,
@@ -2406,7 +2530,87 @@ __global__ void k_fitq_plain8_tiled(const uint4 * __restrict__ U8_tiled, const _
     }
 }
 
-static constexpr int P2P_MAX_BLOCKS = 256;
+// Prefill M=64 tile-packed plain8 IU8 WMMA GEMM: loads each 16x32 weight tile ONCE per 64 rows
+// (4x16 WMMA sub-tiles per warp, NW=4 warps/block -> 128 threads, 4 KB LDS).
+// Grid: (ceil(N/64), rows/16) -> handles arbitrary prefill batch N in a single launch.
+__global__ void k_fitq_plain8_tiled_m64(const uint4 * __restrict__ U8_tiled, const _Float16 * __restrict__ s_row,
+                                        const int8_t * __restrict__ xq, const float * __restrict__ xd,
+                                        int xs, int b_off, float * __restrict__ y,
+                                        int cols, int N, int y_stride) {
+    constexpr int NW = 4;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5, lane = tid & 31;
+    const int hi = lane >> 4, lo = lane & 15;
+    const int b_chunk = (int) blockIdx.x * 64;
+    const int n_local = (N - b_chunk) < 64 ? (N - b_chunk) : 64;
+    if (n_local <= 0) return;
+    const int64_t tile = blockIdx.y;
+    const int nb = cols >> 5;
+
+    v8f acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8f acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8f acc2 = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8f acc3 = {0, 0, 0, 0, 0, 0, 0, 0};
+    const uint4 * tbase = U8_tiled + (tile * nb) * 32;
+    for (int blk = wid; blk < nb; blk += NW) {
+        const uint4 w4 = tbase[blk * 32 + lane];
+        const v2i a0 = { (int) w4.x, (int) w4.y };
+        const v2i a1 = { (int) w4.z, (int) w4.w };
+        const int64_t cell_base = (int64_t) blk * xs + (b_off + b_chunk);
+
+        auto step_mt = [&](int mt, v8f & acc) {
+            if (mt * 16 >= n_local) return; // wave-uniform skip
+            const int row = mt * 16 + lo;
+            v2i b0 = {0, 0}, b1 = {0, 0};
+            float dx = 0.0f;
+            if (row < n_local) {
+                const int64_t cell = cell_base + row;
+                dx = xd[cell];
+                memcpy(&b0, xq + cell * 32 + hi * 8, 8);
+                memcpy(&b1, xq + cell * 32 + 16 + hi * 8, 8);
+            }
+            v8i c = {0, 0, 0, 0, 0, 0, 0, 0};
+            c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a0, true, b0, c, false);
+            c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a1, true, b1, c, false);
+            #pragma unroll
+            for (int e = 0; e < 8; e++) acc[e] += (float) c[e] * dx;
+        };
+        step_mt(0, acc0);
+        step_mt(1, acc1);
+        step_mt(2, acc2);
+        step_mt(3, acc3);
+    }
+
+    __shared__ float sum[NW][2][16][8];
+    v8h sr;
+    if (wid == 0) memcpy(&sr, s_row + tile * 16 + hi * 8, 16);
+
+    auto flush_mt = [&](int mt, v8f & acc) {
+        if (mt * 16 >= n_local) return; // block-uniform skip
+        const int row = mt * 16 + lo;
+        if (row < n_local) {
+            #pragma unroll
+            for (int e = 0; e < 8; e++) sum[wid][hi][lo][e] = acc[e];
+        }
+        __syncthreads();
+        if (wid == 0 && row < n_local) {
+            for (int w = 1; w < NW; w++) {
+                #pragma unroll
+                for (int e = 0; e < 8; e++) acc[e] += sum[w][hi][lo][e];
+            }
+            float * ydst = y + (int64_t) (b_chunk + row) * y_stride + tile * 16 + hi * 8;
+            #pragma unroll
+            for (int e = 0; e < 8; e++) ydst[e] = acc[e] * (float) sr[e];
+        }
+        __syncthreads();
+    };
+    flush_mt(0, acc0);
+    flush_mt(1, acc1);
+    flush_mt(2, acc2);
+    flush_mt(3, acc3);
+}
+
+static constexpr int P2P_MAX_BLOCKS = 1024;
 static constexpr int P2P_THREADS = 32;
 static constexpr int P2P_CHUNK_VEC = P2P_MAX_BLOCKS * P2P_THREADS;
 static constexpr int P2P_CHUNK_ELEMS = P2P_CHUNK_VEC * 4;
@@ -2633,6 +2837,34 @@ __global__ void k_fitq_local_hc_inject(const float * __restrict__ own_in,
     if (i >= n_vec) return;
     const float4 v = reinterpret_cast<const float4 *>(own_in)[i];
     p2p_write_hc_inject(v, hidden, inj_logits, i, hidden_vec);
+}
+
+__global__ void k_fitq_sdma_reduce_hc_inject(const float * __restrict__ own_in,
+                                             const float * __restrict__ peer0_in,
+                                             const float * __restrict__ peer1_in,
+                                             float * __restrict__ hidden,
+                                             const float * __restrict__ inj_logits,
+                                             int n_vec, int hidden_vec, int tp) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= n_vec) return;
+    float4 s = f4_add(reinterpret_cast<const float4 *>(own_in)[i],
+                      reinterpret_cast<const float4 *>(peer0_in)[i]);
+    if (tp == 3) s = f4_add(s, reinterpret_cast<const float4 *>(peer1_in)[i]);
+    p2p_write_hc_inject(s, hidden, inj_logits, i, hidden_vec);
+}
+
+__global__ void k_fitq_sdma_reduce_add(const float * __restrict__ own_in,
+                                       const float * __restrict__ peer0_in,
+                                       const float * __restrict__ peer1_in,
+                                       const float * __restrict__ residual_in,
+                                       float * __restrict__ out, int n_vec, int tp) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= n_vec) return;
+    float4 s = f4_add(reinterpret_cast<const float4 *>(own_in)[i],
+                      reinterpret_cast<const float4 *>(peer0_in)[i]);
+    if (tp == 3) s = f4_add(s, reinterpret_cast<const float4 *>(peer1_in)[i]);
+    if (residual_in) s = f4_add(s, reinterpret_cast<const float4 *>(residual_in)[i]);
+    reinterpret_cast<float4 *>(out)[i] = s;
 }
 
 __global__ void k_fitq_moe_group(const int32_t * __restrict__ tok_idx, const int32_t * __restrict__ exp_ids,
@@ -3372,8 +3604,11 @@ void fk_bf16_gemm(hipStream_t s, const uint16_t * w, const float * x, float * y,
     } else if (B == 1) {
         hipLaunchKernelGGL((k_fitq_bf16_gemm_4w<1>), dim3((uint32_t) ((M + 3) / 4), 1), dim3(128), 0, s,
                            w, x, y, M, K, B, y_stride);
-    } else {
+    } else if (B < 16) {
         hipLaunchKernelGGL((k_fitq_bf16_gemm_4w<8>), dim3((uint32_t) ((M + 3) / 4), (uint32_t) ((B + 7) / 8)), dim3(128), 0, s,
+                           w, x, y, M, K, B, y_stride);
+    } else {
+        hipLaunchKernelGGL((k_fitq_bf16_gemm_4w<16>), dim3((uint32_t) ((M + 3) / 4), (uint32_t) ((B + 15) / 16)), dim3(128), 0, s,
                            w, x, y, M, K, B, y_stride);
     }
 }
@@ -3434,6 +3669,13 @@ void fk_gdn_step(hipStream_t s, float * state, float * snap_states, const float 
                  const float * a_in, const float * b_in, const uint16_t * a_log, const uint16_t * dt_bias,
                  const uint16_t * norm_w, float * out, int hk, int hv, int z_stride, int ab_stride,
                  int B, float eps, int commit, int gate_is_silu) {
+    if (B >= 8 && commit && !snap_states) {
+        hipLaunchKernelGGL(k_fitq_gdn_col4, dim3((uint32_t) hv, 4), dim3(128), 0, s,
+                           state, qkv, a_in, b_in, a_log, dt_bias, out, hk, hv, ab_stride, B, eps);
+        hipLaunchKernelGGL(k_fitq_gdn_norm_gate, dim3((uint32_t) hv, (uint32_t) B), dim3(32), 0, s,
+                           out, z, norm_w, hv, z_stride, eps, gate_is_silu);
+        return;
+    }
     hipLaunchKernelGGL(k_fitq_gdn_step, dim3((uint32_t) hv), dim3(256), 0, s,
                        state, snap_states, qkv, z, a_in, b_in, a_log, dt_bias, norm_w, out,
                        hk, hv, z_stride, ab_stride, B, eps, commit, gate_is_silu);
@@ -3646,9 +3888,13 @@ void fk_plain8_sdot4(hipStream_t s, const uint8_t * u8_w, const void * s_row,
     if (B == 1) {
         hipLaunchKernelGGL((k_fitq_plain8_sdot4<1>), dim3((uint32_t) ((M + 3) / 4), 1), dim3(128), 0, s,
                            u8_w, (const _Float16 *) s_row, xq, xd, xs, y, M, K, B, y_stride);
-    } else {
+    } else if (B < 16) {
         hipLaunchKernelGGL((k_fitq_plain8_sdot4<8>),
                            dim3((uint32_t) ((M + 3) / 4), (uint32_t) ((B + 7) / 8)), dim3(128), 0, s,
+                           u8_w, (const _Float16 *) s_row, xq, xd, xs, y, M, K, B, y_stride);
+    } else {
+        hipLaunchKernelGGL((k_fitq_plain8_sdot4<16>),
+                           dim3((uint32_t) ((M + 3) / 4), (uint32_t) ((B + 15) / 16)), dim3(128), 0, s,
                            u8_w, (const _Float16 *) s_row, xq, xd, xs, y, M, K, B, y_stride);
     }
 }
@@ -3669,8 +3915,12 @@ void fk_hc_up_combine(hipStream_t s, const uint8_t * u8_w, const void * s_row, c
         hipLaunchKernelGGL((k_fitq_hc_up_combine<1>), dim3(gx, 1), dim3(512), 0, s,
                            u8_w, (const _Float16 *) s_row, out_signs, xq, xd, xs, normed, mixed,
                            H, hc_rank, B);
-    } else {
+    } else if (B < 16) {
         hipLaunchKernelGGL((k_fitq_hc_up_combine<8>), dim3(gx, (uint32_t) ((B + 7) / 8)), dim3(512), 0, s,
+                           u8_w, (const _Float16 *) s_row, out_signs, xq, xd, xs, normed, mixed,
+                           H, hc_rank, B);
+    } else {
+        hipLaunchKernelGGL((k_fitq_hc_up_combine<16>), dim3(gx, (uint32_t) ((B + 15) / 16)), dim3(512), 0, s,
                            u8_w, (const _Float16 *) s_row, out_signs, xq, xd, xs, normed, mixed,
                            H, hc_rank, B);
     }
@@ -3694,6 +3944,15 @@ void fk_plain8_tiled(hipStream_t s, const uint8_t * u8_tiled, const void * s_row
                      float * y, int64_t rows, int cols, int N, int y_stride) {
     const uint32_t ntr = (uint32_t) (rows / 16);
     hipLaunchKernelGGL((k_fitq_plain8_tiled<8>), dim3(1, ntr), dim3(256), 0, s,
+                       (const uint4 *) u8_tiled, (const _Float16 *) s_row, xq, xd, xs, b_off, y, cols, N, y_stride);
+}
+
+void fk_plain8_tiled_m64(hipStream_t s, const uint8_t * u8_tiled, const void * s_row,
+                         const int8_t * xq, const float * xd, int xs, int b_off,
+                         float * y, int64_t rows, int cols, int N, int y_stride) {
+    const uint32_t ntr = (uint32_t) (rows / 16);
+    const uint32_t ntb = (uint32_t) ((N + 63) / 64);
+    hipLaunchKernelGGL(k_fitq_plain8_tiled_m64, dim3(ntb, ntr), dim3(128), 0, s,
                        (const uint4 *) u8_tiled, (const _Float16 *) s_row, xq, xd, xs, b_off, y, cols, N, y_stride);
 }
 
@@ -3849,6 +4108,24 @@ void fk_moe_pairs(hipStream_t s, const uint32_t * all_streams, const int64_t * e
     const dim3 grid((uint32_t) (rows / 16), (uint32_t) n_pairs);
     hipLaunchKernelGGL((k_fitq_moe_pairs<4>), grid, dim3(128), 0, s, all_streams, exp_word_off, exp_is_t6,
                        (const _Float16 *) all_srow, exp_units, rows, cols, tok_idx, exp_ids, xq, xd, xtot, xs, y);
+}
+
+void fk_sdma_reduce_hc_inject(hipStream_t s, const float * own_in, const float * peer0_in,
+                              const float * peer1_in, float * hidden, const float * inj_logits,
+                              int B, int hidden_dim, int tp) {
+    const int n_vec = (B * hidden_dim) / 4;
+    if (n_vec <= 0) return;
+    hipLaunchKernelGGL(k_fitq_sdma_reduce_hc_inject, dim3((uint32_t) ((n_vec + 255) / 256)), dim3(256), 0, s,
+                       own_in, peer0_in, peer1_in, hidden, inj_logits, n_vec, hidden_dim / 4, tp);
+}
+
+void fk_sdma_reduce_add(hipStream_t s, const float * own_in, const float * peer0_in,
+                        const float * peer1_in, const float * residual_in, float * out,
+                        int n_elems, int tp) {
+    const int n_vec = n_elems / 4;
+    if (n_vec <= 0) return;
+    hipLaunchKernelGGL(k_fitq_sdma_reduce_add, dim3((uint32_t) ((n_vec + 255) / 256)), dim3(256), 0, s,
+                       own_in, peer0_in, peer1_in, residual_in, out, n_vec, tp);
 }
 
 void fk_sample_topk_shard(hipStream_t s, const float * logits, int n, int vocab0, int k_req,

@@ -6,8 +6,8 @@ pub(super) mod ple;
 
 use moe::load_moe;
 use plain8::{
-    load_paired_proj, load_plain8_full, load_proj_cols, load_proj_concat_rows, load_proj_rows,
-    upload_bf16_concat_rows,
+    load_paired_proj, load_plain8_dual, load_plain8_full, load_proj_cols, load_proj_concat_rows,
+    load_proj_rows, upload_bf16_concat_rows,
 };
 use ple::{load_ple, load_ple_host_table};
 
@@ -75,7 +75,9 @@ pub enum PairedProj {
 pub struct HcWeights {
     pub hc_norm: DevBuf<u16>,
     pub w_down: Plain8Dev,
+    pub w_down_tiled: DevBuf<u8>,
     pub w_up: Plain8Dev,
+    pub w_up_tiled: DevBuf<u8>,
     pub w_inject: DevBuf<u16>,
 }
 
@@ -440,22 +442,20 @@ fn pack_plain8_tiled(u8_rm: &[u8], rows: usize, cols: usize) -> Result<Vec<u8>, 
 }
 
 fn load_hc(fq: &Fitq, prefix: &str, s: Stream) -> Result<HcWeights, String> {
+    let (w_down, w_down_tiled) = load_plain8_dual(
+        fq,
+        &format!("{prefix}input_mix_weight_down.weight"),
+        true,
+        s,
+    )?;
+    let (w_up, w_up_tiled) =
+        load_plain8_dual(fq, &format!("{prefix}input_mix_weight_up.weight"), true, s)?;
     Ok(HcWeights {
         hc_norm: upload_bf16(fq, &format!("{prefix}hc_norm.weight"), s)?,
-        w_down: load_plain8_full(
-            fq,
-            &format!("{prefix}input_mix_weight_down.weight"),
-            true,
-            false,
-            s,
-        )?,
-        w_up: load_plain8_full(
-            fq,
-            &format!("{prefix}input_mix_weight_up.weight"),
-            true,
-            false,
-            s,
-        )?,
+        w_down,
+        w_down_tiled,
+        w_up,
+        w_up_tiled,
         w_inject: upload_bf16(fq, &format!("{prefix}block_inject_weight.weight"), s)?,
     })
 }
