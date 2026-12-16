@@ -5,12 +5,19 @@ use crate::qwen::geom::{FfnKind, GdnGateAct};
 use crate::qwen::weights::{AttnWeights, FfnWeights, Plain8Dev, ProjDev, ResidualWeights};
 
 use super::engine::QwenEngine;
-use super::forward::Tracer;
+use super::forward::{HeadMode, Tracer};
 
 impl QwenEngine {
     pub fn profile_chunk(&mut self, tokens: &[u32]) -> Result<Vec<(&'static str, f64)>, String> {
         let mut tr = Tracer::new(self.ranks[0].dev, self.ranks[0].s);
-        self.forward_inner(tokens, false, true, false, None, Some(&mut tr))?;
+        self.forward_inner(
+            tokens,
+            HeadMode::AllRows { want_logits: false },
+            true,
+            false,
+            None,
+            Some(&mut tr),
+        )?;
         self.check_p2p_err()?;
         self.pos += tokens.len();
         Ok(tr.finish())

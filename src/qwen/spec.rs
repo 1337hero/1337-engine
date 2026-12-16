@@ -6,6 +6,7 @@ use crate::qwen::geom::AttnKind;
 use crate::qwen::weights::AttnWeights;
 
 use super::engine::{MAX_BATCH, QwenEngine};
+use super::forward::HeadMode;
 
 impl QwenEngine {
     /// Does NOT advance `self.pos` or commit PLE/GDN states; call `commit_verify` afterwards.
@@ -17,7 +18,14 @@ impl QwenEngine {
             ));
         }
         let capture_taps = self.drafter.is_some();
-        let (am, _) = self.forward_inner(tokens, false, false, capture_taps, None, None)?;
+        let (am, _) = self.forward_inner(
+            tokens,
+            HeadMode::AllRows { want_logits: false },
+            false,
+            capture_taps,
+            None,
+            None,
+        )?;
         Ok(am)
     }
 
@@ -189,8 +197,9 @@ impl QwenEngine {
 
     pub fn row_logits(&self, row: usize) -> Vec<f32> {
         assert!(
-            row < MAX_BATCH,
-            "logit row {row} exceeds MAX_BATCH {MAX_BATCH}"
+            row < self.last_scored_rows,
+            "logit row {row} out of range (last step scored {} rows)",
+            self.last_scored_rows
         );
         let mut full = vec![0.0f32; self.geom.vocab];
         for r in &self.ranks {

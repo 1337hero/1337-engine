@@ -73,8 +73,19 @@ macro_rules! k {
     }};
 }
 
+/// Controls which rows run through final norm, `lm_head`, and `fk_argmax`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HeadMode {
+    /// Skip final norm, `lm_head`, and argmax (intermediate prefill chunks).
+    None,
+    /// Score only row `b - 1`, writing it into row 0 of `r.mixed`, `r.logits`, and `r.best`.
+    LastRow,
+    /// Score all `b` rows into rows `0..b` of `r.mixed`, `r.logits`, and `r.best`.
+    AllRows { want_logits: bool },
+}
+
 impl QwenEngine {
-    /// Run one chunk (`1 <= tokens.len() <= MAX_BATCH`) through all 40 layers + final mixer +
+    /// Run one chunk (`1 <= tokens.len() <= MAX_BATCH`) through all layers + final mixer +
     /// lm_head. Returns full `[B, VOCAB]` logits when `want_logits` is true.
     pub fn forward_chunk(
         &mut self,
@@ -82,8 +93,17 @@ impl QwenEngine {
         want_logits: bool,
         dumps: Option<&mut BTreeMap<String, Vec<f32>>>,
     ) -> Result<(Vec<u32>, Vec<f32>), String> {
+        self.forward_chunk_with_head(tokens, HeadMode::AllRows { want_logits }, dumps)
+    }
+
+    pub(super) fn forward_chunk_with_head(
+        &mut self,
+        tokens: &[u32],
+        head: HeadMode,
+        dumps: Option<&mut BTreeMap<String, Vec<f32>>>,
+    ) -> Result<(Vec<u32>, Vec<f32>), String> {
         let capture_taps = self.drafter.is_some();
-        let res = self.forward_inner(tokens, want_logits, true, capture_taps, dumps, None)?;
+        let res = self.forward_inner(tokens, head, true, capture_taps, dumps, None)?;
         if let Some(dr) = &mut self.drafter {
             dr.store_context(self.ranks[0].tap_buf.ptr(), MAX_BATCH, tokens.len());
         }
@@ -91,14 +111,14 @@ impl QwenEngine {
         Ok(res)
     }
 
-    /// Run one chunk through every layer, the final mixer and the lm_head.
+    /// Run one chunk through every layer, plus optional final mixer and `lm_head` per `head`.
     ///
     /// `tr` records per-kernel timings on rank 0's stream when supplied; it only
     /// observes the launches, so the traced and untraced paths do identical work.
     pub(super) fn forward_inner(
         &mut self,
         tokens: &[u32],
-        want_logits: bool,
+        head: HeadMode,
         commit: bool,
         capture_taps: bool,
         mut dumps: Option<&mut BTreeMap<String, Vec<f32>>>,
@@ -832,81 +852,94 @@ impl QwenEngine {
             }
         }
 
-        for r in &self.ranks {
-            hip::set_device(r.dev);
-            match &r.w.final_norm {
-                FinalNormWeights::HyperConn(fhc) => unsafe {
-                    hip::fk_hc_norm(
+        let (head_b, row_off, want_logits) = match head {
+            HeadMode::None => (0, 0, false),
+            HeadMode::LastRow => (1, (b - 1) * hc_dim, false),
+            HeadMode::AllRows { want_logits } => (b, 0, want_logits),
+        };
+
+        if head_b > 0 {
+            for r in &self.ranks {
+                hip::set_device(r.dev);
+                // SAFETY: `row_off + head_b * hc_dim == b * hc_dim <= MAX_BATCH * hc_dim`,
+                // and `hc_dim` is a multiple of 128 floats (512-byte aligned).
+                let h4_src = unsafe { r.h4.ptr().add(row_off) };
+                match &r.w.final_norm {
+                    FinalNormWeights::HyperConn(fhc) => unsafe {
+                        hip::fk_hc_norm(
+                            r.s,
+                            h4_src,
+                            fhc.hc_norm.ptr(),
+                            r.hc_normed.ptr(),
+                            r.hc_scaled.ptr(),
+                            hidden as i32,
+                            head_b as i32,
+                            eps,
+                        );
+                        hip::fk_bf16_gemm(
+                            r.s,
+                            fhc.w_down.ptr(),
+                            r.hc_scaled.ptr(),
+                            r.hc_lora.ptr(),
+                            hc_rank as i32,
+                            hc_dim as i32,
+                            head_b as i32,
+                            hc_rank as i32,
+                        );
+                        hip::fk_silu_inplace(r.s, r.hc_lora.ptr(), (head_b * hc_rank) as i32);
+                        hip::fk_bf16_gemm(
+                            r.s,
+                            fhc.w_up.ptr(),
+                            r.hc_lora.ptr(),
+                            r.hc_mix_w.ptr(),
+                            hc_dim as i32,
+                            hc_rank as i32,
+                            head_b as i32,
+                            hc_dim as i32,
+                        );
+                        hip::fk_hc_mix_combine(
+                            r.s,
+                            r.hc_mix_w.ptr(),
+                            r.hc_normed.ptr(),
+                            r.mixed.ptr(),
+                            hidden as i32,
+                            head_b as i32,
+                        );
+                    },
+                    // SAFETY: `h4_src` covers `head_b * hidden` floats; `nw` and `r.mixed`
+                    // are allocated on `r.dev` for `MAX_BATCH * hidden`.
+                    FinalNormWeights::RmsNorm(nw) => unsafe {
+                        hip::fk_rmsnorm(
+                            r.s,
+                            h4_src,
+                            nw.ptr(),
+                            r.mixed.ptr(),
+                            hidden as i32,
+                            head_b as i32,
+                            eps,
+                            1,
+                        );
+                    },
+                }
+                Self::run_proj(r, &r.w.lm_head, r.mixed.ptr(), r.logits.ptr(), head_b, true);
+                // SAFETY: `r.logits` holds `head_b * vocab_n` floats and `r.best` holds `MAX_BATCH * 2` ints.
+                unsafe {
+                    hip::fk_argmax(
                         r.s,
-                        r.h4.ptr(),
-                        fhc.hc_norm.ptr(),
-                        r.hc_normed.ptr(),
-                        r.hc_scaled.ptr(),
-                        hidden as i32,
-                        b as i32,
-                        eps,
+                        r.logits.ptr(),
+                        r.w.vocab_n as i64,
+                        r.w.vocab_n as i64,
+                        head_b as i32,
+                        r.best.ptr(),
                     );
-                    hip::fk_bf16_gemm(
-                        r.s,
-                        fhc.w_down.ptr(),
-                        r.hc_scaled.ptr(),
-                        r.hc_lora.ptr(),
-                        hc_rank as i32,
-                        hc_dim as i32,
-                        b as i32,
-                        hc_rank as i32,
-                    );
-                    hip::fk_silu_inplace(r.s, r.hc_lora.ptr(), (b * hc_rank) as i32);
-                    hip::fk_bf16_gemm(
-                        r.s,
-                        fhc.w_up.ptr(),
-                        r.hc_lora.ptr(),
-                        r.hc_mix_w.ptr(),
-                        hc_dim as i32,
-                        hc_rank as i32,
-                        b as i32,
-                        hc_dim as i32,
-                    );
-                    hip::fk_hc_mix_combine(
-                        r.s,
-                        r.hc_mix_w.ptr(),
-                        r.hc_normed.ptr(),
-                        r.mixed.ptr(),
-                        hidden as i32,
-                        b as i32,
-                    );
-                },
-                // SAFETY: `r.h4`, `nw`, and `r.mixed` are allocated on `r.dev` for `MAX_BATCH * hidden`.
-                FinalNormWeights::RmsNorm(nw) => unsafe {
-                    hip::fk_rmsnorm(
-                        r.s,
-                        r.h4.ptr(),
-                        nw.ptr(),
-                        r.mixed.ptr(),
-                        hidden as i32,
-                        b as i32,
-                        eps,
-                        1,
-                    );
-                },
+                }
             }
-            Self::run_proj(r, &r.w.lm_head, r.mixed.ptr(), r.logits.ptr(), b, true);
-            unsafe {
-                hip::fk_argmax(
-                    r.s,
-                    r.logits.ptr(),
-                    r.w.vocab_n as i64,
-                    r.w.vocab_n as i64,
-                    b as i32,
-                    r.best.ptr(),
+            if let Some(d) = dumps {
+                d.insert(
+                    "final_mix".into(),
+                    Self::dump_buf(&self.ranks[0], &self.ranks[0].mixed, head_b * hidden),
                 );
             }
-        }
-        if let Some(d) = dumps {
-            d.insert(
-                "final_mix".into(),
-                Self::dump_buf(&self.ranks[0], &self.ranks[0].mixed, b * hidden),
-            );
         }
 
         let mut best_per_rank = Vec::with_capacity(self.ranks.len());
@@ -914,27 +947,39 @@ impl QwenEngine {
         k!(tr, "14_final_hc_head", {
             for r in &self.ranks {
                 hip::set_device(r.dev);
-                let mut host = vec![0i32; b * 2];
+                let mut host = vec![0i32; head_b * 2];
                 let mut err = [0i32; 1];
                 // SAFETY: `host` and `err` remain live and unaccessed until `hip::sync(r.s)` below.
+                // Synchronizing `r.s` here also completes async `tok_buf`/`ple_row_ids` uploads
+                // before their host buffers drop at function return.
                 unsafe {
-                    r.best.download(&mut host, r.s);
+                    if head_b > 0 {
+                        r.best.download(&mut host, r.s);
+                    }
                     r.err.download(&mut err, r.s);
                 }
                 hip::sync(r.s);
                 if err[0] != 0 && timed_out_dev.is_none() {
                     timed_out_dev = Some(r.dev);
                 }
-                best_per_rank.push((r.w.vocab0, host));
+                if head_b > 0 {
+                    best_per_rank.push((r.w.vocab0, host));
+                }
             }
         });
         if let Some(dev) = timed_out_dev {
+            self.last_scored_rows = 0;
             self.reset_p2p_state();
             return Err(format!("BAR1 P2P allreduce timed out on GPU {dev}"));
         }
 
-        let mut argmax = Vec::with_capacity(b);
-        for t in 0..b {
+        self.last_scored_rows = head_b;
+        if head_b == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        let mut argmax = Vec::with_capacity(head_b);
+        for t in 0..head_b {
             let mut best_id = 0u32;
             let mut best_val = f32::NEG_INFINITY;
             for (v0, host) in &best_per_rank {
@@ -949,13 +994,14 @@ impl QwenEngine {
         }
 
         let logits_out = if want_logits {
-            let mut full = vec![0.0f32; b * vocab];
+            let mut full = vec![0.0f32; head_b * vocab];
             for r in &self.ranks {
                 hip::set_device(r.dev);
-                let mut part = vec![0.0f32; b * r.w.vocab_n];
+                let mut part = vec![0.0f32; head_b * r.w.vocab_n];
+                // SAFETY: `part` remains live until `hip::sync(r.s)` immediately below.
                 unsafe { r.logits.download(&mut part, r.s) };
                 hip::sync(r.s);
-                for t in 0..b {
+                for t in 0..head_b {
                     full[t * vocab + r.w.vocab0..t * vocab + r.w.vocab0 + r.w.vocab_n]
                         .copy_from_slice(&part[t * r.w.vocab_n..(t + 1) * r.w.vocab_n]);
                 }

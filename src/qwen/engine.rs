@@ -8,6 +8,7 @@ use crate::fitq::Fitq;
 use crate::hip::{self, DevBuf, FinegrainedBuf, Stream};
 use crate::qwen::PleHasher;
 use crate::qwen::dflash::{DF2_BLOCK, DF2_DRAFT_K, DFlash2Drafter};
+use crate::qwen::forward::HeadMode;
 use crate::qwen::geom::{
     AttnKind, FfnKind, IDX_SEL_STRIDE, MoeShardMode, PlePlacement, QwenGeom, ResidualKind,
     ShardPlan,
@@ -16,7 +17,7 @@ use crate::qwen::weights::{
     HcWeights, PairedProj, Plain8Dev, ProjDev, QwenRankWeights, ResidualWeights, load_all_ranks,
     load_ple_hash_meta_at,
 };
-use crate::sched::{RowOut, ServeBackend};
+use crate::sched::{RowOut, ServeBackend, StepMode};
 
 pub(super) const MAX_BATCH: usize = 64;
 
@@ -122,6 +123,7 @@ pub struct QwenEngine {
     pub(super) ple_hasher: Option<PleHasher>,
     pub(super) drafter: Option<DFlash2Drafter>,
     pub(super) last_verify_tokens: Vec<u32>,
+    pub(super) last_scored_rows: usize,
     pub(super) pos: usize,
     pub(super) max_ctx: usize,
 }
@@ -413,6 +415,7 @@ impl QwenEngine {
             ple_hasher,
             drafter: None,
             last_verify_tokens: Vec::new(),
+            last_scored_rows: 0,
             pos: 0,
             max_ctx,
         })
@@ -462,6 +465,7 @@ impl QwenEngine {
         if let Some(dr) = &mut self.drafter {
             dr.reset();
         }
+        self.last_scored_rows = 0;
         self.pos = 0;
     }
 
@@ -966,16 +970,31 @@ impl QwenEngine {
         v
     }
 
-    pub fn prefill(&mut self, tokens: &[u32]) -> Result<u32, String> {
+    fn prefill_chunks(&mut self, tokens: &[u32], score_last: bool) -> Result<Vec<u32>, String> {
         if tokens.is_empty() {
             return Err("prefill requires at least 1 token".into());
         }
-        let mut next = 0u32;
-        for chunk in tokens.chunks(MAX_BATCH) {
-            let (am, _) = self.forward_chunk(chunk, false, None)?;
-            next = *am.last().ok_or("empty argmax from non-empty chunk")?;
+        let n_chunks = tokens.len().div_ceil(MAX_BATCH);
+        let mut last_am = Vec::new();
+        for (ci, chunk) in tokens.chunks(MAX_BATCH).enumerate() {
+            let head = if score_last && ci + 1 == n_chunks {
+                HeadMode::LastRow
+            } else {
+                HeadMode::None
+            };
+            let (am, _) = self.forward_chunk_with_head(chunk, head, None)?;
+            if score_last && ci + 1 == n_chunks {
+                last_am = am;
+            }
         }
-        Ok(next)
+        Ok(last_am)
+    }
+
+    pub fn prefill(&mut self, tokens: &[u32]) -> Result<u32, String> {
+        let am = self.prefill_chunks(tokens, true)?;
+        am.last()
+            .copied()
+            .ok_or_else(|| "empty argmax from final prefill chunk".into())
     }
 
     pub fn score(&mut self, tokens: &[u32]) -> Result<(f64, usize), String> {
@@ -1014,27 +1033,31 @@ impl ServeBackend for QwenEngine {
         QwenEngine::reset(self);
     }
 
-    fn step(&mut self, groups: &[(usize, &[u32], bool)]) -> Vec<RowOut> {
+    fn step(&mut self, groups: &[(usize, &[u32], StepMode)]) -> Vec<RowOut> {
         assert_eq!(
             groups.len(),
             1,
             "QwenEngine serve currently supports n_slots = 1"
         );
-        let (_, tokens, commit) = groups[0];
-        if commit {
-            let mut last_am = Vec::new();
-            for chunk in tokens.chunks(MAX_BATCH) {
-                let (am, _) = self
-                    .forward_chunk(chunk, false, None)
+        let (_, tokens, mode) = groups[0];
+        match mode {
+            StepMode::PrefillOnly => {
+                self.prefill_chunks(tokens, false)
                     .expect("qwen prefill chunk");
-                last_am = am;
+                Vec::new()
             }
-            last_am.into_iter().map(|token| RowOut { token }).collect()
-        } else {
-            self.last_verify_tokens.clear();
-            self.last_verify_tokens.extend_from_slice(tokens);
-            let am = self.verify_block(tokens).expect("qwen verify block");
-            am.into_iter().map(|token| RowOut { token }).collect()
+            StepMode::PrefillLast => self
+                .prefill_chunks(tokens, true)
+                .expect("qwen prefill final chunk")
+                .into_iter()
+                .map(|token| RowOut { token })
+                .collect(),
+            StepMode::VerifyAll => {
+                self.last_verify_tokens.clear();
+                self.last_verify_tokens.extend_from_slice(tokens);
+                let am = self.verify_block(tokens).expect("qwen verify block");
+                am.into_iter().map(|token| RowOut { token }).collect()
+            }
         }
     }
 
