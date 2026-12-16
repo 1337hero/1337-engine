@@ -302,7 +302,7 @@ unsafe extern "C" {
         hidden: *mut f32,
         hc_dim: i32,
         b: i32,
-        state_pos: i32,
+        state_pos_ptr: *const i32,
         commit: i32,
     );
     pub fn fk_gdn_conv(
@@ -314,7 +314,7 @@ unsafe extern "C" {
         conv_dim: i32,
         in_stride: i32,
         b: i32,
-        state_pos: i32,
+        state_pos_ptr: *const i32,
         commit: i32,
     );
     pub fn fk_gdn_step(
@@ -361,7 +361,7 @@ unsafe extern "C" {
         hq: i32,
         hkv: i32,
         kv_stride: i32,
-        pos0: i32,
+        pos0_ptr: *const i32,
         rotary_dim: i32,
         rope_theta: f32,
         b: i32,
@@ -380,7 +380,7 @@ unsafe extern "C" {
         q_head_start: i32,
         kv_head_start: i32,
         kv_group_size: i32,
-        pos0: i32,
+        pos0_ptr: *const i32,
         b: i32,
     );
     pub fn fk_qsa_idx_qk(
@@ -389,7 +389,7 @@ unsafe extern "C" {
         q_nw: *const u16,
         q_out: *mut f32,
         k_out: *mut f32,
-        pos0: i32,
+        pos0_ptr: *const i32,
         b: i32,
     );
     pub fn fk_qsa_idx_finalize(
@@ -399,7 +399,7 @@ unsafe extern "C" {
         tail: *mut f32,
         tail_steps: *mut f32,
         kc_out: *mut u16,
-        pos0: i32,
+        pos0_ptr: *const i32,
         b: i32,
         commit: i32,
     );
@@ -408,7 +408,7 @@ unsafe extern "C" {
         idx_q: *const f32,
         kc: *const u16,
         scores: *mut f32,
-        pos0: i32,
+        pos0_ptr: *const i32,
         b: i32,
         stride: i32,
     );
@@ -417,7 +417,7 @@ unsafe extern "C" {
         scores: *const f32,
         sel: *mut i32,
         sel_n: *mut i32,
-        pos0: i32,
+        pos0_ptr: *const i32,
         b: i32,
         stride: i32,
     );
@@ -436,7 +436,7 @@ unsafe extern "C" {
         q_head_start: i32,
         kv_head_start: i32,
         kv_group_size: i32,
-        pos0: i32,
+        pos0_ptr: *const i32,
         b: i32,
     );
     pub fn fk_qsa_attn_merge(
@@ -526,15 +526,21 @@ unsafe extern "C" {
         gain: *const u16,
         rows: i32,
         heads: i32,
-        pos0: i32,
+        pos0_ptr: *const i32,
         eps: f32,
     );
-    pub fn fk_df2_ring_write(s: Stream, src: *const f32, ring: *mut u16, rows: i32, pos0: i32);
+    pub fn fk_df2_ring_write(
+        s: Stream,
+        src: *const f32,
+        ring: *mut u16,
+        rows: i32,
+        pos0_ptr: *const i32,
+    );
     pub fn fk_df2_embed_block(
         s: Stream,
         u8_w: *const u8,
         scale: *const u16,
-        anchor_id: i32,
+        anchor_id_ptr: *const i32,
         mask_id: i32,
         out: *mut f32,
     );
@@ -555,7 +561,7 @@ unsafe extern "C" {
         bk: *const f32,
         bv: *const f32,
         o: *mut f32,
-        pos0: i32,
+        pos0_ptr: *const i32,
     );
     pub fn fk_df2_top16(
         s: Stream,
