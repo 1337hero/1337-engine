@@ -15,8 +15,8 @@ All benchmarks target ArchBox (3x R9700, 96 GB total VRAM, 128 GB DDR4) using lo
 
 | Tier | Model | Arch (`3 GDN : 1 Attn`) | Target TP | Current `1337` | Radiance R9700 baseline | Goal |
 |---|---|---|---|---|---|---|
-| Dense | `Qwen3.8-27B` | 64L (`qwen3_5`), 1-stream RMS, dense GQA, SwiGLU | `TP=1, 2, 3` | Parity verified (`0.99998` cos vs CPU oracle); `plain8`: `19.3 / 31.4 / 38.4 tok/s` B=1 (`TP=1/2/3`) | `59-74 tok/s` (TP=2) | Match or beat Radiance on TP=2; scale to TP=3 |
-| Mid MoE | `Qwen4-35B-A3B` | 40L (`qwen4_moe`), 4-stream HC, QSA, 256 exp, L1 PLE | `TP=2` | `81 tok/s` B=1, `164-277 tok/s` DFlash2, `709 tok/s` prefill | `111 tok/s` B=1, `319-381 tok/s` DFlash2, `9.9k tok/s` prefill | `110+ tok/s` B=1, `400+ tok/s` tree spec, `10k+ tok/s` prefill |
+| Dense | `Qwen3.8-27B` | 64L (`qwen3_5`), 1-stream RMS, dense GQA, SwiGLU | `TP=1, 2, 3` | Parity verified (`0.99998` cos vs CPU oracle); `plain8`: `33.2 tok/s` B=1 (`TP=2`, HIP graphs; `19.3 / 31.4 / 38.4` pre-graph `TP=1/2/3`) | `59-74 tok/s` (TP=2) | Match or beat Radiance on TP=2; scale to TP=3 |
+| Mid MoE | `Qwen4-35B-A3B` | 40L (`qwen4_moe`), 4-stream HC, QSA, 256 exp, L1 PLE | `TP=2` | `90.5 tok/s` B=1 (`11.06 ms`), `131.1 tok/s` greedy DFlash2 (2.82 accept), `22.1 ms` N=16 verify, `709 tok/s` prefill | `111 tok/s` B=1, `319-381 tok/s` DFlash2, `9.9k tok/s` prefill | `110+ tok/s` B=1, `400+ tok/s` tree spec, `10k+ tok/s` prefill |
 | Big MoE | `Qwen3.8-Flash-Next` | 48L (`qwen4_exp`), 4-stream HC, QSA, 512 exp, L1 PLE | `TP=3` | Engine/planner ready (`qwen4_exp`, `TP=3`, host PLE); no local checkpoint yet | `203.8 tok/s` (TP=2, PCIe-bound) | 100% VRAM experts on TP=3 (`~21 GiB/card`), host-pinned L1 PLE, `250+ tok/s` |
 
 ## Stage 1: unified Qwen geometry, `TP=1/2/3`, and BAR1 P2P
@@ -36,8 +36,7 @@ Generalize the Qwen4 TP=2 engine to cover the `qwen4_moe`, `qwen4_exp`, and `qwe
 
 ## Stage 1.A: HIP graphs, RDNA4 occupancy, and ISA gating
 
-> **Status:** Not started. Pulled forward from Stage 2 because the graph win is the
-> measurement baseline for every other Stage 2 change.
+> **Status:** Complete (`f1d712e`–`e483cf9`). Hot kernels are at 50–72 VGPR / 0 scratch / 16 waves per SIMD (`build.rs` gated). Per-rank HIP graphs moved `Qwen4-35B-A3B` `TP=2` `B=1` from `11.82` to `11.06 ms/step` (`84.6` -> `90.5 tok/s`, `+7.0%`), DFlash2 greedy from `127.1` to `131.1 tok/s` (`+3.1%`), `N=16` verify to `22.10 ms/step`, and `Qwen3.8-27B` `TP=2` `B=1` from `31.30` to `30.16 ms/step` (`31.9` -> `33.2 tok/s`, `+4.1%`) with zero-diff greedy parity across below- and above-budget QSA.
 
 Cut the ~2400 host kernel launches per `B=1` step (~28 per rank per GDN layer, ~36 per
 QSA layer, 40 layers, `TP=2`) and stop guessing at the kernel ISA.
