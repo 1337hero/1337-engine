@@ -20,6 +20,8 @@ const RING_BYTES: usize = 192 << 20;
 const DEFAULT_ITERS: usize = 20;
 const DEFAULT_TRIALS: usize = 5;
 const MIN_SNR_DB: f64 = 35.0;
+const DEFAULT_ROUTING_SEED: u64 = 25;
+const DEFAULT_MIX: f32 = 0.5;
 
 pub fn run(args: &[String]) -> ExitCode {
     let mut do_verify = true;
@@ -27,11 +29,41 @@ pub fn run(args: &[String]) -> ExitCode {
     let mut only: Option<String> = None;
     let mut iters = DEFAULT_ITERS;
     let mut trials = DEFAULT_TRIALS;
+    let mut routing_seed = DEFAULT_ROUTING_SEED;
+    let mut mix = DEFAULT_MIX;
+    let mut scan = 0usize;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--verify-only" => do_bench = false,
             "--bench-only" => do_verify = false,
+            "--routing-seed" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse().ok()) {
+                    Some(v) => routing_seed = v,
+                    None => {
+                        eprintln!("kbench: --routing-seed needs a u64");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--mix" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<f32>().ok()) {
+                    Some(v) if (0.0..=1.0).contains(&v) => mix = v,
+                    _ => {
+                        eprintln!("kbench: --mix needs a number in 0..=1");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            "--scan-seeds" => {
+                i += 1;
+                scan = args
+                    .get(i)
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(DEFAULT_TRIALS);
+            }
             "--kernel" => {
                 i += 1;
                 match args.get(i) {
@@ -64,6 +96,10 @@ pub fn run(args: &[String]) -> ExitCode {
         i += 1;
     }
 
+    if scan > 0 {
+        return scan_seeds(scan);
+    }
+
     let ndev = hip::init();
     if ndev == 0 {
         eprintln!("kbench: no HIP devices");
@@ -78,7 +114,7 @@ pub fn run(args: &[String]) -> ExitCode {
     }
     if do_bench
         && !failed
-        && let Err(e) = bench_all(s, only.as_deref(), iters, trials)
+        && let Err(e) = bench_all(s, only.as_deref(), iters, trials, routing_seed, mix)
     {
         eprintln!("kbench: bench failed: {e}");
         failed = true;
@@ -97,6 +133,37 @@ fn wanted(only: Option<&str>, name: &str) -> bool {
         None | Some("all") => true,
         Some(k) => name.contains(k),
     }
+}
+
+/// CPU-only scan of routing seeds: prints n_groups and cnt histogram per seed.
+fn scan_seeds(n: usize) -> ExitCode {
+    println!("seed\tn_groups\tcnt1\tcnt2\tcnt3+\tmax_cnt");
+    let mut groups = Vec::with_capacity(n);
+    for seed in 0..n as u64 {
+        let r = make_routing(16, seed);
+        let mut hist = [0usize; 3];
+        for &c in &r.grp_cnt {
+            hist[((c as usize).saturating_sub(1)).min(2)] += 1;
+        }
+        let max_cnt = r.grp_cnt.iter().copied().max().unwrap_or(0);
+        println!(
+            "{seed}\t{}\t{}\t{}\t{}\t{max_cnt}",
+            r.n_groups, hist[0], hist[1], hist[2]
+        );
+        groups.push(r.n_groups);
+    }
+    let mut sorted = groups.clone();
+    sorted.sort_unstable();
+    let at = |p: f64| sorted[((sorted.len() as f64 - 1.0) * p).round() as usize];
+    println!(
+        "n_groups: min={} p50={} p75={} p90={} max={}",
+        sorted[0],
+        at(0.5),
+        at(0.75),
+        at(0.9),
+        sorted[sorted.len() - 1]
+    );
+    ExitCode::SUCCESS
 }
 
 // ---------------------------------------------------------------------------
@@ -261,29 +328,168 @@ fn report_check(name: &str, (snr, max_abs): (f64, f64)) -> Result<(), String> {
 // Correctness gates
 // ---------------------------------------------------------------------------
 
+const TWO: [usize; 2] = [0, 1];
+const TWO_B: [usize; 2] = [2, 3];
+const ONE: [usize; 1] = [0];
+const ONE_B: [usize; 1] = [1];
+const ALL16: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
 fn verify_all(s: hip::Stream, only: Option<&str>) -> Result<(), String> {
     if wanted(only, "plain8_tiled") {
-        report_check("plain8_tiled", verify_plain8(s)?)?;
+        for n in [1usize, 8, 16] {
+            report_check(&format!("plain8_tiled_n{n}"), verify_plain8(s, n)?)?;
+        }
     }
     if wanted(only, "moe_grouped_gu") {
-        report_check("moe_grouped_gu", verify_moe(s, 32, 512, true)?)?;
+        report_check(
+            "moe_grouped_gu",
+            verify_moe_case(
+                s,
+                32,
+                512,
+                true,
+                &[false, true],
+                &[(0, &TWO), (1, &TWO_B)],
+                4,
+            )?,
+        )?;
+        report_check(
+            "moe_grouped_gu_cnt1",
+            verify_moe_case(
+                s,
+                32,
+                512,
+                true,
+                &[false, true],
+                &[(0, &ONE), (1, &ONE_B)],
+                2,
+            )?,
+        )?;
+        report_check(
+            "moe_grouped_gu_cnt16",
+            verify_moe_case(s, 32, 512, true, &[true], &[(0, &ALL16)], 1)?,
+        )?;
+        report_check(
+            "moe_grouped_gu_t4",
+            verify_moe_case(s, 32, 512, true, &[false], &[(0, &TWO)], 1)?,
+        )?;
+        report_check(
+            "moe_grouped_gu_t6",
+            verify_moe_case(s, 32, 512, true, &[true], &[(0, &TWO)], 1)?,
+        )?;
+        report_check(
+            "moe_grouped_gu_real",
+            verify_moe_case(
+                s,
+                GU_ROWS,
+                HIDDEN,
+                true,
+                &[false, true],
+                &[(0, &TWO), (1, &TWO_B)],
+                4,
+            )?,
+        )?;
     }
     if wanted(only, "moe_grouped_down") {
-        report_check("moe_grouped_down", verify_moe(s, 128, 256, true)?)?;
+        report_check(
+            "moe_grouped_down",
+            verify_moe_case(
+                s,
+                128,
+                256,
+                true,
+                &[false, true],
+                &[(0, &TWO), (1, &TWO_B)],
+                4,
+            )?,
+        )?;
+        report_check(
+            "moe_grouped_down_cnt1",
+            verify_moe_case(
+                s,
+                128,
+                256,
+                true,
+                &[false, true],
+                &[(0, &ONE), (1, &ONE_B)],
+                2,
+            )?,
+        )?;
+        report_check(
+            "moe_grouped_down_cnt16",
+            verify_moe_case(s, 128, 256, true, &[true], &[(0, &ALL16)], 1)?,
+        )?;
+        report_check(
+            "moe_grouped_down_real",
+            verify_moe_case(
+                s,
+                HIDDEN,
+                INTER_LOCAL,
+                true,
+                &[false, true],
+                &[(0, &TWO), (1, &TWO_B)],
+                4,
+            )?,
+        )?;
     }
     if wanted(only, "moe_pairs_gu") {
-        report_check("moe_pairs_gu", verify_moe(s, 32, 512, false)?)?;
+        report_check(
+            "moe_pairs_gu",
+            verify_moe_case(
+                s,
+                32,
+                512,
+                false,
+                &[false, true],
+                &[(0, &TWO), (1, &TWO_B)],
+                0,
+            )?,
+        )?;
+        report_check(
+            "moe_pairs_gu_real",
+            verify_moe_case(
+                s,
+                GU_ROWS,
+                HIDDEN,
+                false,
+                &[false, true],
+                &[(0, &TWO), (1, &TWO_B)],
+                0,
+            )?,
+        )?;
     }
     if wanted(only, "moe_pairs_down") {
-        report_check("moe_pairs_down", verify_moe(s, 128, 256, false)?)?;
+        report_check(
+            "moe_pairs_down",
+            verify_moe_case(
+                s,
+                128,
+                256,
+                false,
+                &[false, true],
+                &[(0, &TWO), (1, &TWO_B)],
+                0,
+            )?,
+        )?;
+        report_check(
+            "moe_pairs_down_real",
+            verify_moe_case(
+                s,
+                HIDDEN,
+                INTER_LOCAL,
+                false,
+                &[false, true],
+                &[(0, &TWO), (1, &TWO_B)],
+                0,
+            )?,
+        )?;
     }
     Ok(())
 }
 
-fn verify_plain8(s: hip::Stream) -> Result<(f64, f64), String> {
+fn verify_plain8(s: hip::Stream, n: usize) -> Result<(f64, f64), String> {
     let rows = 64usize;
     let cols = 128usize;
-    let n = 8usize;
     let ntr = rows / 16;
     let nb = cols / 32;
     let mut rng = Rng::new(0x50_41_49_4E_38);
@@ -361,26 +567,33 @@ fn verify_plain8(s: hip::Stream) -> Result<(f64, f64), String> {
     Ok(snr_db(&y, &ref_y))
 }
 
-fn verify_moe(
+/// Run one MoE case (grouped or pairs) and compare against the CPU oracle.
+///
+/// `groups` lists `(expert, pairs)`; pair index equals token index so both the
+/// grouped `grp_toks` path and the k256 `p`-as-token path are exercised.
+/// `max_groups` may exceed `groups.len()` to exercise the empty-group early return.
+fn verify_moe_case(
     s: hip::Stream,
     rows: usize,
     cols: usize,
     grouped: bool,
+    is_t6: &[bool],
+    groups: &[(usize, &[usize])],
+    max_groups: usize,
 ) -> Result<(f64, f64), String> {
-    let n_pairs = 4usize;
-    let tok_of_pair = [0usize, 1, 2, 3];
-    let exp_of_pair = [0usize, 1, 0, 1];
-    let is_t6 = [false, true];
+    let n_experts = is_t6.len();
+    let n_pairs: usize = groups.iter().map(|(_, ps)| ps.len()).sum();
     let nb = cols / 32;
-    let mut rng = Rng::new(0x4D_4F_E0 ^ (rows as u64) ^ ((cols as u64) << 20));
+    let mut rng =
+        Rng::new(0x4D_4F_E0 ^ (rows as u64) ^ ((cols as u64) << 20) ^ ((n_pairs as u64) << 44));
 
     let mut streams: Vec<u32> = Vec::new();
-    let mut word_off = [0i64; 2];
+    let mut word_off = vec![0i64; n_experts];
     let mut decoded: Vec<Vec<u8>> = Vec::new();
-    let mut srow_bits = vec![0u16; 2 * rows];
-    let mut srow_f32 = vec![0f32; 2 * rows];
-    let mut units = [0f32; 2];
-    for e in 0..2 {
+    let mut srow_bits = vec![0u16; n_experts * rows];
+    let mut srow_f32 = vec![0f32; n_experts * rows];
+    let mut units = vec![0f32; n_experts];
+    for e in 0..n_experts {
         let ct = CodeType::from_str(if is_t6[e] { "t6" } else { "t4" })
             .ok_or_else(|| format!("unknown codec for expert {e}"))?;
         let w_words = if is_t6[e] { 48 } else { 32 };
@@ -401,11 +614,20 @@ fn verify_moe(
         }
         units[e] = 0.01 + 0.05 * rng.unit();
     }
+
+    let mut exp_of_pair = vec![0usize; n_pairs];
+    for &(e, pairs) in groups {
+        for &p in pairs {
+            exp_of_pair[p] = e;
+        }
+    }
+
     let (xq, xd, xtot) = make_activations(cols, n_pairs, 0xBEEF);
 
     let d_streams = hip::DevBuf::from_slice(&streams, s);
     let d_word_off = hip::DevBuf::from_slice(&word_off, s);
-    let d_is_t6 = hip::DevBuf::from_slice(&[0u8, 1u8], s);
+    let is_t6_u8: Vec<u8> = is_t6.iter().map(|&b| u8::from(b)).collect();
+    let d_is_t6 = hip::DevBuf::from_slice(&is_t6_u8, s);
     let d_srow = hip::DevBuf::from_slice(&srow_bits, s);
     let d_units = hip::DevBuf::from_slice(&units, s);
     let d_xq = hip::DevBuf::from_slice(&xq, s);
@@ -413,27 +635,21 @@ fn verify_moe(
     let d_xtot = hip::DevBuf::from_slice(&xtot, s);
     let d_y = hip::DevBuf::<f32>::new(n_pairs * rows);
 
-    let tok_idx: Vec<i32> = tok_of_pair.iter().map(|&t| t as i32).collect();
-    let exp_ids: Vec<i32> = exp_of_pair.iter().map(|&e| e as i32).collect();
     if grouped {
-        let mut grp_exp = vec![0i32; 2];
-        let mut grp_cnt = vec![0i32; 2];
-        let mut grp_pairs = vec![0i32; 32];
-        let mut grp_toks = vec![0i32; 32];
-        for e in 0..2usize {
-            grp_exp[e] = e as i32;
-            let mut cnt = 0usize;
-            for p in 0..n_pairs {
-                if exp_of_pair[p] == e {
-                    grp_pairs[e * 16 + cnt] = p as i32;
-                    grp_toks[e * 16 + cnt] = tok_of_pair[p] as i32;
-                    cnt += 1;
-                }
+        let n_groups = groups.len();
+        let mut grp_exp = vec![0i32; n_groups];
+        let mut grp_cnt = vec![0i32; n_groups];
+        let mut grp_pairs = vec![0i32; n_groups * 16];
+        let mut grp_toks = vec![0i32; n_groups * 16];
+        for (g, &(e, pairs)) in groups.iter().enumerate() {
+            grp_exp[g] = e as i32;
+            grp_cnt[g] = pairs.len() as i32;
+            for (i, &p) in pairs.iter().enumerate() {
+                grp_pairs[g * 16 + i] = p as i32;
+                grp_toks[g * 16 + i] = p as i32;
             }
-            grp_cnt[e] = cnt as i32;
         }
-        let n_groups = [2i32];
-        let d_n_groups = hip::DevBuf::from_slice(&n_groups, s);
+        let d_n_groups = hip::DevBuf::from_slice(&[n_groups as i32], s);
         let d_grp_exp = hip::DevBuf::from_slice(&grp_exp, s);
         let d_grp_cnt = hip::DevBuf::from_slice(&grp_cnt, s);
         let d_grp_pairs = hip::DevBuf::from_slice(&grp_pairs, s);
@@ -449,7 +665,7 @@ fn verify_moe(
                 d_units.ptr(),
                 rows as i32,
                 cols as i32,
-                2,
+                max_groups.max(n_groups) as i32,
                 d_n_groups.ptr(),
                 d_grp_exp.ptr(),
                 d_grp_cnt.ptr(),
@@ -463,6 +679,8 @@ fn verify_moe(
             );
         }
     } else {
+        let tok_idx: Vec<i32> = (0..n_pairs as i32).collect();
+        let exp_ids: Vec<i32> = exp_of_pair.iter().map(|&e| e as i32).collect();
         let d_tok_idx = hip::DevBuf::from_slice(&tok_idx, s);
         let d_exp_ids = hip::DevBuf::from_slice(&exp_ids, s);
         // SAFETY: every device buffer is live and sized for the requested shape.
@@ -496,7 +714,7 @@ fn verify_moe(
     let mut ref_y = vec![0f64; n_pairs * rows];
     for p in 0..n_pairs {
         let e = exp_of_pair[p];
-        let b = tok_of_pair[p];
+        let b = p;
         let centre = if is_t6[e] {
             28800.0 / 256.0
         } else {
@@ -708,6 +926,7 @@ fn moe_setup(
     batch: usize,
     routing_seed: u64,
     seed: u64,
+    mix: f32,
 ) -> MoeSetup {
     let routing = make_routing(batch, routing_seed);
     let n_pairs = batch * TOP_K;
@@ -720,8 +939,9 @@ fn moe_setup(
     let mut units = vec![0f32; N_EXPERTS];
     let mut rng = Rng::new(seed);
     let mut layer_words = 0usize;
+    let n_t6 = (mix * used.len() as f32).round() as usize;
     for (slot, &e) in used.iter().enumerate() {
-        let t6 = slot % 2 == 1;
+        let t6 = slot < n_t6;
         is_t6[e] = u8::from(t6);
         let w_words = if t6 { 48 } else { 32 };
         word_off[e] = layer_words as i64;
@@ -836,6 +1056,8 @@ fn bench_all(
     only: Option<&str>,
     iters: usize,
     trials: usize,
+    routing_seed: u64,
+    mix: f32,
 ) -> Result<(), String> {
     let mut n16 = 0.0f64;
     let mut n1 = 0.0f64;
@@ -852,28 +1074,28 @@ fn bench_all(
         }
     }
     if wanted(only, "moe_gu_n16") {
-        let set = moe_setup(s, GU_ROWS, HIDDEN, 16, 0x1234_5678, 0xAA);
+        let set = moe_setup(s, GU_ROWS, HIDDEN, 16, routing_seed, 0xAA, mix);
         let graph = capture_grouped(&set, s);
         let us = time_graph(&graph, s, set.layers, iters, trials);
         println!("METRIC moe_gu_n16_us={us:.2}");
         n16 += us;
     }
     if wanted(only, "moe_down_n16") {
-        let set = moe_setup(s, HIDDEN, INTER_LOCAL, 16, 0x1234_5678, 0xBB);
+        let set = moe_setup(s, HIDDEN, INTER_LOCAL, 16, routing_seed, 0xBB, mix);
         let graph = capture_grouped(&set, s);
         let us = time_graph(&graph, s, set.layers, iters, trials);
         println!("METRIC moe_down_n16_us={us:.2}");
         n16 += us;
     }
     if wanted(only, "moe_gu_n1") {
-        let set = moe_setup(s, GU_ROWS, HIDDEN, 1, 0x8765_4321, 0xCC);
+        let set = moe_setup(s, GU_ROWS, HIDDEN, 1, routing_seed, 0xCC, mix);
         let graph = capture_pairs(&set, s);
         let us = time_graph(&graph, s, set.layers, iters, trials);
         println!("METRIC moe_gu_n1_us={us:.2}");
         n1 += us;
     }
     if wanted(only, "moe_down_n1") {
-        let set = moe_setup(s, HIDDEN, INTER_LOCAL, 1, 0x8765_4321, 0xDD);
+        let set = moe_setup(s, HIDDEN, INTER_LOCAL, 1, routing_seed, 0xDD, mix);
         let graph = capture_pairs(&set, s);
         let us = time_graph(&graph, s, set.layers, iters, trials);
         println!("METRIC moe_down_n1_us={us:.2}");
