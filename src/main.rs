@@ -30,7 +30,8 @@ usage: 1337-engine <command> <model-dir|model.fitq> [args]
   score    <text|->               exact prompt NLL and perplexity
   gen      <prompt> [flags]       greedy generation (auto-loads sibling DFlash2 drafter)
              --n N --ctx N --raw --no-think --draft <dir> --no-draft --tp N --ple-host
-  bench                           B=1 / B=8 decode benchmark + per-kernel profile
+  bench                           B=1 / B=8 decode, prefill, and per-kernel profile
+             --prefill N (default 2048, max 4096)
   qsa-oracle [full|parity] [N] [--out DIR] [--perturb R]
                                   fp32 CPU QSA indexer ground truth (default /tmp/qsa_oracle)
   parity   <out-dir>              fp32 CPU oracle checkpoints, same layout as dump-oracle
@@ -438,8 +439,65 @@ fn gen_cmd(dir: &Path, args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+const BENCH_CTX: usize = 4096;
+const BENCH_PREFILL_RUNS: usize = 3;
+const BENCH_PREFILL_DEFAULT: usize = 2048;
+
+fn parse_prefill_tokens(args: &[String]) -> Result<usize, String> {
+    let Some(raw) = opt(args, "--prefill") else {
+        return Ok(BENCH_PREFILL_DEFAULT);
+    };
+    match raw.parse::<usize>() {
+        Ok(n) if (1..=BENCH_CTX).contains(&n) => Ok(n),
+        _ => Err(format!(
+            "invalid --prefill value {raw:?} (expected 1..={BENCH_CTX})"
+        )),
+    }
+}
+
+fn prefill_prompt(seed: &[u32], n_tokens: usize) -> Vec<u32> {
+    (0..n_tokens).map(|i| seed[i % seed.len()]).collect()
+}
+
+fn bench_prefill(eng: &mut qwen::engine::QwenEngine, seed: &[u32], n_tokens: usize) {
+    let ids = prefill_prompt(seed, n_tokens);
+    let chunks = n_tokens.div_ceil(qwen::engine::MAX_BATCH);
+    let mut best = f64::INFINITY;
+    let mut sum = 0.0;
+    for run in 0..=BENCH_PREFILL_RUNS {
+        eng.reset();
+        let t0 = Instant::now();
+        if let Err(e) = eng.prefill(&ids) {
+            eprintln!("prefill bench failed: {e}");
+            return;
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if run > 0 {
+            best = best.min(ms);
+            sum += ms;
+        }
+    }
+    let mean = sum / BENCH_PREFILL_RUNS as f64;
+    println!(
+        "\n=== Prefill ({n_tokens} tok, {chunks} chunks of {}, 1 warmup + {BENCH_PREFILL_RUNS} runs) ===",
+        qwen::engine::MAX_BATCH
+    );
+    println!(
+        "  best {best:.1} ms ({:.0} tok/s) | mean {mean:.1} ms ({:.0} tok/s)",
+        n_tokens as f64 * 1000.0 / best,
+        n_tokens as f64 * 1000.0 / mean,
+    );
+}
+
 fn bench_cmd(dir: &Path, args: &[String]) -> ExitCode {
-    let mut eng = match load_engine(dir, 4096, args) {
+    let prefill_tokens = match parse_prefill_tokens(args) {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut eng = match load_engine(dir, BENCH_CTX, args) {
         Ok(e) => e,
         Err(e) => {
             eprintln!("load: {e}");
@@ -500,6 +558,7 @@ fn bench_cmd(dir: &Path, args: &[String]) -> ExitCode {
         }
         Err(e) => eprintln!("microbench skipped: {e}"),
     }
+    bench_prefill(&mut eng, &prompt, prefill_tokens);
     ExitCode::SUCCESS
 }
 
@@ -875,5 +934,33 @@ mod qsa_cli_tests {
                 "expected error for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn prefill_tokens_flag_defaults_and_bounds() {
+        assert_eq!(parse_prefill_tokens(&[]).unwrap(), 2048);
+        assert_eq!(
+            parse_prefill_tokens(&vec_args(&["--prefill", "640"])).unwrap(),
+            640
+        );
+        for bad in [
+            &["--prefill", "0"],
+            &["--prefill", "-1"],
+            &["--prefill", "abc"],
+            &["--prefill", "4097"],
+        ] {
+            assert!(
+                parse_prefill_tokens(&vec_args(bad)).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prefill_prompt_repeats_seed_to_exact_length() {
+        let seed = [7u32, 9, 11];
+        assert_eq!(prefill_prompt(&seed, 8), vec![7, 9, 11, 7, 9, 11, 7, 9]);
+        assert_eq!(prefill_prompt(&seed, 3), seed);
+        assert!(prefill_prompt(&seed, 0).is_empty());
     }
 }
