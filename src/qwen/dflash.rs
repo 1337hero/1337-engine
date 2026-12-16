@@ -47,6 +47,7 @@ struct Df2Layer {
 }
 
 pub struct DFlash2Drafter {
+    draft_graph: Option<(usize, usize, hip::CapturedGraph)>,
     dev: usize,
     s: Stream,
     fc: PackedDev,
@@ -87,6 +88,10 @@ pub struct DFlash2Drafter {
     xq: DevBuf<i8>,
     xd: DevBuf<f32>,
     xtot: DevBuf<f32>,
+    ctx_pos_buf: DevBuf<i32>,
+    draft_meta_buf: DevBuf<i32>,
+    host_ctx_pos: Box<[i32; 1]>,
+    host_draft_meta: Box<[i32; 2]>,
 }
 
 const DF2_XS: usize = 64;
@@ -234,6 +239,7 @@ impl DFlash2Drafter {
         );
 
         Ok(Self {
+            draft_graph: None,
             dev,
             s,
             fc,
@@ -271,6 +277,10 @@ impl DFlash2Drafter {
             xq: DevBuf::new(320 * DF2_XS * 32),
             xd: DevBuf::new(320 * DF2_XS),
             xtot: DevBuf::new(DF2_XS),
+            ctx_pos_buf: DevBuf::new(1),
+            draft_meta_buf: DevBuf::new(2),
+            host_ctx_pos: Box::new([0]),
+            host_draft_meta: Box::new([0, 0]),
         })
     }
 
@@ -327,6 +337,13 @@ impl DFlash2Drafter {
         assert!(m <= DF2_XS);
         hip::set_device(self.dev);
         let pos0 = self.ctx_pos;
+        self.host_ctx_pos[0] = i32::try_from(pos0).expect("drafter ctx_pos overflow");
+        // SAFETY: `self.host_ctx_pos` is heap-pinned on `self`; callers synchronize `self.s`
+        // before the next `store_context` call or drop.
+        unsafe {
+            self.ctx_pos_buf
+                .upload(self.host_ctx_pos.as_slice(), self.s)
+        };
         unsafe {
             hip::fk_df2_cat5(
                 self.s,
@@ -360,7 +377,7 @@ impl DFlash2Drafter {
                     l.k_norm.ptr(),
                     m as i32,
                     2,
-                    pos0 as i32,
+                    self.ctx_pos_buf.ptr(),
                     EPS,
                 );
                 hip::fk_df2_ring_write(
@@ -368,36 +385,30 @@ impl DFlash2Drafter {
                     self.ck.ptr(),
                     self.kr[i].ptr(),
                     m as i32,
-                    pos0 as i32,
+                    self.ctx_pos_buf.ptr(),
                 );
                 hip::fk_df2_ring_write(
                     self.s,
                     self.cv.ptr(),
                     self.vr[i].ptr(),
                     m as i32,
-                    pos0 as i32,
+                    self.ctx_pos_buf.ptr(),
                 );
             }
         }
         self.ctx_pos += m;
     }
 
-    /// Run the 5-layer DFlash2 draft block for `(anchor_id, pos0)`, leaving normalized `[7, 2048]`
-    /// hidden states in `self.h_draft` ready for the target's shared TP=2 `lm_head`.
-    pub fn draft_hidden(
-        &self,
-        embed_u8: *const u8,
-        embed_scale: *const u16,
-        anchor_id: u32,
-        pos0: usize,
-    ) {
-        hip::set_device(self.dev);
+    fn launch_draft_hidden_kernels(&self, embed_u8: *const u8, embed_scale: *const u16) {
+        let pos0_ptr = self.draft_meta_buf.ptr();
+        // SAFETY: `draft_meta_buf` has 2 elements `[pos0, anchor_id]` on `self.dev`.
+        let anchor_ptr = unsafe { pos0_ptr.add(1) };
         unsafe {
             hip::fk_df2_embed_block(
                 self.s,
                 embed_u8,
                 embed_scale,
-                anchor_id as i32,
+                anchor_ptr,
                 DF2_MASK_ID,
                 self.h.ptr(),
             );
@@ -445,7 +456,7 @@ impl DFlash2Drafter {
                     l.q_norm.ptr(),
                     DF2_BLOCK as i32,
                     16,
-                    pos0 as i32,
+                    pos0_ptr,
                     EPS,
                 );
                 hip::fk_df2_hnr(
@@ -455,7 +466,7 @@ impl DFlash2Drafter {
                     l.k_norm.ptr(),
                     DF2_BLOCK as i32,
                     2,
-                    pos0 as i32,
+                    pos0_ptr,
                     EPS,
                 );
                 hip::fk_df2_attn(
@@ -466,7 +477,7 @@ impl DFlash2Drafter {
                     self.bk_buf.ptr(),
                     self.bv_buf.ptr(),
                     self.ao_buf.ptr(),
-                    pos0 as i32,
+                    pos0_ptr,
                 );
             }
             self.run_packed(&l.o_proj, self.ao_buf.ptr(), self.a_buf.ptr(), DF2_BLOCK);
@@ -546,6 +557,49 @@ impl DFlash2Drafter {
                 EPS,
             );
         }
+    }
+
+    /// Run the 5-layer DFlash2 draft block for `(anchor_id, pos0)`, leaving normalized `[7, 2048]`
+    /// hidden states in `self.h_draft` ready for the target's shared TP=2 `lm_head`.
+    pub fn draft_hidden(
+        &mut self,
+        embed_u8: *const u8,
+        embed_scale: *const u16,
+        anchor_id: u32,
+        pos0: usize,
+    ) {
+        hip::set_device(self.dev);
+        self.host_draft_meta[0] = i32::try_from(pos0).expect("drafter pos0 overflow");
+        self.host_draft_meta[1] = i32::try_from(anchor_id).expect("drafter anchor_id overflow");
+        // SAFETY: `self.host_draft_meta` is heap-pinned on `self`; `draft_tokens` synchronizes
+        // `self.s` before returning and before the next `draft_hidden` call or drop.
+        unsafe {
+            self.draft_meta_buf
+                .upload(self.host_draft_meta.as_slice(), self.s);
+        }
+
+        let key = (embed_u8 as usize, embed_scale as usize);
+        let needs_capture = !matches!(&self.draft_graph, Some((u, sc, _)) if (*u, *sc) == key);
+        if needs_capture {
+            hip::sync(self.s);
+            // SAFETY: `self.s` is idle after `hip::sync(self.s)`; all drafter buffers outlive
+            // `self.draft_graph` (which is declared first on `Self`), and `embed_u8`/`embed_scale`
+            // belong to `QwenEngine::ranks[0]` which outlives `self`.
+            let graph = unsafe {
+                hip::CapturedGraph::capture(self.s, |_| {
+                    self.launch_draft_hidden_kernels(embed_u8, embed_scale);
+                })
+            };
+            self.draft_graph = Some((key.0, key.1, graph));
+        }
+
+        let (_, _, graph) = self
+            .draft_graph
+            .as_ref()
+            .expect("draft graph captured above");
+        // SAFETY: `self.draft_meta_buf` upload was queued earlier on `self.s`, and all captured
+        // drafter and rank-0 embedding allocations remain live.
+        unsafe { graph.launch(self.s) };
     }
 
     /// Run candidate selector + greedy path walk on merged global top-16 `(cand, unary)` -> 7 draft tokens.

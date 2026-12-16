@@ -31,8 +31,12 @@ usage: 1337-engine <command> <model-dir|model.fitq> [args]
   score    <text|->               exact prompt NLL and perplexity
   gen      <prompt> [flags]       greedy generation (auto-loads sibling DFlash2 drafter)
              --n N --ctx N --raw --no-think --draft <dir> --no-draft --tp N --ple-host
-  bench                           B=1 / B=8 decode, prefill, and per-kernel profile
-             --prefill N (default 2048, max 4096)
+  bench                           B=1 / B=8 decode, prefill, and layer-0 microbench
+             --prefill N (default 2048, max 4096) --tp N --ple-host
+             --greedy [--n N] [--runs N] [--ctx N] [--think|--no-think] [--prompt TEXT]
+                      [--draft <dir>|--no-draft] --tp N --ple-host
+  profile                         rocprofv3 hardware kernel trace (zero host-sync overhead)
+             [--batch N] [--steps N] [--ctx N] [--tp N] [--ple-host]
   qsa-oracle [full|parity] [N] [--out DIR] [--perturb R]
                                   fp32 CPU QSA indexer ground truth (default /tmp/qsa_oracle)
   parity   <out-dir>              fp32 CPU oracle checkpoints, same layout as dump-oracle
@@ -149,6 +153,7 @@ fn dispatch(cmd: &str, dir: &Path, args: &[String]) -> ExitCode {
         "score" => score_cmd(dir, args),
         "gen" => gen_cmd(dir, args),
         "bench" => bench_cmd(dir, args),
+        "profile" => profile_cmd(dir, args),
         "dump-oracle" => dump_oracle_cmd(dir, args),
         "parity" => parity_cmd(dir, args),
         "qsa-oracle" => qsa_oracle_cmd(dir, args),
@@ -448,17 +453,457 @@ fn gen_cmd(dir: &Path, args: &[String]) -> ExitCode {
 const BENCH_CTX: usize = 4096;
 const BENCH_PREFILL_RUNS: usize = 3;
 const BENCH_PREFILL_DEFAULT: usize = 2048;
+const BENCH_GREEDY_MAX_NEW: usize = 128;
+const BENCH_GREEDY_RUNS: usize = 3;
+const BENCH_GREEDY_MAX_RUNS: usize = 32;
+const BENCH_GREEDY_CTX_MIN: usize = 256;
+const BENCH_GREEDY_CTX_MAX: usize = 131_072;
+const BENCH_GREEDY_PROMPT: &str = "Explain how a ring buffer works in systems programming, then write a concise lock-free single-producer single-consumer ring buffer in Rust with acquire/release atomics.";
 
-fn parse_prefill_tokens(args: &[String]) -> Result<usize, String> {
-    let Some(raw) = opt(args, "--prefill") else {
-        return Ok(BENCH_PREFILL_DEFAULT);
-    };
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GreedyBenchOptions {
+    max_new: usize,
+    runs: usize,
+    ctx: usize,
+    enable_thinking: bool,
+    prompt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BenchMode {
+    Kernel { prefill_tokens: usize },
+    Greedy(GreedyBenchOptions),
+}
+
+fn parse_usize_bounded(flag: &str, raw: &str, min: usize, max: usize) -> Result<usize, String> {
     match raw.parse::<usize>() {
-        Ok(n) if (1..=BENCH_CTX).contains(&n) => Ok(n),
+        Ok(n) if (min..=max).contains(&n) => Ok(n),
         _ => Err(format!(
-            "invalid --prefill value {raw:?} (expected 1..={BENCH_CTX})"
+            "invalid {flag} value {raw:?} (expected {min}..={max})"
         )),
     }
+}
+
+fn parse_bench_mode(args: &[String]) -> Result<BenchMode, String> {
+    let greedy = args.iter().any(|a| a == "--greedy");
+    let mut prefill_tokens = None;
+    let mut max_new = None;
+    let mut runs = None;
+    let mut ctx = None;
+    let mut think: Option<bool> = None;
+    let mut prompt = None;
+
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--greedy" | "--ple-host" | "--no-draft" => {}
+            "--tp" | "--draft" => {
+                iter.next()
+                    .ok_or_else(|| format!("missing value for {arg}"))?;
+            }
+            "--prefill" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --prefill".to_string())?;
+                prefill_tokens = Some(parse_usize_bounded("--prefill", raw, 1, BENCH_CTX)?);
+            }
+            "--n" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --n".to_string())?;
+                max_new = Some(parse_usize_bounded("--n", raw, 1, BENCH_CTX)?);
+            }
+            "--runs" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --runs".to_string())?;
+                runs = Some(parse_usize_bounded(
+                    "--runs",
+                    raw,
+                    1,
+                    BENCH_GREEDY_MAX_RUNS,
+                )?);
+            }
+            "--ctx" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --ctx".to_string())?;
+                ctx = Some(parse_usize_bounded(
+                    "--ctx",
+                    raw,
+                    BENCH_GREEDY_CTX_MIN,
+                    BENCH_GREEDY_CTX_MAX,
+                )?);
+            }
+            "--think" => {
+                if think == Some(false) {
+                    return Err("cannot combine --think and --no-think".to_string());
+                }
+                think = Some(true);
+            }
+            "--no-think" => {
+                if think == Some(true) {
+                    return Err("cannot combine --think and --no-think".to_string());
+                }
+                think = Some(false);
+            }
+            "--prompt" => {
+                let text = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --prompt".to_string())?;
+                if text.is_empty() {
+                    return Err("--prompt must not be empty".to_string());
+                }
+                prompt = Some(text.clone());
+            }
+            other => return Err(format!("unknown bench argument {other:?}")),
+        }
+    }
+
+    if greedy {
+        if prefill_tokens.is_some() {
+            return Err("--prefill cannot be used with --greedy".to_string());
+        }
+        Ok(BenchMode::Greedy(GreedyBenchOptions {
+            max_new: max_new.unwrap_or(BENCH_GREEDY_MAX_NEW),
+            runs: runs.unwrap_or(BENCH_GREEDY_RUNS),
+            ctx: ctx.unwrap_or(BENCH_CTX),
+            enable_thinking: think.unwrap_or(false),
+            prompt: prompt.unwrap_or_else(|| BENCH_GREEDY_PROMPT.to_string()),
+        }))
+    } else {
+        for (present, name) in [
+            (max_new.is_some(), "--n"),
+            (runs.is_some(), "--runs"),
+            (ctx.is_some(), "--ctx"),
+            (think.is_some(), "--think/--no-think"),
+            (prompt.is_some(), "--prompt"),
+        ] {
+            if present {
+                return Err(format!("{name} requires --greedy"));
+            }
+        }
+        Ok(BenchMode::Kernel {
+            prefill_tokens: prefill_tokens.unwrap_or(BENCH_PREFILL_DEFAULT),
+        })
+    }
+}
+
+fn fnv1a64_u32(ids: &[u32]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &id in ids {
+        for byte in id.to_le_bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+fn first_token_diff(a: &[u32], b: &[u32]) -> Option<(usize, Option<u32>, Option<u32>)> {
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        if a.get(i) != b.get(i) {
+            return Some((i, a.get(i).copied(), b.get(i).copied()));
+        }
+    }
+    None
+}
+
+struct GreedyArmResult {
+    gen_ids: Vec<u32>,
+    steps: usize,
+    prefill_best_ms: f64,
+    prefill_mean_ms: f64,
+    decode_best_s: f64,
+    decode_mean_s: f64,
+    diverged_run: Option<(usize, usize)>,
+}
+
+impl GreedyArmResult {
+    fn dec_tokens(&self) -> usize {
+        self.gen_ids.len().saturating_sub(1)
+    }
+
+    fn decode_best_tps(&self) -> f64 {
+        self.dec_tokens() as f64 / self.decode_best_s.max(1e-9)
+    }
+
+    fn decode_mean_tps(&self) -> f64 {
+        self.dec_tokens() as f64 / self.decode_mean_s.max(1e-9)
+    }
+
+    fn mean_accept(&self) -> f64 {
+        if self.steps == 0 {
+            0.0
+        } else {
+            self.dec_tokens() as f64 / self.steps as f64
+        }
+    }
+}
+
+fn run_greedy_arm<F>(
+    eng: &mut qwen::engine::QwenEngine,
+    prompt_ids: &[u32],
+    runs: usize,
+    mut decode: F,
+) -> Result<GreedyArmResult, String>
+where
+    F: FnMut(&mut qwen::engine::QwenEngine, u32) -> Result<(Vec<u32>, usize), String>,
+{
+    let mut ref_ids: Option<Vec<u32>> = None;
+    let mut steps = 0usize;
+    let mut prefill_best_ms = f64::INFINITY;
+    let mut prefill_sum_ms = 0.0;
+    let mut decode_best_s = f64::INFINITY;
+    let mut decode_sum_s = 0.0;
+    let mut diverged_run = None;
+
+    for run in 0..=runs {
+        eng.reset();
+        let t_pf = Instant::now();
+        let first = eng.prefill(prompt_ids)?;
+        let pf_ms = t_pf.elapsed().as_secs_f64() * 1000.0;
+
+        let t_dec = Instant::now();
+        let (gen_ids, run_steps) = decode(eng, first)?;
+        let dec_s = t_dec.elapsed().as_secs_f64();
+
+        if let Some(expected) = &ref_ids {
+            if diverged_run.is_none()
+                && let Some((idx, _, _)) = first_token_diff(expected, &gen_ids)
+            {
+                diverged_run = Some((run, idx));
+            }
+        } else {
+            ref_ids = Some(gen_ids);
+            steps = run_steps;
+        }
+
+        if run > 0 {
+            prefill_best_ms = prefill_best_ms.min(pf_ms);
+            prefill_sum_ms += pf_ms;
+            decode_best_s = decode_best_s.min(dec_s);
+            decode_sum_s += dec_s;
+        }
+    }
+
+    Ok(GreedyArmResult {
+        gen_ids: ref_ids.unwrap_or_default(),
+        steps,
+        prefill_best_ms,
+        prefill_mean_ms: prefill_sum_ms / runs as f64,
+        decode_best_s,
+        decode_mean_s: decode_sum_s / runs as f64,
+        diverged_run,
+    })
+}
+
+fn greedy_decode_plain(
+    eng: &mut qwen::engine::QwenEngine,
+    first: u32,
+    max_new: usize,
+    eos: u32,
+    bos: u32,
+) -> Result<(Vec<u32>, usize), String> {
+    let mut gen_ids = Vec::with_capacity(max_new);
+    gen_ids.push(first);
+    let mut next = first;
+    let mut steps = 0usize;
+    while gen_ids.len() < max_new && next != eos && next != bos {
+        steps += 1;
+        let (am, _) = eng.forward_chunk(&[next], false, None)?;
+        next = am[0];
+        gen_ids.push(next);
+    }
+    Ok((gen_ids, steps))
+}
+
+fn greedy_decode_spec(
+    eng: &mut qwen::engine::QwenEngine,
+    first: u32,
+    max_new: usize,
+    eos: u32,
+    bos: u32,
+) -> Result<(Vec<u32>, usize), String> {
+    let mut gen_ids = Vec::with_capacity(max_new);
+    gen_ids.push(first);
+    let mut next = first;
+    let mut steps = 0usize;
+    while gen_ids.len() < max_new && next != eos && next != bos {
+        steps += 1;
+        let (accepted, nxt) = eng.spec_step(next)?;
+        for t in accepted {
+            if gen_ids.len() >= max_new {
+                break;
+            }
+            gen_ids.push(t);
+            if t == eos || t == bos {
+                next = t;
+                break;
+            }
+        }
+        if next != eos && next != bos {
+            next = nxt;
+        }
+    }
+    Ok((gen_ids, steps))
+}
+
+fn print_greedy_arm(
+    label: &str,
+    prompt_len: usize,
+    res: &GreedyArmResult,
+    plain_ref: Option<&GreedyArmResult>,
+) {
+    let dec_toks = res.dec_tokens();
+    let best_step_ms = if res.steps > 0 {
+        res.decode_best_s * 1000.0 / res.steps as f64
+    } else {
+        0.0
+    };
+    let mean_step_ms = if res.steps > 0 {
+        res.decode_mean_s * 1000.0 / res.steps as f64
+    } else {
+        0.0
+    };
+    println!("\n=== {label} ===");
+    println!(
+        "  prefill : best {:6.2} ms ({:.0} tok/s) | mean {:6.2} ms ({:.0} tok/s)",
+        res.prefill_best_ms,
+        prompt_len as f64 * 1000.0 / res.prefill_best_ms.max(1e-9),
+        res.prefill_mean_ms,
+        prompt_len as f64 * 1000.0 / res.prefill_mean_ms.max(1e-9),
+    );
+    println!(
+        "  decode  : best {:6.1} tok/s ({best_step_ms:.2} ms/step) | mean {:6.1} tok/s ({mean_step_ms:.2} ms/step)",
+        res.decode_best_tps(),
+        res.decode_mean_tps(),
+    );
+    println!(
+        "  tokens  : {} total ({dec_toks} decoded in {} steps, {:.2} tok/step) | hash=0x{:016x}",
+        res.gen_ids.len(),
+        res.steps,
+        res.mean_accept(),
+        fnv1a64_u32(&res.gen_ids),
+    );
+    if let Some((run, idx)) = res.diverged_run {
+        println!("  WARNING : non-deterministic output on run {run} at token index {idx}");
+    }
+    if let Some(plain) = plain_ref {
+        let speedup = res.decode_mean_tps() / plain.decode_mean_tps().max(1e-9);
+        match first_token_diff(&plain.gen_ids, &res.gen_ids) {
+            None => println!(
+                "  vs plain: {speedup:.2}x mean tok/s | parity EXACT ({} / {} tok)",
+                res.gen_ids.len(),
+                plain.gen_ids.len()
+            ),
+            Some((idx, p, s)) => println!(
+                "  vs plain: {speedup:.2}x mean tok/s | parity DIFF at idx {idx} (plain={p:?}, spec={s:?})"
+            ),
+        }
+    }
+}
+
+fn bench_greedy_cmd(dir: &Path, args: &[String], opts: &GreedyBenchOptions) -> ExitCode {
+    let tok = match tokenizer::Tokenizer::from_model_dir(dir) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("tokenizer: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let tmpl = match chat::ChatTemplate::from_model_dir(dir) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("chat: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let msgs = serde_json::json!([{"role": "user", "content": opts.prompt}]);
+    let mut kw = serde_json::Map::new();
+    kw.insert(
+        "enable_thinking".into(),
+        serde_json::Value::Bool(opts.enable_thinking),
+    );
+    let prompt_ids = match tmpl.encode(&tok, &msgs, None, &kw) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("render: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let ctx = opts.ctx.max(prompt_ids.len() + opts.max_new + 32);
+    let mut eng = match load_engine(dir, ctx, args) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("load: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let draft_path = auto_drafter_path(dir, args);
+    let ple = match ple_placement_from(args) {
+        qwen::geom::PlePlacement::Vram => "vram",
+        qwen::geom::PlePlacement::HostMapped => "host",
+    };
+
+    println!("=== Greedy Bench Protocol ===");
+    println!(
+        "  model   : {} ({}, tp={}, ple={ple})",
+        dir.display(),
+        eng.geom().model_type,
+        eng.tp()
+    );
+    println!(
+        "  drafter : {}",
+        draft_path
+            .as_ref()
+            .map_or_else(|| "none".to_string(), |p| p.display().to_string())
+    );
+    println!(
+        "  config  : greedy (temp=0), enable_thinking={}, max_new={}, warmup=1, runs={}, ctx={ctx}",
+        opts.enable_thinking, opts.max_new, opts.runs
+    );
+    println!(
+        "  prompt  : {} tok (hash=0x{:016x})",
+        prompt_ids.len(),
+        fnv1a64_u32(&prompt_ids)
+    );
+
+    let plain = match run_greedy_arm(&mut eng, &prompt_ids, opts.runs, |e, first| {
+        greedy_decode_plain(e, first, opts.max_new, tok.eos, tok.bos)
+    }) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("plain greedy bench failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    print_greedy_arm("Plain Greedy Decode (B=1)", prompt_ids.len(), &plain, None);
+
+    if let Some(dp) = &draft_path {
+        if let Err(e) = eng.load_drafter(dp) {
+            eprintln!("drafter: {e}");
+            return ExitCode::FAILURE;
+        }
+        let spec = match run_greedy_arm(&mut eng, &prompt_ids, opts.runs, |e, first| {
+            greedy_decode_spec(e, first, opts.max_new, tok.eos, tok.bos)
+        }) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("spec greedy bench failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        print_greedy_arm(
+            "Spec-Decode Greedy (DFlash2)",
+            prompt_ids.len(),
+            &spec,
+            Some(&plain),
+        );
+    }
+
+    ExitCode::SUCCESS
 }
 
 fn prefill_prompt(seed: &[u32], n_tokens: usize) -> Vec<u32> {
@@ -495,30 +940,147 @@ fn bench_prefill(eng: &mut qwen::engine::QwenEngine, seed: &[u32], n_tokens: usi
     );
 }
 
-fn bench_prefill_chunk(eng: &mut qwen::engine::QwenEngine, seed: &[u32]) {
-    let ids = prefill_prompt(seed, qwen::engine::MAX_BATCH);
-    match eng.profile_chunk(&ids) {
-        Ok(rows) => {
-            let tot: f64 = rows.iter().map(|(_, v)| v).sum();
-            println!(
-                "\n=== Profile prefill chunk ({} tok, sum={tot:.2} ms) ===",
-                ids.len()
-            );
-            for (k, v) in &rows {
-                println!("  {k:22}: {v:6.2} ms ({:5.1}%)", 100.0 * v / tot);
+fn parse_profile_options(args: &[String]) -> Result<(usize, usize, usize, bool), String> {
+    let mut batch = 1usize;
+    let mut steps = 8usize;
+    let mut ctx = BENCH_CTX;
+    let mut inner = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--inner" | "--ple-host" => {
+                if arg == "--inner" {
+                    inner = true;
+                }
             }
+            "--tp" => {
+                iter.next()
+                    .ok_or_else(|| "missing value for --tp".to_string())?;
+            }
+            "--batch" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --batch".to_string())?;
+                batch = parse_usize_bounded("--batch", raw, 1, qwen::engine::MAX_BATCH)?;
+            }
+            "--steps" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --steps".to_string())?;
+                steps = parse_usize_bounded("--steps", raw, 1, 64)?;
+            }
+            "--ctx" => {
+                let raw = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --ctx".to_string())?;
+                ctx =
+                    parse_usize_bounded("--ctx", raw, BENCH_GREEDY_CTX_MIN, BENCH_GREEDY_CTX_MAX)?;
+            }
+            other => return Err(format!("unknown profile argument {other:?}")),
         }
-        Err(e) => eprintln!("prefill chunk profile skipped: {e}"),
     }
+    Ok((batch, steps, ctx, inner))
 }
 
-fn bench_cmd(dir: &Path, args: &[String]) -> ExitCode {
-    let prefill_tokens = match parse_prefill_tokens(args) {
-        Ok(n) => n,
+fn profile_cmd(dir: &Path, args: &[String]) -> ExitCode {
+    let (batch, steps, ctx, inner) = match parse_profile_options(args) {
+        Ok(v) => v,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::FAILURE;
         }
+    };
+    if inner {
+        let need_ctx = ctx.max((steps + 2) * batch + 32);
+        let mut eng = match load_engine(dir, need_ctx, args) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("load: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let chunk = vec![57590u32; batch];
+        // 1 warmup step (dropped by the trace parser at the 2nd k_fitq_embed_int8row),
+        // followed by `steps` steady-state measured steps.
+        if let Err(e) = eng.forward_chunk(&chunk, false, None) {
+            eprintln!("warmup failed: {e}");
+            return ExitCode::FAILURE;
+        }
+        for _ in 0..steps {
+            if let Err(e) = eng.forward_chunk(&chunk, false, None) {
+                eprintln!("profile step failed: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("current_exe: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut child_args = vec![
+        "profile".to_string(),
+        dir.display().to_string(),
+        "--inner".to_string(),
+    ];
+    child_args.extend(args.iter().cloned());
+
+    let profiles = match qwen::profile::run_rocprof_profile(&exe, &child_args, 1, steps) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("rocprofv3 profile failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    for ap in &profiles {
+        let busy_pct = if ap.span_ms_per_step > 0.0 {
+            100.0 * ap.active_ms_per_step / ap.span_ms_per_step
+        } else {
+            0.0
+        };
+        println!(
+            "\n=== rocprofv3 {} (B={batch}, {steps} steps) ===",
+            ap.agent_id
+        );
+        println!(
+            "  span {:6.2} ms/step | GPU active {:6.2} ms/step ({busy_pct:5.1}%) | launch/sync bubble {:6.2} ms/step",
+            ap.span_ms_per_step, ap.active_ms_per_step, ap.bubble_ms_per_step
+        );
+        println!(
+            "  {:<38} {:>6} {:>9} {:>7} {:>8} {:>5} {:>5}",
+            "kernel", "calls", "ms/step", "%act", "avg us", "vgpr", "scr"
+        );
+        for k in ap.kernels.iter().take(25) {
+            println!(
+                "  {:<38} {:>6.1} {:>9.3} {:>6.1}% {:>8.1} {:>5} {:>5}",
+                k.name,
+                k.calls_per_step,
+                k.total_ms_per_step,
+                k.pct_active,
+                k.avg_us,
+                k.vgpr,
+                k.scratch,
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn bench_cmd(dir: &Path, args: &[String]) -> ExitCode {
+    let mode = match parse_bench_mode(args) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let prefill_tokens = match mode {
+        BenchMode::Greedy(opts) => return bench_greedy_cmd(dir, args, &opts),
+        BenchMode::Kernel { prefill_tokens } => prefill_tokens,
     };
     let mut eng = match load_engine(dir, BENCH_CTX, args) {
         Ok(e) => e,
@@ -560,18 +1122,6 @@ fn bench_cmd(dir: &Path, args: &[String]) -> ExitCode {
         8000.0 / b8_ms
     );
 
-    let p1 = eng.profile_chunk(&[57590]).unwrap();
-    let tot1: f64 = p1.iter().map(|(_, v)| v).sum();
-    println!("\n=== Profile B=1 (sum={tot1:.2} ms) ===");
-    for (k, v) in &p1 {
-        println!("  {k:22}: {v:6.2} ms ({:5.1}%)", 100.0 * v / tot1);
-    }
-    let p8 = eng.profile_chunk(&batch8).unwrap();
-    let tot8: f64 = p8.iter().map(|(_, v)| v).sum();
-    println!("\n=== Profile B=8 (sum={tot8:.2} ms) ===");
-    for (k, v) in &p8 {
-        println!("  {k:22}: {v:6.2} ms ({:5.1}%)", 100.0 * v / tot8);
-    }
     println!("\n=== Layer-0 individual kernel microbench (B=1, avg 50x, µs) ===");
     match eng.microbench_layer0() {
         Ok(rows) => {
@@ -582,7 +1132,10 @@ fn bench_cmd(dir: &Path, args: &[String]) -> ExitCode {
         Err(e) => eprintln!("microbench skipped: {e}"),
     }
     bench_prefill(&mut eng, &prompt, prefill_tokens);
-    bench_prefill_chunk(&mut eng, &prompt);
+    println!(
+        "\nPer-kernel hardware trace: 1337-engine profile {} --batch 1|8|256",
+        dir.display()
+    );
     ExitCode::SUCCESS
 }
 
@@ -961,23 +1514,95 @@ mod qsa_cli_tests {
     }
 
     #[test]
-    fn prefill_tokens_flag_defaults_and_bounds() {
-        assert_eq!(parse_prefill_tokens(&[]).unwrap(), 2048);
+    fn bench_mode_parses_kernel_and_greedy_flags() {
         assert_eq!(
-            parse_prefill_tokens(&vec_args(&["--prefill", "640"])).unwrap(),
-            640
+            parse_bench_mode(&[]).unwrap(),
+            BenchMode::Kernel {
+                prefill_tokens: 2048
+            }
         );
+        assert_eq!(
+            parse_bench_mode(&vec_args(&["--prefill", "640", "--tp", "2"])).unwrap(),
+            BenchMode::Kernel {
+                prefill_tokens: 640
+            }
+        );
+        assert_eq!(
+            parse_bench_mode(&vec_args(&["--greedy"])).unwrap(),
+            BenchMode::Greedy(GreedyBenchOptions {
+                max_new: BENCH_GREEDY_MAX_NEW,
+                runs: BENCH_GREEDY_RUNS,
+                ctx: BENCH_CTX,
+                enable_thinking: false,
+                prompt: BENCH_GREEDY_PROMPT.to_string(),
+            })
+        );
+        assert_eq!(
+            parse_bench_mode(&vec_args(&[
+                "--greedy",
+                "--n",
+                "64",
+                "--runs",
+                "4",
+                "--ctx",
+                "8192",
+                "--think",
+                "--prompt",
+                "hello",
+                "--no-draft",
+                "--tp",
+                "2",
+                "--ple-host",
+            ]))
+            .unwrap(),
+            BenchMode::Greedy(GreedyBenchOptions {
+                max_new: 64,
+                runs: 4,
+                ctx: 8192,
+                enable_thinking: true,
+                prompt: "hello".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn bench_mode_rejects_invalid_and_conflicting_flags() {
         for bad in [
-            &["--prefill", "0"],
+            &["--prefill", "0"][..],
             &["--prefill", "-1"],
             &["--prefill", "abc"],
             &["--prefill", "4097"],
+            &["--n", "64"],
+            &["--runs", "4"],
+            &["--think"],
+            &["--greedy", "--prefill", "512"],
+            &["--greedy", "--think", "--no-think"],
+            &["--greedy", "--n", "0"],
+            &["--greedy", "--runs", "0"],
+            &["--greedy", "--ctx", "100"],
+            &["--greedy", "--prompt", ""],
+            &["--greedy", "--bogus"],
         ] {
             assert!(
-                parse_prefill_tokens(&vec_args(bad)).is_err(),
+                parse_bench_mode(&vec_args(bad)).is_err(),
                 "expected error for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn token_hash_and_diff_detect_mismatches() {
+        assert_eq!(fnv1a64_u32(&[1, 2, 3]), fnv1a64_u32(&[1, 2, 3]));
+        assert_ne!(fnv1a64_u32(&[1, 2, 3]), fnv1a64_u32(&[1, 2, 4]));
+        assert_eq!(first_token_diff(&[1, 2, 3], &[1, 2, 3]), None);
+        assert_eq!(
+            first_token_diff(&[1, 2, 3], &[1, 9, 3]),
+            Some((1, Some(2), Some(9)))
+        );
+        assert_eq!(
+            first_token_diff(&[1, 2], &[1, 2, 3]),
+            Some((2, None, Some(3)))
+        );
     }
 
     #[test]

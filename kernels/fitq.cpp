@@ -785,9 +785,11 @@ __global__ void k_fitq_ple_gate(const float * __restrict__ key_raw, const float 
 
 __global__ void k_fitq_ple_conv_add(const float * __restrict__ gated_val, const float * __restrict__ gv_norm,
                                     const uint16_t * __restrict__ conv_w, float * __restrict__ conv_state,
-                                    float * __restrict__ hidden, int hc_dim, int B, int state_pos, int commit) {
+                                    float * __restrict__ hidden, int hc_dim, int B,
+                                    const int32_t * __restrict__ state_pos_ptr, int commit) {
     const int c = blockIdx.x * 256 + threadIdx.x;
     if (c >= hc_dim) return;
+    const int state_pos = *state_pos_ptr;
     const float w0 = bf16_to_f32(conv_w[c * 4 + 0]);
     const float w1 = bf16_to_f32(conv_w[c * 4 + 1]);
     const float w2 = bf16_to_f32(conv_w[c * 4 + 2]);
@@ -815,9 +817,11 @@ __global__ void k_fitq_ple_conv_add(const float * __restrict__ gated_val, const 
 // GDN causal depthwise conv1d (k=4, d=1) + silu. qkv_in has row stride `in_stride` (>= conv_dim).
 __global__ void k_fitq_gdn_conv(const float * __restrict__ qkv_in, const uint16_t * __restrict__ conv_w,
                                 float * __restrict__ conv_state, float * __restrict__ qkv_out,
-                                int conv_dim, int in_stride, int B, int state_pos, int commit) {
+                                int conv_dim, int in_stride, int B,
+                                const int32_t * __restrict__ state_pos_ptr, int commit) {
     const int c = blockIdx.x * 256 + threadIdx.x;
     if (c >= conv_dim) return;
+    const int state_pos = *state_pos_ptr;
     const float w0 = bf16_to_f32(conv_w[c * 4 + 0]);
     const float w1 = bf16_to_f32(conv_w[c * 4 + 1]);
     const float w2 = bf16_to_f32(conv_w[c * 4 + 2]);
@@ -987,8 +991,9 @@ __global__ void k_fitq_qsa_prep(const float * __restrict__ qg_in, const float * 
                                 const float * __restrict__ v_in,
                                 const uint16_t * __restrict__ q_nw, const uint16_t * __restrict__ k_nw,
                                 float * __restrict__ q_out, _Float16 * __restrict__ kc, _Float16 * __restrict__ vc,
-                                int hq, int hkv, int kv_stride, int pos0, int rotary_dim, float rope_theta,
-                                float eps, int commit) {
+                                int hq, int hkv, int kv_stride, const int32_t * __restrict__ pos0_ptr,
+                                int rotary_dim, float rope_theta, float eps, int commit) {
+    const int pos0 = *pos0_ptr;
     const int h = blockIdx.x, b = blockIdx.y, d = threadIdx.x;
     const bool is_q = h < hq;
     const int kh = h - hq;
@@ -1031,7 +1036,9 @@ __global__ void k_fitq_qsa_prep(const float * __restrict__ qg_in, const float * 
 __global__ void k_fitq_qsa_attn(const float * __restrict__ q_in, const float * __restrict__ qg_in,
                                 const _Float16 * __restrict__ kc, const _Float16 * __restrict__ vc,
                                 float * __restrict__ out, int hq, int hkv, int q_head_start,
-                                int kv_head_start, int kv_group_size, int pos0) {
+                                int kv_head_start, int kv_group_size,
+                                const int32_t * __restrict__ pos0_ptr) {
+    const int pos0 = *pos0_ptr;
     const int h = blockIdx.x, b = blockIdx.y, lane = threadIdx.x;
     const int kh = (q_head_start + h) / kv_group_size - kv_head_start;
     const int kv_len = pos0 + b + 1;
@@ -1089,7 +1096,9 @@ __global__ void k_fitq_qsa_attn(const float * __restrict__ q_in, const float * _
 
 // Indexer q/k prep from the qk GEMM output. Grid: (B, 5), Block: 32 (unit 0..3 = q heads, 4 = k).
 __global__ void k_fitq_qsa_idx_qk(const float * __restrict__ qk_in, const uint16_t * __restrict__ q_nw,
-                                  float * __restrict__ q_out, float * __restrict__ k_out, int pos0, int B) {
+                                  float * __restrict__ q_out, float * __restrict__ k_out,
+                                  const int32_t * __restrict__ pos0_ptr, int B) {
+    const int pos0 = *pos0_ptr;
     const int b = blockIdx.x, unit = blockIdx.y, lane = threadIdx.x;
     if (b >= B) return;
     const int d0 = lane * 4;
@@ -1132,7 +1141,9 @@ __global__ void k_fitq_qsa_idx_qk(const float * __restrict__ qk_in, const uint16
 // Rows are strictly sequential (positions pos0..pos0+B-1); one block, 128 threads.
 __global__ void k_fitq_qsa_idx_finalize(const float * __restrict__ k_raw, const uint16_t * __restrict__ k_nw,
                                         float * __restrict__ tail, float * __restrict__ tail_steps,
-                                        _Float16 * __restrict__ kc_out, int pos0, int B, int commit) {
+                                        _Float16 * __restrict__ kc_out, const int32_t * __restrict__ pos0_ptr,
+                                        int B, int commit) {
+    const int pos0 = *pos0_ptr;
     const int d = threadIdx.x;
     __shared__ float stail[4][128];
     __shared__ float mvals[128];
@@ -1178,24 +1189,28 @@ __global__ void k_fitq_qsa_idx_finalize(const float * __restrict__ k_raw, const 
 }
 
 // Indexer group scores: score[b,g] = sum_h relu(dot(q[b,h], kc[g])) / sqrt(128) for complete
-// groups g < (pos0+b+1)/4. Grid: (chunks, B), Block: 256 (4 threads per group, one per q head).
+// groups g < (pos0+b+1)/4. Fixed grid-stride over groups so HIP graphs stay shape-invariant.
 __global__ void k_fitq_qsa_idx_score(const float * __restrict__ idx_q, const _Float16 * __restrict__ kc,
-                                     float * __restrict__ scores, int pos0, int B, int stride) {
+                                     float * __restrict__ scores, const int32_t * __restrict__ pos0_ptr,
+                                     int B, int stride) {
+    const int pos0 = *pos0_ptr;
     const int b = blockIdx.y;
     const int t = threadIdx.x;
-    const int g = blockIdx.x * 64 + (t >> 2);
     const int h = t & 3;
     const int ncand = (pos0 + b + 1) >> 2;
-    const bool active = g < ncand;
-    const int gg = active ? g : 0;
-    const _Float16 * krow = kc + (int64_t) gg * 128;
     const float * qrow = idx_q + ((int64_t) b * 4 + h) * 128;
-    float dot = 0.0f;
-    for (int i = 0; i < 128; i++) dot += qrow[i] * (float) krow[i];
-    dot = fmaxf(dot, 0.0f);
-    dot += __shfl_xor(dot, 1, 32);
-    dot += __shfl_xor(dot, 2, 32);
-    if (active && (t & 3) == 0) scores[(int64_t) b * stride + g] = dot * (1.0f / sqrtf(128.0f));
+    for (int base = (int) blockIdx.x * 64; base < ncand; base += (int) gridDim.x * 64) {
+        const int g = base + (t >> 2);
+        const bool active = g < ncand;
+        const int gg = active ? g : 0;
+        const _Float16 * krow = kc + (int64_t) gg * 128;
+        float dot = 0.0f;
+        for (int i = 0; i < 128; i++) dot += qrow[i] * (float) krow[i];
+        dot = fmaxf(dot, 0.0f);
+        dot += __shfl_xor(dot, 1, 32);
+        dot += __shfl_xor(dot, 2, 32);
+        if (active && (t & 3) == 0) scores[(int64_t) b * stride + g] = dot * (1.0f / sqrtf(128.0f));
+    }
 }
 
 // Indexer top-k: per row select the best min(512, ncand) complete groups by score, descending
@@ -1206,7 +1221,9 @@ __device__ __forceinline__ bool idx_key_better(float va, int ia, float vb, int i
 }
 
 __global__ void k_fitq_qsa_idx_topk(const float * __restrict__ scores, int32_t * __restrict__ sel,
-                                    int32_t * __restrict__ sel_n, int pos0, int B, int stride) {
+                                    int32_t * __restrict__ sel_n, const int32_t * __restrict__ pos0_ptr,
+                                    int B, int stride) {
+    const int pos0 = *pos0_ptr;
     const int b = blockIdx.x, t = threadIdx.x;
     const int ncand = (pos0 + b + 1) >> 2;
     const int nsel = ncand < 512 ? ncand : 512;
@@ -1300,7 +1317,8 @@ __global__ void k_fitq_qsa_attn_sparse(const float * __restrict__ q_in, const in
                                        const _Float16 * __restrict__ vc, float * __restrict__ pm,
                                        float * __restrict__ pl, float * __restrict__ pacc, int hq, int hkv,
                                        int q_head_start, int kv_head_start, int kv_group_size,
-                                       int pos0, int B) {
+                                       const int32_t * __restrict__ pos0_ptr, int B) {
+    const int pos0 = *pos0_ptr;
     const int h = blockIdx.x, s = blockIdx.y, b = blockIdx.z, lane = threadIdx.x;
     if (b >= B) return;
     const int kh = (q_head_start + h) / kv_group_size - kv_head_start;
@@ -2853,7 +2871,8 @@ __global__ void k_df2_rms(const float * __restrict__ x, const uint16_t * __restr
 // Per-head plain RMSNorm (HD=128) + full-128 split-half RoPE (theta=1e7) in-place.
 // Grid: (rows, heads), Block: 64 (lane j owns j and j + 64).
 __global__ void k_df2_hnr(float * __restrict__ x, int ld, const uint16_t * __restrict__ gain,
-                          int pos0, float eps) {
+                          const int32_t * __restrict__ pos0_ptr, float eps) {
+    const int pos0 = *pos0_ptr;
     const int row = blockIdx.x, h = blockIdx.y, j = threadIdx.x;
     float * p = x + (int64_t) row * ld + h * 128;
     const float v1 = p[j], v2 = p[j + 64];
@@ -2871,7 +2890,9 @@ __global__ void k_df2_hnr(float * __restrict__ x, int ld, const uint16_t * __res
 }
 
 // Write [rows, 256] K/V rows into 2048-row sliding ring buffer at (pos0 + r) & 2047 (fp16).
-__global__ void k_df2_ring_write(const float * __restrict__ src, _Float16 * __restrict__ ring, int pos0) {
+__global__ void k_df2_ring_write(const float * __restrict__ src, _Float16 * __restrict__ ring,
+                                 const int32_t * __restrict__ pos0_ptr) {
+    const int pos0 = *pos0_ptr;
     const int r = blockIdx.x, c = threadIdx.x;
     const int slot = (pos0 + r) & 2047;
     ring[(int64_t) slot * 256 + c] = (_Float16) src[(int64_t) r * 256 + c];
@@ -2880,10 +2901,10 @@ __global__ void k_df2_ring_write(const float * __restrict__ src, _Float16 * __re
 // Build DFlash2 8-row block embeddings from target int8row embed_tokens:
 // row 0 = anchor_id, rows 1..8 = mask_id. Grid: (2048/128, 8), Block: 128.
 __global__ void k_df2_embed_block(const uint8_t * __restrict__ u8_w, const _Float16 * __restrict__ scale,
-                                  int anchor_id, int mask_id, float * __restrict__ out) {
+                                  const int32_t * __restrict__ anchor_id_ptr, int mask_id, float * __restrict__ out) {
     const int d = blockIdx.x * 128 + threadIdx.x;
     const int r = blockIdx.y;
-    const int tok = (r == 0) ? anchor_id : mask_id;
+    const int tok = (r == 0) ? *anchor_id_ptr : mask_id;
     const float sc = (float) scale[tok];
     out[(int64_t) r * 2048 + d] = ((float) u8_w[(int64_t) tok * 2048 + d] - 128.0f) * sc;
 }
@@ -2912,7 +2933,9 @@ __global__ void k_df2_conv(const float * __restrict__ x, const float * __restric
 // Grid: (8, 16), Block: 32.
 __global__ void k_df2_attn(const float * __restrict__ q, const _Float16 * __restrict__ kr,
                            const _Float16 * __restrict__ vr, const float * __restrict__ bk,
-                           const float * __restrict__ bv, float * __restrict__ o, int pos0) {
+                           const float * __restrict__ bv, float * __restrict__ o,
+                           const int32_t * __restrict__ pos0_ptr) {
+    const int pos0 = *pos0_ptr;
     const int t = blockIdx.x, h = blockIdx.y, lane = threadIdx.x;
     const int kvh = h >> 3; // GQA 16:2 = 8:1
     const int d0 = lane * 4;
@@ -3196,15 +3219,15 @@ void fk_ple_gate(hipStream_t s, const float * key_raw, const float * val, const 
 }
 
 void fk_ple_conv_add(hipStream_t s, const float * gated_val, const float * gv_norm, const uint16_t * conv_w,
-                     float * conv_state, float * hidden, int hc_dim, int B, int state_pos, int commit) {
+                     float * conv_state, float * hidden, int hc_dim, int B, const int32_t * state_pos_ptr, int commit) {
     hipLaunchKernelGGL(k_fitq_ple_conv_add, dim3((uint32_t) ((hc_dim + 255) / 256)), dim3(256), 0, s,
-                       gated_val, gv_norm, conv_w, conv_state, hidden, hc_dim, B, state_pos, commit);
+                       gated_val, gv_norm, conv_w, conv_state, hidden, hc_dim, B, state_pos_ptr, commit);
 }
 
 void fk_gdn_conv(hipStream_t s, const float * qkv_in, const uint16_t * conv_w, float * conv_state,
-                 float * qkv_out, int conv_dim, int in_stride, int B, int state_pos, int commit) {
+                 float * qkv_out, int conv_dim, int in_stride, int B, const int32_t * state_pos_ptr, int commit) {
     hipLaunchKernelGGL(k_fitq_gdn_conv, dim3((uint32_t) ((conv_dim + 255) / 256)), dim3(256), 0, s,
-                       qkv_in, conv_w, conv_state, qkv_out, conv_dim, in_stride, B, state_pos, commit);
+                       qkv_in, conv_w, conv_state, qkv_out, conv_dim, in_stride, B, state_pos_ptr, commit);
 }
 
 void fk_gdn_step(hipStream_t s, float * state, float * snap_states, const float * qkv, const float * z,
@@ -3230,18 +3253,21 @@ void fk_df2_rms(hipStream_t s, const float * x, const uint16_t * gain, float * o
     hipLaunchKernelGGL(k_df2_rms, dim3((uint32_t) rows), dim3(256), 0, s, x, gain, out, D, eps);
 }
 
-void fk_df2_hnr(hipStream_t s, float * x, int ld, const uint16_t * gain, int rows, int heads, int pos0, float eps) {
-    hipLaunchKernelGGL(k_df2_hnr, dim3((uint32_t) rows, (uint32_t) heads), dim3(64), 0, s, x, ld, gain, pos0, eps);
+void fk_df2_hnr(hipStream_t s, float * x, int ld, const uint16_t * gain, int rows, int heads,
+                const int32_t * pos0_ptr, float eps) {
+    hipLaunchKernelGGL(k_df2_hnr, dim3((uint32_t) rows, (uint32_t) heads), dim3(64), 0, s,
+                       x, ld, gain, pos0_ptr, eps);
 }
 
-void fk_df2_ring_write(hipStream_t s, const float * src, void * ring, int rows, int pos0) {
-    hipLaunchKernelGGL(k_df2_ring_write, dim3((uint32_t) rows), dim3(256), 0, s, src, (_Float16 *) ring, pos0);
+void fk_df2_ring_write(hipStream_t s, const float * src, void * ring, int rows, const int32_t * pos0_ptr) {
+    hipLaunchKernelGGL(k_df2_ring_write, dim3((uint32_t) rows), dim3(256), 0, s,
+                       src, (_Float16 *) ring, pos0_ptr);
 }
 
 void fk_df2_embed_block(hipStream_t s, const uint8_t * u8_w, const void * scale,
-                        int anchor_id, int mask_id, float * out) {
+                        const int32_t * anchor_id_ptr, int mask_id, float * out) {
     hipLaunchKernelGGL(k_df2_embed_block, dim3(16, 8), dim3(128), 0, s,
-                       u8_w, (const _Float16 *) scale, anchor_id, mask_id, out);
+                       u8_w, (const _Float16 *) scale, anchor_id_ptr, mask_id, out);
 }
 
 void fk_df2_conv(hipStream_t s, const float * x, const float * cf, const uint16_t * base,
@@ -3250,9 +3276,9 @@ void fk_df2_conv(hipStream_t s, const float * x, const float * cf, const uint16_
 }
 
 void fk_df2_attn(hipStream_t s, const float * q, const void * kr, const void * vr,
-                 const float * bk, const float * bv, float * o, int pos0) {
+                 const float * bk, const float * bv, float * o, const int32_t * pos0_ptr) {
     hipLaunchKernelGGL(k_df2_attn, dim3(8, 16), dim3(32), 0, s,
-                       q, (const _Float16 *) kr, (const _Float16 *) vr, bk, bv, o, pos0);
+                       q, (const _Float16 *) kr, (const _Float16 *) vr, bk, bv, o, pos0_ptr);
 }
 
 void fk_moe_group(hipStream_t s, const int32_t * tok_idx, const int32_t * exp_ids,
@@ -3306,54 +3332,55 @@ void fk_df2_walk(hipStream_t s, const float * scores, const int32_t * cand, int3
 
 void fk_qsa_prep(hipStream_t s, const float * qg_in, const float * k_in, const float * v_in,
                  const uint16_t * q_nw, const uint16_t * k_nw, float * q_out, void * kc, void * vc,
-                 int hq, int hkv, int kv_stride, int pos0, int rotary_dim, float rope_theta,
+                 int hq, int hkv, int kv_stride, const int32_t * pos0_ptr, int rotary_dim, float rope_theta,
                  int B, float eps, int commit) {
     hipLaunchKernelGGL(k_fitq_qsa_prep, dim3((uint32_t) (hq + hkv), (uint32_t) B), dim3(256), 0, s,
                        qg_in, k_in, v_in, q_nw, k_nw, q_out, (_Float16 *) kc, (_Float16 *) vc,
-                       hq, hkv, kv_stride, pos0, rotary_dim, rope_theta, eps, commit);
+                       hq, hkv, kv_stride, pos0_ptr, rotary_dim, rope_theta, eps, commit);
 }
 
 void fk_qsa_attn(hipStream_t s, const float * q_in, const float * qg_in, const void * kc, const void * vc,
                  float * out, int hq, int hkv, int q_head_start, int kv_head_start, int kv_group_size,
-                 int pos0, int B) {
+                 const int32_t * pos0_ptr, int B) {
     hipLaunchKernelGGL(k_fitq_qsa_attn, dim3((uint32_t) hq, (uint32_t) B), dim3(32), 0, s,
                        q_in, qg_in, (const _Float16 *) kc, (const _Float16 *) vc, out, hq, hkv,
-                       q_head_start, kv_head_start, kv_group_size, pos0);
+                       q_head_start, kv_head_start, kv_group_size, pos0_ptr);
 }
 
 void fk_qsa_idx_qk(hipStream_t s, const float * qk_in, const uint16_t * q_nw, float * q_out, float * k_out,
-                   int pos0, int B) {
+                   const int32_t * pos0_ptr, int B) {
     hipLaunchKernelGGL(k_fitq_qsa_idx_qk, dim3((uint32_t) B, 5), dim3(32), 0, s, qk_in, q_nw, q_out, k_out,
-                       pos0, B);
+                       pos0_ptr, B);
 }
 
 void fk_qsa_idx_finalize(hipStream_t s, const float * k_raw, const uint16_t * k_nw, float * tail,
-                         float * tail_steps, void * kc_out, int pos0, int B, int commit) {
+                         float * tail_steps, void * kc_out, const int32_t * pos0_ptr, int B, int commit) {
     hipLaunchKernelGGL(k_fitq_qsa_idx_finalize, dim3(1), dim3(128), 0, s, k_raw, k_nw, tail, tail_steps,
-                       (_Float16 *) kc_out, pos0, B, commit);
+                       (_Float16 *) kc_out, pos0_ptr, B, commit);
 }
 
-void fk_qsa_idx_score(hipStream_t s, const float * idx_q, const void * kc, float * scores, int pos0, int B,
-                      int stride) {
-    const int maxg = (pos0 + B) >> 2;
-    if (maxg <= 0) return;
-    const int chunks = (maxg + 63) / 64;
+void fk_qsa_idx_score(hipStream_t s, const float * idx_q, const void * kc, float * scores,
+                      const int32_t * pos0_ptr, int B, int stride) {
+    if (stride <= 0) return;
+    int chunks = (stride + 63) / 64;
+    if (chunks > 256) chunks = 256;
     hipLaunchKernelGGL(k_fitq_qsa_idx_score, dim3((uint32_t) chunks, (uint32_t) B), dim3(256), 0, s, idx_q,
-                       (const _Float16 *) kc, scores, pos0, B, stride);
+                       (const _Float16 *) kc, scores, pos0_ptr, B, stride);
 }
 
-void fk_qsa_idx_topk(hipStream_t s, const float * scores, int32_t * sel, int32_t * sel_n, int pos0, int B,
-                     int stride) {
-    hipLaunchKernelGGL(k_fitq_qsa_idx_topk, dim3((uint32_t) B), dim3(512), 0, s, scores, sel, sel_n, pos0, B,
-                       stride);
+void fk_qsa_idx_topk(hipStream_t s, const float * scores, int32_t * sel, int32_t * sel_n,
+                     const int32_t * pos0_ptr, int B, int stride) {
+    hipLaunchKernelGGL(k_fitq_qsa_idx_topk, dim3((uint32_t) B), dim3(512), 0, s, scores, sel, sel_n,
+                       pos0_ptr, B, stride);
 }
 
 void fk_qsa_attn_sparse(hipStream_t s, const float * q_in, const int32_t * sel, const int32_t * sel_n,
                         const void * kc, const void * vc, float * pm, float * pl, float * pacc, int hq,
-                        int hkv, int q_head_start, int kv_head_start, int kv_group_size, int pos0, int B) {
+                        int hkv, int q_head_start, int kv_head_start, int kv_group_size,
+                        const int32_t * pos0_ptr, int B) {
     hipLaunchKernelGGL(k_fitq_qsa_attn_sparse, dim3((uint32_t) hq, 8, (uint32_t) B), dim3(32), 0, s, q_in,
                        sel, sel_n, (const _Float16 *) kc, (const _Float16 *) vc, pm, pl, pacc, hq, hkv,
-                       q_head_start, kv_head_start, kv_group_size, pos0, B);
+                       q_head_start, kv_head_start, kv_group_size, pos0_ptr, B);
 }
 
 void fk_qsa_attn_merge(hipStream_t s, const float * pm, const float * pl, const float * pacc,

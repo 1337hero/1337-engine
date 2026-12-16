@@ -24,6 +24,7 @@ pub const P2P_DEFAULT_SPIN: i32 = 80_000_000;
 
 unsafe extern "C" {
     fn hipGetDeviceCount(count: *mut c_int) -> c_int;
+    fn hipGetDevice(id: *mut c_int) -> c_int;
     fn hipSetDevice(id: c_int) -> c_int;
     fn hipDeviceCanAccessPeer(can_access: *mut c_int, dev: c_int, peer: c_int) -> c_int;
     fn hipDeviceEnablePeerAccess(peer: c_int, flags: u32) -> c_int;
@@ -204,6 +205,7 @@ pub fn sync(s: Stream) {
 /// Replaying the graph executes the captured kernel sequence against the same
 /// device pointers recorded during capture.
 pub struct CapturedGraph {
+    dev: c_int,
     exec: GraphExec,
 }
 
@@ -215,6 +217,9 @@ impl CapturedGraph {
     /// returned `CapturedGraph` whenever [`CapturedGraph::launch`] is invoked. `s` must be idle
     /// and not already capturing.
     pub unsafe fn capture(s: Stream, record: impl FnOnce(Stream)) -> Self {
+        let mut dev: c_int = 0;
+        // SAFETY: `dev` is a valid out-pointer for `hipGetDevice`.
+        unsafe { ck(hipGetDevice(&mut dev)) };
         // SAFETY: caller ensures `s` is a valid non-capturing stream on the current device.
         unsafe { ck(hipStreamBeginCapture(s, STREAM_CAPTURE_MODE_THREAD_LOCAL)) };
         record(s);
@@ -233,7 +238,7 @@ impl CapturedGraph {
             ));
             ck(hipGraphDestroy(graph));
         }
-        Self { exec }
+        Self { dev, exec }
     }
 
     /// Launch the captured graph on `s`.
@@ -248,8 +253,11 @@ impl CapturedGraph {
 
 impl Drop for CapturedGraph {
     fn drop(&mut self) {
-        // SAFETY: `self.exec` came from `hipGraphInstantiate` and is destroyed once on drop.
-        unsafe { ck(hipGraphExecDestroy(self.exec)) };
+        // SAFETY: `self.dev` is the capturing device and `self.exec` is destroyed once on drop.
+        unsafe {
+            ck(hipSetDevice(self.dev));
+            ck(hipGraphExecDestroy(self.exec));
+        }
     }
 }
 
