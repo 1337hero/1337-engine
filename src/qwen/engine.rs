@@ -120,6 +120,12 @@ pub(super) struct RankState {
     pub(super) sdma_recv_f16: [DevBuf<u16>; 2],
     pub(super) sdma_own_ready: Event,
     pub(super) sdma_recv_done: Event,
+    pub(super) gdn_wy_w: DevBuf<u16>,
+    pub(super) gdn_wy_u: DevBuf<f32>,
+    pub(super) gdn_wy_q: DevBuf<u16>,
+    pub(super) gdn_wy_k: DevBuf<u16>,
+    pub(super) gdn_wy_qk: DevBuf<u16>,
+    pub(super) gdn_wy_g_end: DevBuf<f32>,
 }
 
 impl Drop for QwenEngine {
@@ -410,6 +416,36 @@ impl QwenEngine {
                 ],
                 sdma_own_ready: hip::event_create_notiming(),
                 sdma_recv_done: hip::event_create_notiming(),
+                gdn_wy_w: DevBuf::new(if plan.gdn_hv_local > 0 {
+                    MAX_BATCH.div_ceil(64) * 64 * plan.gdn_hv_local * geom.gdn_d
+                } else {
+                    0
+                }),
+                gdn_wy_u: DevBuf::new(if plan.gdn_hv_local > 0 {
+                    MAX_BATCH.div_ceil(64) * 64 * plan.gdn_hv_local * geom.gdn_d
+                } else {
+                    0
+                }),
+                gdn_wy_q: DevBuf::new(if plan.gdn_hv_local > 0 {
+                    MAX_BATCH.div_ceil(64) * 64 * plan.gdn_hv_local * geom.gdn_d
+                } else {
+                    0
+                }),
+                gdn_wy_k: DevBuf::new(if plan.gdn_hv_local > 0 {
+                    MAX_BATCH.div_ceil(64) * 64 * plan.gdn_hv_local * geom.gdn_d
+                } else {
+                    0
+                }),
+                gdn_wy_qk: DevBuf::new(if plan.gdn_hv_local > 0 {
+                    MAX_BATCH.div_ceil(64) * plan.gdn_hv_local * 64 * 64
+                } else {
+                    0
+                }),
+                gdn_wy_g_end: DevBuf::new(if plan.gdn_hv_local > 0 {
+                    MAX_BATCH.div_ceil(64) * plan.gdn_hv_local
+                } else {
+                    0
+                }),
             };
             hip::sync(s);
             ranks.push(rs);
@@ -1002,7 +1038,7 @@ impl QwenEngine {
                 r.hc_inj.ptr(),
                 r.xq.ptr(),
                 r.xd.ptr(),
-                r.xtot.ptr(),
+                std::ptr::null_mut(),
                 xs,
                 h,
                 hc.w_down.rot_in as i32,
