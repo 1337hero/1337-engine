@@ -976,3 +976,166 @@ fn gpu_gdn_chunked_matches_sequential_exact() {
     // SAFETY: `s` was synced above and all device allocations using it have dropped.
     unsafe { stream_destroy(s) };
 }
+
+#[test]
+#[ignore = "requires ROCm GPU"]
+fn gpu_bf16_wmma_32x32_and_shared_mlp_match_scalar() {
+    set_device(0);
+    let s = stream_create();
+    {
+        let m = 256usize;
+        let k = 512usize;
+        let b = 53usize;
+        let w: Vec<u16> = (0..m * k)
+            .map(|i| {
+                let f = (((i.wrapping_mul(29) % 200) as f32) - 100.0) * 0.004;
+                (f.to_bits() >> 16) as u16
+            })
+            .collect();
+        let w2: Vec<u16> = (0..m * k)
+            .map(|i| {
+                let f = (((i.wrapping_mul(43) % 200) as f32) - 100.0) * 0.004;
+                (f.to_bits() >> 16) as u16
+            })
+            .collect();
+        let wgsc: Vec<u16> = (0..k)
+            .map(|i| {
+                let f = (((i.wrapping_mul(17) % 100) as f32) - 50.0) * 0.01;
+                (f.to_bits() >> 16) as u16
+            })
+            .collect();
+        let x: Vec<f32> = (0..b * k)
+            .map(|i| (((i.wrapping_mul(37) % 200) as f32) - 100.0) * 0.01)
+            .collect();
+
+        let d_w = DevBuf::from_slice(&w, s);
+        let d_w2 = DevBuf::from_slice(&w2, s);
+        let d_gsc_w = DevBuf::from_slice(&wgsc, s);
+        let d_x = DevBuf::from_slice(&x, s);
+
+        // 1. fk_bf16_gemm (B=53 WMMA vs B<=16 scalar)
+        let d_y_wmma = DevBuf::<f32>::new(b * m);
+        let d_y_ref = DevBuf::<f32>::new(b * m);
+        // 2. fk_shared_gate_up_swiglu + fk_shared_down_add (B=53 WMMA vs B<=16 scalar)
+        let d_act_wmma = DevBuf::<f32>::new(b * m);
+        let d_act_ref = DevBuf::<f32>::new(b * m);
+        let d_gsc_wmma = DevBuf::<f32>::new(b);
+        let d_gsc_ref = DevBuf::<f32>::new(b);
+        let d_out_wmma = DevBuf::<f32>::zeroed(b * k, s);
+        let d_out_ref = DevBuf::<f32>::zeroed(b * k, s);
+
+        unsafe {
+            fk_bf16_gemm(
+                s,
+                d_w.ptr(),
+                d_x.ptr(),
+                d_y_wmma.ptr(),
+                m as i32,
+                k as i32,
+                b as i32,
+                m as i32,
+            );
+            fk_shared_gate_up_swiglu(
+                s,
+                d_w.ptr(),
+                d_w2.ptr(),
+                d_gsc_w.ptr(),
+                d_x.ptr(),
+                d_act_wmma.ptr(),
+                d_gsc_wmma.ptr(),
+                m as i32,
+                k as i32,
+                b as i32,
+            );
+            fk_shared_down_add(
+                s,
+                d_w.ptr(),
+                d_act_wmma.ptr(),
+                d_gsc_wmma.ptr(),
+                d_out_wmma.ptr(),
+                k as i32,
+                m as i32,
+                b as i32,
+            );
+
+            let mut off = 0usize;
+            while off < b {
+                let n = (b - off).min(16);
+                fk_bf16_gemm(
+                    s,
+                    d_w.ptr(),
+                    d_x.ptr().add(off * k),
+                    d_y_ref.ptr().add(off * m),
+                    m as i32,
+                    k as i32,
+                    n as i32,
+                    m as i32,
+                );
+                fk_shared_gate_up_swiglu(
+                    s,
+                    d_w.ptr(),
+                    d_w2.ptr(),
+                    d_gsc_w.ptr(),
+                    d_x.ptr().add(off * k),
+                    d_act_ref.ptr().add(off * m),
+                    d_gsc_ref.ptr().add(off),
+                    m as i32,
+                    k as i32,
+                    n as i32,
+                );
+                fk_shared_down_add(
+                    s,
+                    d_w.ptr(),
+                    d_act_ref.ptr().add(off * m),
+                    d_gsc_ref.ptr().add(off),
+                    d_out_ref.ptr().add(off * k),
+                    k as i32,
+                    m as i32,
+                    n as i32,
+                );
+                off += n;
+            }
+        }
+        let mut h_yw = vec![0.0f32; b * m];
+        let mut h_yr = vec![0.0f32; b * m];
+        let mut h_ow = vec![0.0f32; b * k];
+        let mut h_or = vec![0.0f32; b * k];
+        unsafe {
+            d_y_wmma.download(&mut h_yw, s);
+            d_y_ref.download(&mut h_yr, s);
+            d_out_wmma.download(&mut h_ow, s);
+            d_out_ref.download(&mut h_or, s);
+        }
+        sync(s);
+        let dy = h_yw
+            .iter()
+            .zip(&h_yr)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let dout = h_ow
+            .iter()
+            .zip(&h_or)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let cos = |a: &[f32], b: &[f32]| -> f64 {
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            for (&x, &y) in a.iter().zip(b) {
+                dot += x as f64 * y as f64;
+                na += x as f64 * x as f64;
+                nb += y as f64 * y as f64;
+            }
+            dot / (na.sqrt() * nb.sqrt())
+        };
+        let cy = cos(&h_yw, &h_yr);
+        let cout = cos(&h_ow, &h_or);
+        eprintln!("bf16 WMMA 32x32: dy={dy:.5} cos_y={cy:.7} | dout={dout:.5} cos_out={cout:.7}");
+        assert!(
+            cy > 0.9999 && cout > 0.9999 && dy < 2e-2 && dout < 1e-1,
+            "bf16 WMMA 32x32 diverged: dy={dy} cy={cy} dout={dout} cout={cout}"
+        );
+    }
+    // SAFETY: `s` was synced above and all device allocations using it have dropped.
+    unsafe { stream_destroy(s) };
+}

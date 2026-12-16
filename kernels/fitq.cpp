@@ -12,6 +12,7 @@ typedef int      v2i __attribute__((ext_vector_type(2)));
 typedef int      v8i __attribute__((ext_vector_type(8)));
 typedef float    v8f __attribute__((ext_vector_type(8)));
 typedef _Float16 v8h __attribute__((ext_vector_type(8)));
+typedef __bf16   v8bf16 __attribute__((ext_vector_type(8)));
 
 static __device__ __forceinline__ float fmax_wave(float x) {
     for (int off = 16; off > 0; off >>= 1) x = fmaxf(x, __shfl_xor(x, off, 32));
@@ -2610,6 +2611,194 @@ __global__ void k_fitq_plain8_tiled_m64(const uint4 * __restrict__ U8_tiled, con
     flush_mt(3, acc3);
 }
 
+// LDS-tiled 32x32 BF16 WMMA GEMM for prefill (B >= 32, M % 32 == 0, K % 32 == 0):
+// 4 warps/block (128 threads), 4 KB LDS, 100% coalesced uint4/float4 loads.
+// Grid: (ceil(B/32), M/32), Block: 128.
+__global__ void k_fitq_bf16_wmma_32x32(const uint16_t * __restrict__ w, const float * __restrict__ x,
+                                       float * __restrict__ y, int K, int B, int y_stride) {
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    const int hi = lane >> 4, lo = lane & 15;
+    const int wm = wid >> 1, wn = wid & 1;
+    const int b0 = (int) blockIdx.x * 32;
+    const int m0 = (int) blockIdx.y * 32;
+
+    __shared__ uint16_t w_sh[32][32];
+    __shared__ uint16_t x_sh[32][32];
+
+    v8f acc = {0, 0, 0, 0, 0, 0, 0, 0};
+    const int load_r = tid >> 2;
+    const int load_k = (tid & 3) << 3;
+
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        *(uint4 *) &w_sh[load_r][load_k] = *(const uint4 *) (w + (int64_t) (m0 + load_r) * K + k0 + load_k);
+        if (b0 + load_r < B) {
+            const float * xp = x + (int64_t) (b0 + load_r) * K + k0 + load_k;
+            const float4 x0 = *(const float4 *) xp;
+            const float4 x1 = *(const float4 *) (xp + 4);
+            v8bf16 bx = {
+                (__bf16) x0.x, (__bf16) x0.y, (__bf16) x0.z, (__bf16) x0.w,
+                (__bf16) x1.x, (__bf16) x1.y, (__bf16) x1.z, (__bf16) x1.w,
+            };
+            memcpy(&x_sh[load_r][load_k], &bx, 16);
+        } else {
+            *(uint4 *) &x_sh[load_r][load_k] = make_uint4(0, 0, 0, 0);
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int ks = 0; ks < 32; ks += 16) {
+            v8bf16 va, vb;
+            memcpy(&va, &w_sh[wm * 16 + lo][ks + hi * 8], 16);
+            memcpy(&vb, &x_sh[wn * 16 + lo][ks + hi * 8], 16);
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(va, vb, acc);
+        }
+        __syncthreads();
+    }
+
+    const int b = b0 + wn * 16 + lo;
+    if (b < B) {
+        float * ydst = y + (int64_t) b * y_stride + m0 + wm * 16 + hi * 8;
+        #pragma unroll
+        for (int e = 0; e < 8; e++) ydst[e] = acc[e];
+    }
+}
+
+// Fused shared-expert gate+up+SwiGLU via 32x32 LDS-tiled BF16 WMMA (loads x_sh ONCE for both gate & up).
+// Grid: (ceil(B/32), sh_local/32), Block: 128.
+__global__ void k_fitq_shared_gate_up_wmma_32x32(const uint16_t * __restrict__ w_gate,
+                                                 const uint16_t * __restrict__ w_up,
+                                                 const float * __restrict__ x,
+                                                 float * __restrict__ act,
+                                                 int sh_local, int K, int B) {
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    const int hi = lane >> 4, lo = lane & 15;
+    const int wm = wid >> 1, wn = wid & 1;
+    const int b0 = (int) blockIdx.x * 32;
+    const int m0 = (int) blockIdx.y * 32;
+
+    __shared__ uint16_t wg_sh[32][32];
+    __shared__ uint16_t wu_sh[32][32];
+    __shared__ uint16_t x_sh[32][32];
+
+    v8f ag = {0, 0, 0, 0, 0, 0, 0, 0};
+    v8f au = {0, 0, 0, 0, 0, 0, 0, 0};
+    const int load_r = tid >> 2;
+    const int load_k = (tid & 3) << 3;
+
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        *(uint4 *) &wg_sh[load_r][load_k] = *(const uint4 *) (w_gate + (int64_t) (m0 + load_r) * K + k0 + load_k);
+        *(uint4 *) &wu_sh[load_r][load_k] = *(const uint4 *) (w_up + (int64_t) (m0 + load_r) * K + k0 + load_k);
+        if (b0 + load_r < B) {
+            const float * xp = x + (int64_t) (b0 + load_r) * K + k0 + load_k;
+            const float4 x0 = *(const float4 *) xp;
+            const float4 x1 = *(const float4 *) (xp + 4);
+            v8bf16 bx = {
+                (__bf16) x0.x, (__bf16) x0.y, (__bf16) x0.z, (__bf16) x0.w,
+                (__bf16) x1.x, (__bf16) x1.y, (__bf16) x1.z, (__bf16) x1.w,
+            };
+            memcpy(&x_sh[load_r][load_k], &bx, 16);
+        } else {
+            *(uint4 *) &x_sh[load_r][load_k] = make_uint4(0, 0, 0, 0);
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int ks = 0; ks < 32; ks += 16) {
+            v8bf16 vg, vu, vb;
+            memcpy(&vg, &wg_sh[wm * 16 + lo][ks + hi * 8], 16);
+            memcpy(&vu, &wu_sh[wm * 16 + lo][ks + hi * 8], 16);
+            memcpy(&vb, &x_sh[wn * 16 + lo][ks + hi * 8], 16);
+            ag = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(vg, vb, ag);
+            au = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(vu, vb, au);
+        }
+        __syncthreads();
+    }
+
+    const int b = b0 + wn * 16 + lo;
+    if (b < B) {
+        float * adst = act + (int64_t) b * sh_local + m0 + wm * 16 + hi * 8;
+        #pragma unroll
+        for (int e = 0; e < 8; e++) adst[e] = silu_f(ag[e]) * au[e];
+    }
+}
+
+__global__ void k_fitq_shared_gsc_vec(const uint16_t * __restrict__ w_gsc, const float * __restrict__ x,
+                                      float * __restrict__ gsc_out, int K, int B) {
+    const int b = blockIdx.x, lane = threadIdx.x;
+    if (b >= B) return;
+    const uint4 * wv = (const uint4 *) w_gsc;
+    const float * xb = x + (int64_t) b * K;
+    const int nvec = K >> 3;
+    float acc = 0.0f;
+    for (int iv = lane; iv < nvec; iv += 32) {
+        const uint4 q = wv[iv];
+        const int k = iv << 3;
+        const float4 x0 = *(const float4 *) (xb + k);
+        const float4 x1 = *(const float4 *) (xb + k + 4);
+        acc += x0.x * __uint_as_float(q.x << 16) + x0.y * __uint_as_float(q.x & 0xFFFF0000u)
+             + x0.z * __uint_as_float(q.y << 16) + x0.w * __uint_as_float(q.y & 0xFFFF0000u)
+             + x1.x * __uint_as_float(q.z << 16) + x1.y * __uint_as_float(q.z & 0xFFFF0000u)
+             + x1.z * __uint_as_float(q.w << 16) + x1.w * __uint_as_float(q.w & 0xFFFF0000u);
+    }
+    acc = fsum_wave(acc);
+    if (lane == 0) gsc_out[b] = sigmoid_f(acc);
+}
+
+// Fused shared-expert down_proj + gsc scale + add into own_out via 32x32 LDS-tiled BF16 WMMA.
+// Grid: (ceil(B/32), M/32), Block: 128.
+__global__ void k_fitq_shared_down_add_wmma_32x32(const uint16_t * __restrict__ w,
+                                                  const float * __restrict__ act,
+                                                  const float * __restrict__ gsc,
+                                                  float * __restrict__ own_out,
+                                                  int M, int K, int B) {
+    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    const int hi = lane >> 4, lo = lane & 15;
+    const int wm = wid >> 1, wn = wid & 1;
+    const int b0 = (int) blockIdx.x * 32;
+    const int m0 = (int) blockIdx.y * 32;
+
+    __shared__ uint16_t w_sh[32][32];
+    __shared__ uint16_t x_sh[32][32];
+
+    v8f acc = {0, 0, 0, 0, 0, 0, 0, 0};
+    const int load_r = tid >> 2;
+    const int load_k = (tid & 3) << 3;
+
+    for (int k0 = 0; k0 < K; k0 += 32) {
+        *(uint4 *) &w_sh[load_r][load_k] = *(const uint4 *) (w + (int64_t) (m0 + load_r) * K + k0 + load_k);
+        if (b0 + load_r < B) {
+            const float * xp = act + (int64_t) (b0 + load_r) * K + k0 + load_k;
+            const float4 x0 = *(const float4 *) xp;
+            const float4 x1 = *(const float4 *) (xp + 4);
+            v8bf16 bx = {
+                (__bf16) x0.x, (__bf16) x0.y, (__bf16) x0.z, (__bf16) x0.w,
+                (__bf16) x1.x, (__bf16) x1.y, (__bf16) x1.z, (__bf16) x1.w,
+            };
+            memcpy(&x_sh[load_r][load_k], &bx, 16);
+        } else {
+            *(uint4 *) &x_sh[load_r][load_k] = make_uint4(0, 0, 0, 0);
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int ks = 0; ks < 32; ks += 16) {
+            v8bf16 va, vb;
+            memcpy(&va, &w_sh[wm * 16 + lo][ks + hi * 8], 16);
+            memcpy(&vb, &x_sh[wn * 16 + lo][ks + hi * 8], 16);
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(va, vb, acc);
+        }
+        __syncthreads();
+    }
+
+    const int b = b0 + wn * 16 + lo;
+    if (b < B) {
+        const float gs = gsc[b];
+        float * odst = own_out + (int64_t) b * M + m0 + wm * 16 + hi * 8;
+        #pragma unroll
+        for (int e = 0; e < 8; e++) odst[e] += gs * acc[e];
+    }
+}
+
 static constexpr int P2P_MAX_BLOCKS = 1024;
 static constexpr int P2P_THREADS = 32;
 static constexpr int P2P_CHUNK_VEC = P2P_MAX_BLOCKS * P2P_THREADS;
@@ -2839,30 +3028,49 @@ __global__ void k_fitq_local_hc_inject(const float * __restrict__ own_in,
     p2p_write_hc_inject(v, hidden, inj_logits, i, hidden_vec);
 }
 
-__global__ void k_fitq_sdma_reduce_hc_inject(const float * __restrict__ own_in,
-                                             const float * __restrict__ peer0_in,
-                                             const float * __restrict__ peer1_in,
-                                             float * __restrict__ hidden,
-                                             const float * __restrict__ inj_logits,
-                                             int n_vec, int hidden_vec, int tp) {
+__global__ void k_fitq_f32_to_f16_clamp(const float * __restrict__ src, _Float16 * __restrict__ dst,
+                                        int n_vec) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i >= n_vec) return;
-    float4 s = f4_add(reinterpret_cast<const float4 *>(own_in)[i],
-                      reinterpret_cast<const float4 *>(peer0_in)[i]);
-    if (tp == 3) s = f4_add(s, reinterpret_cast<const float4 *>(peer1_in)[i]);
+    const float4 v = reinterpret_cast<const float4 *>(src)[i];
+    auto clamp16 = [](float x) -> _Float16 {
+        return (_Float16) fminf(fmaxf(x, -65504.0f), 65504.0f);
+    };
+    _Float16 out4[4] = { clamp16(v.x), clamp16(v.y), clamp16(v.z), clamp16(v.w) };
+    uint2 packed;
+    memcpy(&packed, out4, 8);
+    reinterpret_cast<uint2 *>(dst)[i] = packed;
+}
+
+static __device__ __forceinline__ float4 load_f16_4(const _Float16 * p, int i) {
+    uint2 packed = reinterpret_cast<const uint2 *>(p)[i];
+    _Float16 h[4];
+    memcpy(h, &packed, 8);
+    return make_float4((float) h[0], (float) h[1], (float) h[2], (float) h[3]);
+}
+
+__global__ void k_fitq_sdma_reduce_hc_inject_f16(const float * __restrict__ own_in,
+                                                 const _Float16 * __restrict__ peer0_in,
+                                                 const _Float16 * __restrict__ peer1_in,
+                                                 float * __restrict__ hidden,
+                                                 const float * __restrict__ inj_logits,
+                                                 int n_vec, int hidden_vec, int tp) {
+    const int i = blockIdx.x * 256 + threadIdx.x;
+    if (i >= n_vec) return;
+    float4 s = f4_add(reinterpret_cast<const float4 *>(own_in)[i], load_f16_4(peer0_in, i));
+    if (tp == 3) s = f4_add(s, load_f16_4(peer1_in, i));
     p2p_write_hc_inject(s, hidden, inj_logits, i, hidden_vec);
 }
 
-__global__ void k_fitq_sdma_reduce_add(const float * __restrict__ own_in,
-                                       const float * __restrict__ peer0_in,
-                                       const float * __restrict__ peer1_in,
-                                       const float * __restrict__ residual_in,
-                                       float * __restrict__ out, int n_vec, int tp) {
+__global__ void k_fitq_sdma_reduce_add_f16(const float * __restrict__ own_in,
+                                           const _Float16 * __restrict__ peer0_in,
+                                           const _Float16 * __restrict__ peer1_in,
+                                           const float * __restrict__ residual_in,
+                                           float * __restrict__ out, int n_vec, int tp) {
     const int i = blockIdx.x * 256 + threadIdx.x;
     if (i >= n_vec) return;
-    float4 s = f4_add(reinterpret_cast<const float4 *>(own_in)[i],
-                      reinterpret_cast<const float4 *>(peer0_in)[i]);
-    if (tp == 3) s = f4_add(s, reinterpret_cast<const float4 *>(peer1_in)[i]);
+    float4 s = f4_add(reinterpret_cast<const float4 *>(own_in)[i], load_f16_4(peer0_in, i));
+    if (tp == 3) s = f4_add(s, load_f16_4(peer1_in, i));
     if (residual_in) s = f4_add(s, reinterpret_cast<const float4 *>(residual_in)[i]);
     reinterpret_cast<float4 *>(out)[i] = s;
 }
@@ -2874,8 +3082,51 @@ __global__ void k_fitq_moe_group(const int32_t * __restrict__ tok_idx, const int
     const int t = threadIdx.x;
     __shared__ int g_counter;
     if (t == 0) g_counter = 0;
-    __syncthreads();
 
+    if (n_local_experts <= 512) {
+        __shared__ int cnt[512];
+        __shared__ int base_grp[512];
+        __shared__ int fill[512];
+        for (int e = t; e < n_local_experts; e += blockDim.x) cnt[e] = 0;
+        __syncthreads();
+
+        for (int p = t; p < n_pairs; p += blockDim.x) {
+            const int e = exp_ids[p];
+            if (e >= 0 && e < n_local_experts) atomicAdd(&cnt[e], 1);
+        }
+        __syncthreads();
+
+        for (int e = t; e < n_local_experts; e += blockDim.x) {
+            const int c = cnt[e];
+            fill[e] = 0;
+            if (c > 0) {
+                const int ng = (c + 15) >> 4;
+                const int bg = atomicAdd(&g_counter, ng);
+                base_grp[e] = bg;
+                for (int k = 0; k < ng; k++) {
+                    grp_exp[bg + k] = e;
+                    grp_cnt[bg + k] = (k + 1 == ng) ? (c - (k << 4)) : 16;
+                }
+            }
+        }
+        __syncthreads();
+
+        for (int p = t; p < n_pairs; p += blockDim.x) {
+            const int e = exp_ids[p];
+            if (e >= 0 && e < n_local_experts) {
+                const int pos = atomicAdd(&fill[e], 1);
+                const int g = base_grp[e] + (pos >> 4);
+                const int slot = pos & 15;
+                grp_pairs[g * 16 + slot] = p;
+                grp_toks[g * 16 + slot] = tok_idx[p];
+            }
+        }
+        __syncthreads();
+        if (t == 0) *n_groups = g_counter;
+        return;
+    }
+
+    __syncthreads();
     for (int e = t; e < n_local_experts; e += blockDim.x) {
         int pairs[16], toks[16], cnt = 0;
         for (int p = 0; p < n_pairs; p++) {
@@ -3593,6 +3844,12 @@ void fk_embed_int8row(hipStream_t s, const uint8_t * u8_w, const void * scale, c
 
 void fk_bf16_gemm(hipStream_t s, const uint16_t * w, const float * x, float * y,
                   int M, int K, int B, int y_stride) {
+    if (B >= 32 && M >= 64 && (M & 31) == 0 && (K & 31) == 0) {
+        hipLaunchKernelGGL(k_fitq_bf16_wmma_32x32,
+                           dim3((uint32_t) ((B + 31) / 32), (uint32_t) (M / 32)), dim3(128), 0, s,
+                           w, x, y, K, B, y_stride);
+        return;
+    }
     if (M < 64) {
         if (B == 1) {
             hipLaunchKernelGGL((k_fitq_bf16_gemm_smallm<1>), dim3((uint32_t) M, 1), dim3(256), 0, s,
@@ -3929,6 +4186,14 @@ void fk_hc_up_combine(hipStream_t s, const uint8_t * u8_w, const void * s_row, c
 void fk_shared_gate_up_swiglu(hipStream_t s, const uint16_t * w_gate, const uint16_t * w_up,
                               const uint16_t * w_gsc, const float * x, float * act, float * gsc_out,
                               int sh_local, int K, int B) {
+    if (B >= 32 && (sh_local & 31) == 0 && (K & 31) == 0) {
+        hipLaunchKernelGGL(k_fitq_shared_gate_up_wmma_32x32,
+                           dim3((uint32_t) ((B + 31) / 32), (uint32_t) (sh_local / 32)), dim3(128), 0, s,
+                           w_gate, w_up, x, act, sh_local, K, B);
+        hipLaunchKernelGGL(k_fitq_shared_gsc_vec, dim3((uint32_t) B), dim3(32), 0, s,
+                           w_gsc, x, gsc_out, K, B);
+        return;
+    }
     const uint32_t gx = (uint32_t) ((sh_local >> 2) + 1);
     if (B == 1) {
         hipLaunchKernelGGL((k_fitq_shared_gate_up_swiglu<1>), dim3(gx, 1), dim3(128), 0, s,
@@ -4044,6 +4309,12 @@ void fk_p2p_allreduce_hc_inject(hipStream_t s, const float * own_in, float * hid
 
 void fk_shared_down_add(hipStream_t s, const uint16_t * w, const float * act, const float * gsc,
                         float * own_out, int M, int K, int B) {
+    if (B >= 32 && (M & 31) == 0 && (K & 31) == 0) {
+        hipLaunchKernelGGL(k_fitq_shared_down_add_wmma_32x32,
+                           dim3((uint32_t) ((B + 31) / 32), (uint32_t) (M / 32)), dim3(128), 0, s,
+                           w, act, gsc, own_out, M, K, B);
+        return;
+    }
     const uint32_t gx = (uint32_t) ((M + 15) / 16);
     if (B == 1) {
         hipLaunchKernelGGL((k_fitq_shared_down_add<1>), dim3(gx, 1), dim3(128), 0, s,
@@ -4110,22 +4381,31 @@ void fk_moe_pairs(hipStream_t s, const uint32_t * all_streams, const int64_t * e
                        (const _Float16 *) all_srow, exp_units, rows, cols, tok_idx, exp_ids, xq, xd, xtot, xs, y);
 }
 
-void fk_sdma_reduce_hc_inject(hipStream_t s, const float * own_in, const float * peer0_in,
-                              const float * peer1_in, float * hidden, const float * inj_logits,
-                              int B, int hidden_dim, int tp) {
-    const int n_vec = (B * hidden_dim) / 4;
-    if (n_vec <= 0) return;
-    hipLaunchKernelGGL(k_fitq_sdma_reduce_hc_inject, dim3((uint32_t) ((n_vec + 255) / 256)), dim3(256), 0, s,
-                       own_in, peer0_in, peer1_in, hidden, inj_logits, n_vec, hidden_dim / 4, tp);
-}
-
-void fk_sdma_reduce_add(hipStream_t s, const float * own_in, const float * peer0_in,
-                        const float * peer1_in, const float * residual_in, float * out,
-                        int n_elems, int tp) {
+void fk_f32_to_f16_clamp(hipStream_t s, const float * src, void * dst, int n_elems) {
     const int n_vec = n_elems / 4;
     if (n_vec <= 0) return;
-    hipLaunchKernelGGL(k_fitq_sdma_reduce_add, dim3((uint32_t) ((n_vec + 255) / 256)), dim3(256), 0, s,
-                       own_in, peer0_in, peer1_in, residual_in, out, n_vec, tp);
+    hipLaunchKernelGGL(k_fitq_f32_to_f16_clamp, dim3((uint32_t) ((n_vec + 255) / 256)), dim3(256), 0, s,
+                       src, (_Float16 *) dst, n_vec);
+}
+
+void fk_sdma_reduce_hc_inject_f16(hipStream_t s, const float * own_in, const void * peer0_in,
+                                  const void * peer1_in, float * hidden, const float * inj_logits,
+                                  int B, int hidden_dim, int tp) {
+    const int n_vec = (B * hidden_dim) / 4;
+    if (n_vec <= 0) return;
+    hipLaunchKernelGGL(k_fitq_sdma_reduce_hc_inject_f16, dim3((uint32_t) ((n_vec + 255) / 256)), dim3(256), 0, s,
+                       own_in, (const _Float16 *) peer0_in, (const _Float16 *) peer1_in,
+                       hidden, inj_logits, n_vec, hidden_dim / 4, tp);
+}
+
+void fk_sdma_reduce_add_f16(hipStream_t s, const float * own_in, const void * peer0_in,
+                            const void * peer1_in, const float * residual_in, float * out,
+                            int n_elems, int tp) {
+    const int n_vec = n_elems / 4;
+    if (n_vec <= 0) return;
+    hipLaunchKernelGGL(k_fitq_sdma_reduce_add_f16, dim3((uint32_t) ((n_vec + 255) / 256)), dim3(256), 0, s,
+                       own_in, (const _Float16 *) peer0_in, (const _Float16 *) peer1_in,
+                       residual_in, out, n_vec, tp);
 }
 
 void fk_sample_topk_shard(hipStream_t s, const float * logits, int n, int vocab0, int k_req,
