@@ -631,12 +631,12 @@ __global__ void k_fitq_embed_int8row(const uint8_t * __restrict__ u8_w, const _F
 // Vectorized BF16 dense GEMM: y[B, y_stride] = x[B, K] @ W[M, K]^T (K multiple of 256).
 // Loads W via uint4 (8 BF16s = 16 bytes/lane = 512 bytes/wave coalesced) and reuses W
 // across up to 8 batch tokens in registers.
-template <int BT, int KS>
+template <int BT>
 __global__ void k_fitq_bf16_gemm_4w(const uint16_t * __restrict__ w, const float * __restrict__ x,
                                     float * __restrict__ y, int M, int K, int B, int y_stride) {
     const int wid = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int m = (KS == 1) ? (blockIdx.x * 4 + wid) : (int) blockIdx.x;
+    const int m = blockIdx.x * 4 + wid;
     if (m >= M) return;
     const int b0 = blockIdx.y * BT;
     const int nb = (B - b0) < BT ? (B - b0) : BT;
@@ -647,8 +647,7 @@ __global__ void k_fitq_bf16_gemm_4w(const uint16_t * __restrict__ w, const float
     #pragma unroll
     for (int t = 0; t < BT; t++) acc[t] = 0.0f;
 
-    const int iv0 = (KS == 1) ? lane : (wid * 32 + lane);
-    for (int iv = iv0; iv < nvec; iv += 32 * KS) {
+    for (int iv = lane; iv < nvec; iv += 32) {
         const uint4 q = wv[iv];
         const float w0 = __uint_as_float(q.x << 16);
         const float w1 = __uint_as_float(q.x & 0xFFFF0000u);
@@ -669,29 +668,11 @@ __global__ void k_fitq_bf16_gemm_4w(const uint16_t * __restrict__ w, const float
             }
         }
     }
-    if (KS == 1) {
-        #pragma unroll
-        for (int t = 0; t < BT; t++) {
-            if (t < nb) {
-                const float sum = fsum_wave(acc[t]);
-                if (lane == 0) y[(int64_t) (b0 + t) * y_stride + m] = sum;
-            }
-        }
-    } else {
-        __shared__ float red[KS][BT];
-        #pragma unroll
-        for (int t = 0; t < BT; t++) {
-            if (t < nb) {
-                const float sum = fsum_wave(acc[t]);
-                if (lane == 0) red[wid][t] = sum;
-            }
-        }
-        __syncthreads();
-        if (wid == 0 && lane < nb) {
-            float tot = 0.0f;
-            #pragma unroll
-            for (int w = 0; w < KS; w++) tot += red[w][lane];
-            y[(int64_t) (b0 + lane) * y_stride + m] = tot;
+    #pragma unroll
+    for (int t = 0; t < BT; t++) {
+        if (t < nb) {
+            const float sum = fsum_wave(acc[t]);
+            if (lane == 0) y[(int64_t) (b0 + t) * y_stride + m] = sum;
         }
     }
 }
@@ -4855,16 +4836,16 @@ void fk_bf16_gemm(hipStream_t s, const uint16_t * w, const float * x, float * y,
                                w, x, y, K, B, y_stride);
         }
     } else if (B == 1) {
-        hipLaunchKernelGGL((k_fitq_bf16_gemm_4w<1, 4>), dim3((uint32_t) M, 1), dim3(128), 0, s,
+        hipLaunchKernelGGL((k_fitq_bf16_gemm_4w<1>), dim3((uint32_t) ((M + 3) / 4), 1), dim3(128), 0, s,
                            w, x, y, M, K, B, y_stride);
     } else if (B <= 8) {
-        hipLaunchKernelGGL((k_fitq_bf16_gemm_4w<8, 1>), dim3((uint32_t) ((M + 3) / 4), (uint32_t) ((B + 7) / 8)), dim3(128), 0, s,
+        hipLaunchKernelGGL((k_fitq_bf16_gemm_4w<8>), dim3((uint32_t) ((M + 3) / 4), (uint32_t) ((B + 7) / 8)), dim3(128), 0, s,
                            w, x, y, M, K, B, y_stride);
     } else if (B <= 16) {
-        hipLaunchKernelGGL((k_fitq_bf16_gemm_4w<4, 1>), dim3((uint32_t) ((M + 3) / 4), (uint32_t) ((B + 3) / 4)), dim3(128), 0, s,
+        hipLaunchKernelGGL((k_fitq_bf16_gemm_4w<4>), dim3((uint32_t) ((M + 3) / 4), (uint32_t) ((B + 3) / 4)), dim3(128), 0, s,
                            w, x, y, M, K, B, y_stride);
     } else {
-        hipLaunchKernelGGL((k_fitq_bf16_gemm_4w<16, 1>), dim3((uint32_t) ((M + 3) / 4), (uint32_t) ((B + 15) / 16)), dim3(128), 0, s,
+        hipLaunchKernelGGL((k_fitq_bf16_gemm_4w<16>), dim3((uint32_t) ((M + 3) / 4), (uint32_t) ((B + 15) / 16)), dim3(128), 0, s,
                            w, x, y, M, K, B, y_stride);
     }
 }
