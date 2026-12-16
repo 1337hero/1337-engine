@@ -186,8 +186,8 @@ __global__ void k_fitq_had_quant_2048(const float * __restrict__ x, const uint32
     const float sc = 0.02209708691207961f; // 1 / sqrt(2048)
 
     #pragma unroll
-    for (int bi = 0; bi < 4; bi++) {
-        const int blk = wid * 4 + bi;
+    for (int bi = 0; bi < 2; bi++) {
+        const int blk = wid * 2 + bi;
         const int a = blk >> 5;
         const int b_i = blk & 31;
         const int lidx = blk * 32 + lane;
@@ -204,8 +204,8 @@ __global__ void k_fitq_had_quant_2048(const float * __restrict__ x, const uint32
     __syncthreads();
 
     #pragma unroll
-    for (int pi = 0; pi < 4; pi++) {
-        const int pair = wid * 4 + pi;
+    for (int pi = 0; pi < 2; pi++) {
+        const int pair = wid * 2 + pi;
         const int a = pair >> 5;
         const int c = pair & 31;
         const int sidx = a * 1024 + lane * 32 + (c ^ lane);
@@ -221,7 +221,7 @@ __global__ void k_fitq_had_quant_2048(const float * __restrict__ x, const uint32
 
     float local_sum = 0.0f;
     #pragma unroll
-    for (int bi = wid; bi < 32; bi += 16) {
+    for (int bi = wid; bi < 32; bi += 32) {
         const int col = lane ^ bi;
         const float x0 = sh[0 * 1024 + bi * 32 + col];
         const float x1 = sh[1 * 1024 + bi * 32 + col];
@@ -249,12 +249,12 @@ __global__ void k_fitq_had_quant_2048(const float * __restrict__ x, const uint32
     }
     if (xtot) {
         local_sum = fsum_wave(local_sum);
-        __shared__ float wtot[16];
+        __shared__ float wtot[32];
         if (lane == 0) wtot[wid] = local_sum;
         __syncthreads();
         if (t == 0) {
             float tot = 0.0f;
-            for (int w = 0; w < 16; w++) tot += wtot[w];
+            for (int w = 0; w < 32; w++) tot += wtot[w];
             if (K == 2048) xtot[b] = tot;
             else if (tot != 0.0f) atomicAdd(&xtot[b], tot);
         }
@@ -5299,7 +5299,7 @@ void fk_had_quant(hipStream_t s, const float * x, const uint32_t * sign_bits, in
         (void) hipMemsetAsync(xtot, 0, (size_t) B * sizeof(float), s);
     }
     if (rot_in == 2048 && (K & 2047) == 0) {
-        hipLaunchKernelGGL(k_fitq_had_quant_2048, dim3((uint32_t) (K / 2048), (uint32_t) B), dim3(512), 0, s,
+        hipLaunchKernelGGL(k_fitq_had_quant_2048, dim3((uint32_t) (K / 2048), (uint32_t) B), dim3(1024), 0, s,
                            x, sign_bits, K, xq, xd, xtot, xs);
         return;
     }
