@@ -92,14 +92,18 @@ pub struct DFlash2Drafter {
 const DF2_XS: usize = 64;
 
 fn bytes_to_u16(raw: &[u8]) -> Vec<u16> {
-    raw.chunks_exact(2)
-        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+    raw.as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| u16::from_le_bytes(b))
         .collect()
 }
 
 fn bytes_to_u32(raw: &[u8]) -> Vec<u32> {
-    raw.chunks_exact(4)
-        .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    raw.as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| u32::from_le_bytes(b))
         .collect()
 }
 
