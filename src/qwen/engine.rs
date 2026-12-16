@@ -1045,7 +1045,7 @@ impl QwenEngine {
                 b as i32,
                 geom.rms_norm_eps,
             );
-            if b > 16 {
+            if b >= 64 {
                 hip::fk_plain8_tiled_m64(
                     r.s,
                     hc.w_down_tiled.ptr(),
@@ -1089,7 +1089,7 @@ impl QwenEngine {
                 hc.w_up.rot_in as i32,
                 b as i32,
             );
-            if b > 16 {
+            if b >= 64 {
                 hip::fk_plain8_tiled_m64(
                     r.s,
                     hc.w_up_tiled.ptr(),
