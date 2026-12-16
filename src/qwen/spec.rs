@@ -5,15 +5,15 @@ use crate::qwen::dflash::{DF2_BLOCK, DF2_DRAFT_K};
 use crate::qwen::geom::AttnKind;
 use crate::qwen::weights::AttnWeights;
 
-use super::engine::{MAX_BATCH, QwenEngine};
+use super::engine::{MAX_BATCH, QwenEngine, VERIFY_MAX_BATCH};
 use super::forward::HeadMode;
 
 impl QwenEngine {
     /// Does NOT advance `self.pos` or commit PLE/GDN states; call `commit_verify` afterwards.
     pub fn verify_block(&mut self, tokens: &[u32]) -> Result<Vec<u32>, String> {
-        if tokens.is_empty() || tokens.len() > DF2_BLOCK {
+        if tokens.is_empty() || tokens.len() > VERIFY_MAX_BATCH {
             return Err(format!(
-                "verify block len {} out of 1..={DF2_BLOCK}",
+                "verify block len {} out of 1..={VERIFY_MAX_BATCH}",
                 tokens.len()
             ));
         }
@@ -24,14 +24,13 @@ impl QwenEngine {
             false,
             capture_taps,
             None,
-            None,
         )?;
         Ok(am)
     }
 
     /// Commit the first `n_accept` (`1..=tokens.len()`) tokens of the last `verify_block` call.
     pub fn commit_verify(&mut self, tokens: &[u32], n_accept: usize) {
-        assert!((1..=tokens.len().min(DF2_BLOCK)).contains(&n_accept));
+        assert!((1..=tokens.len().min(VERIFY_MAX_BATCH)).contains(&n_accept));
         let pos0 = self.pos;
         if let Some(h) = &mut self.ple_hasher {
             let _ = h.hash_tokens(&tokens[..n_accept], true);
@@ -110,29 +109,28 @@ impl QwenEngine {
         self.pos += n_accept;
     }
 
-    pub fn draft_tokens(&self, anchor: u32, n: usize) -> Vec<u32> {
-        let Some(dr) = self.drafter.as_ref() else {
+    pub fn draft_tokens(&mut self, anchor: u32, n: usize) -> Vec<u32> {
+        if self.drafter.is_none() {
             return Vec::new();
-        };
+        }
         let n = n.min(DF2_DRAFT_K);
         if n == 0 {
             return Vec::new();
         }
         let pos0 = self.pos;
         let hidden = self.geom.hidden;
-        dr.draft_hidden(
-            self.ranks[0].w.embed_u8.ptr(),
-            self.ranks[0].w.embed_scale.ptr(),
-            anchor,
-            pos0,
-        );
+        let embed_u8 = self.ranks[0].w.embed_u8.ptr();
+        let embed_scale = self.ranks[0].w.embed_scale.ptr();
+        let dr = self.drafter.as_mut().expect("checked above");
+        dr.draft_hidden(embed_u8, embed_scale, anchor, pos0);
+        let h_draft_ptr0 = dr.h_draft.ptr();
         hip::set_device(self.ranks[0].dev);
         unsafe {
             for r in &self.ranks[1..] {
                 hip::copy_peer(
                     r.mixed.ptr(),
                     r.dev,
-                    dr.h_draft.ptr(),
+                    h_draft_ptr0,
                     self.ranks[0].dev,
                     DF2_DRAFT_K * hidden,
                     self.ranks[0].s,
@@ -141,7 +139,6 @@ impl QwenEngine {
         }
         hip::sync(self.ranks[0].s);
 
-        let h_draft_ptr0 = dr.h_draft.ptr();
         for (ri, r) in self.ranks.iter().enumerate() {
             hip::set_device(r.dev);
             let x_ptr = if ri == 0 { h_draft_ptr0 } else { r.mixed.ptr() };

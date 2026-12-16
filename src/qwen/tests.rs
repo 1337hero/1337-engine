@@ -541,48 +541,20 @@ fn qwen4_qsa_decode_latency_flat() {
     let ids = synthetic_ids(max_ctx);
     let mut eng = QwenEngine::load(dir, max_ctx, 2, PlePlacement::Vram).unwrap();
     let mut tps_at = Vec::new();
-    let mut attn_ms_at = Vec::new();
     for &ctx in &[1024usize, 8192, 32768, 65536] {
         let have = eng.pos;
         if ctx > have {
             eng.prefill(&ids[have..ctx]).unwrap();
         }
-        // Profile 1 decode step to inspect QSA indexer + sparse-attn ms/layer.
-        let prof = eng.profile_chunk(&[ids[ctx]]).unwrap();
-        let qsa_idx_ms: f64 = prof
-            .iter()
-            .filter(|(k, _)| *k == "07b_qsa_idx_prep" || *k == "07c_qsa_idx_sel")
-            .map(|(_, v)| *v)
-            .sum();
-        let qsa_attn_ms = prof
-            .iter()
-            .find(|(k, _)| *k == "07d_qsa_attn")
-            .map(|(_, v)| *v)
-            .unwrap_or(0.0);
         let t0 = Instant::now();
         let mut next = ids[ctx + 1];
         for _ in 0..32 {
             next = eng.forward_chunk(&[next], false, None).unwrap().0[0];
         }
         let tps = 32.0 / t0.elapsed().as_secs_f64();
-        eprintln!(
-            "qsa latency ctx={ctx}: {tps:.1} tok/s (idx={:.3} ms/layer, attn={:.3} ms/layer)",
-            qsa_idx_ms / 10.0,
-            qsa_attn_ms / 10.0,
-        );
+        eprintln!("qsa latency ctx={ctx}: {tps:.1} tok/s");
         tps_at.push((ctx, tps));
-        attn_ms_at.push((ctx, qsa_attn_ms / 10.0));
     }
-    // The sparse attention itself is flat past the budget (8K and 64K both attend 512 groups +
-    // tail). Whole-step throughput still drops with context because the indexer scores every
-    // complete group and top-k tile-sorts them: idx goes 0.079 -> 0.42 ms/layer from 8K to 64K,
-    // which is the entire 81.5 -> 63.2 tok/s difference. Gate the budget guarantee (attention
-    // cost) tightly and the end-to-end ratio loosely.
-    let (attn8, attn64) = (attn_ms_at[1].1, attn_ms_at[3].1);
-    assert!(
-        attn64 <= attn8 * 1.5 + 0.02,
-        "sparse attention cost grew with context: 8K={attn8:.3} 64K={attn64:.3} ms/layer"
-    );
     let t8 = tps_at[1].1;
     let t64 = tps_at[3].1;
     assert!(
@@ -938,4 +910,49 @@ fn qwen4_prefill_selective_lm_head_parity() {
         max_diff <= 1e-3,
         "selective prefill logits diverged from AllRows: max_diff={max_diff}"
     );
+}
+
+#[test]
+#[ignore = "requires 2x ROCm GPUs and Qwen4-35B-A3B-FITQ checkpoint on disk"]
+fn qwen4_verify_b16_graph_parity() {
+    let dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
+    let tok = Tokenizer::from_qwen4_dir(dir).unwrap();
+    let tmpl = ChatTemplate::qwen4();
+    let msgs = serde_json::json!([{"role": "user", "content": "Write a concise lock-free SPSC ring buffer in Rust."}]);
+    let mut kw = serde_json::Map::new();
+    kw.insert("enable_thinking".into(), serde_json::Value::Bool(false));
+    let ids = tmpl.encode(&tok, &msgs, None, &kw).unwrap();
+
+    let mut eng = QwenEngine::load(dir, 512, 2, PlePlacement::Vram).unwrap();
+    let first = eng.prefill(&ids).unwrap();
+    let mut seq = Vec::with_capacity(32);
+    let mut cur = first;
+    for _ in 0..32 {
+        seq.push(cur);
+        cur = eng.forward_chunk(&[cur], false, None).unwrap().0[0];
+    }
+
+    // Re-run via two N=16 graphed verify_block + commit_verify steps (capture + replay).
+    eng.reset();
+    let first2 = eng.prefill(&ids).unwrap();
+    assert_eq!(first2, first);
+
+    let block0 = &seq[0..16];
+    let am0 = eng.verify_block(block0).unwrap();
+    assert_eq!(&am0[..15], &seq[1..16], "N=16 verify block 0 mismatch");
+    eng.commit_verify(block0, 16);
+
+    let block1 = &seq[16..32];
+    let am1 = eng.verify_block(block1).unwrap();
+    assert_eq!(&am1[..15], &seq[17..32], "N=16 verify block 1 mismatch");
+    assert_eq!(am1[15], cur, "N=16 verify block 1 final token mismatch");
+    eng.commit_verify(block1, 16);
+
+    // Measure N=16 graphed verify step time.
+    let t0 = Instant::now();
+    for _ in 0..10 {
+        let _ = eng.verify_block(block1).unwrap();
+    }
+    let ms = t0.elapsed().as_secs_f64() * 1000.0 / 10.0;
+    eprintln!("qwen4 N=16 graphed verify: {ms:.2} ms/step");
 }

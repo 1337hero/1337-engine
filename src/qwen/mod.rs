@@ -6,7 +6,7 @@ mod forward;
 pub mod geom;
 #[cfg(test)]
 mod geom_tests;
-mod profile;
+pub mod profile;
 mod spec;
 #[cfg(test)]
 mod tests;

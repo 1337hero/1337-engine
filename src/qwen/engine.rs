@@ -1,14 +1,15 @@
 //! Qwen-family FITQ GPU inference engine: load, state, and shared helpers.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::ptr;
 use std::time::Instant;
 
 use crate::fitq::Fitq;
-use crate::hip::{self, DevBuf, FinegrainedBuf, Stream};
+use crate::hip::{self, CapturedGraph, DevBuf, FinegrainedBuf, Stream};
 use crate::qwen::PleHasher;
-use crate::qwen::dflash::{DF2_BLOCK, DF2_DRAFT_K, DFlash2Drafter};
-use crate::qwen::forward::HeadMode;
+use crate::qwen::dflash::{DF2_DRAFT_K, DFlash2Drafter};
+use crate::qwen::forward::{GraphKey, HeadMode};
 use crate::qwen::geom::{
     AttnKind, FfnKind, IDX_SEL_STRIDE, MoeShardMode, PlePlacement, QwenGeom, ResidualKind,
     ShardPlan,
@@ -20,6 +21,7 @@ use crate::qwen::weights::{
 use crate::sched::{RowOut, ServeBackend, StepMode};
 
 pub(crate) const MAX_BATCH: usize = 64;
+pub(crate) const VERIFY_MAX_BATCH: usize = 16;
 
 pub(super) struct P2pRank {
     pub(super) scratch: FinegrainedBuf<f32>,
@@ -43,6 +45,7 @@ pub(super) struct RankState {
     pub(super) idx_k_tail: Vec<DevBuf<f32>>,
     pub(super) verify_idx_tail_steps: Vec<DevBuf<f32>>,
     pub(super) tok_buf: DevBuf<i32>,
+    pub(super) pos_buf: DevBuf<i32>,
     pub(super) ple_row_ids: DevBuf<i64>,
     pub(super) h4: DevBuf<f32>,
     pub(super) hc_normed: DevBuf<f32>,
@@ -109,15 +112,18 @@ pub(super) struct RankState {
 impl Drop for QwenEngine {
     fn drop(&mut self) {
         self.sync_all();
+        self.graphs.clear();
         for r in &self.ranks {
             hip::set_device(r.dev);
-            // SAFETY: `self.sync_all()` above drained `r.s`, and field drops only call `hipFree`.
+            // SAFETY: `self.sync_all()` above drained `r.s`, `self.graphs` are already destroyed,
+            // and remaining field drops only call `hipFree`.
             unsafe { hip::stream_destroy(r.s) };
         }
     }
 }
 
 pub struct QwenEngine {
+    pub(super) graphs: HashMap<GraphKey, Vec<CapturedGraph>>,
     pub(super) ranks: Vec<RankState>,
     pub(super) geom: QwenGeom,
     pub(super) ple_hasher: Option<PleHasher>,
@@ -236,7 +242,8 @@ impl QwenEngine {
                     if has_idx {
                         idx_kc.push(DevBuf::zeroed(max_groups * idx_dim, s));
                         idx_k_tail.push(DevBuf::zeroed(idx_group * idx_dim, s));
-                        verify_idx_tail_steps.push(DevBuf::new(DF2_BLOCK * idx_group * idx_dim));
+                        verify_idx_tail_steps
+                            .push(DevBuf::new(VERIFY_MAX_BATCH * idx_group * idx_dim));
                         idx_sel.push(DevBuf::new(MAX_BATCH * IDX_SEL_STRIDE));
                         idx_sel_n.push(DevBuf::new(MAX_BATCH));
                     }
@@ -246,8 +253,8 @@ impl QwenEngine {
                     let state_elems = plan.gdn_hv_local * geom.gdn_d * geom.gdn_d;
                     gdn_conv_states.push(DevBuf::zeroed((geom.gdn_conv_k - 1) * conv_dim, s));
                     gdn_states.push(DevBuf::zeroed(state_elems, s));
-                    verify_gdn_qkv.push(DevBuf::new(DF2_BLOCK * qkvz_dim));
-                    verify_gdn_states.push(DevBuf::new(DF2_BLOCK * state_elems));
+                    verify_gdn_qkv.push(DevBuf::new(VERIFY_MAX_BATCH * qkvz_dim));
+                    verify_gdn_states.push(DevBuf::new(VERIFY_MAX_BATCH * state_elems));
                 }
             }
             let moe_inter_local = if n_experts == 0 {
@@ -280,6 +287,7 @@ impl QwenEngine {
                 idx_k_tail,
                 verify_idx_tail_steps,
                 tok_buf: DevBuf::new(MAX_BATCH),
+                pos_buf: DevBuf::new(1),
                 ple_row_ids: DevBuf::new(MAX_BATCH * ple_heads),
                 h4: DevBuf::new(MAX_BATCH * hc_dim),
                 hc_normed: DevBuf::new(if has_hc { MAX_BATCH * hc_dim } else { 0 }),
@@ -362,7 +370,11 @@ impl QwenEngine {
                 logits: DevBuf::new(MAX_BATCH * vocab_n),
                 best: DevBuf::new(MAX_BATCH * 2),
                 err: DevBuf::zeroed(1, s),
-                verify_ple_gvn: DevBuf::new(if has_ple { DF2_BLOCK * hc_dim } else { 0 }),
+                verify_ple_gvn: DevBuf::new(if has_ple {
+                    VERIFY_MAX_BATCH * hc_dim
+                } else {
+                    0
+                }),
                 verify_gdn_qkv,
                 verify_gdn_states,
                 tap_buf: DevBuf::new(5 * MAX_BATCH * hidden),
@@ -410,6 +422,7 @@ impl QwenEngine {
         eprintln!("{mem_msg}");
 
         Ok(Self {
+            graphs: HashMap::new(),
             ranks,
             geom,
             ple_hasher,
@@ -487,26 +500,7 @@ impl QwenEngine {
         self.sync_all();
     }
 
-    pub(super) fn check_p2p_err(&self) -> Result<(), String> {
-        let mut timed_out_dev = None;
-        for r in &self.ranks {
-            hip::set_device(r.dev);
-            let mut err = [0i32; 1];
-            // SAFETY: `err` remains live and unaccessed until `hip::sync(r.s)` below.
-            unsafe { r.err.download(&mut err, r.s) };
-            hip::sync(r.s);
-            if err[0] != 0 && timed_out_dev.is_none() {
-                timed_out_dev = Some(r.dev);
-            }
-        }
-        if let Some(dev) = timed_out_dev {
-            self.reset_p2p_state();
-            return Err(format!("BAR1 P2P allreduce timed out on GPU {dev}"));
-        }
-        Ok(())
-    }
-
-    pub(super) fn allreduce_ple_inplace(&self, b: usize) {
+    pub(super) fn allreduce_ple_inplace_rank(&self, rank_idx: usize, b: usize) {
         assert!(b <= MAX_BATCH);
         let embed_dim = self.geom.ple.map_or(self.geom.hidden, |p| p.embed_dim);
         let elems = b * embed_dim;
@@ -516,33 +510,38 @@ impl QwenEngine {
         );
         let n_elems = i32::try_from(elems).expect("PLE allreduce size overflow");
         let tp = i32::try_from(self.ranks.len()).expect("TP rank count overflow");
-        for (i, r) in self.ranks.iter().enumerate() {
-            hip::set_device(r.dev);
-            // SAFETY: peer BAR1 scratch/flag pointers remain valid for `self.ranks`' lifetime.
-            unsafe {
-                hip::fk_p2p_allreduce(
-                    r.s,
-                    r.ple_emb.ptr(),
-                    ptr::null(),
-                    r.ple_emb.ptr(),
-                    r.p2p.scratch.ptr(),
-                    r.p2p.flags.ptr(),
-                    r.p2p.seq_ctrs.ptr(),
-                    r.p2p.peer_scratch[0],
-                    r.p2p.peer_flags[0],
-                    r.p2p.peer_scratch[1],
-                    r.p2p.peer_flags[1],
-                    n_elems,
-                    i32::try_from(i).expect("rank index overflow"),
-                    tp,
-                    hip::P2P_DEFAULT_SPIN,
-                    r.err.ptr(),
-                );
-            }
+        let r = &self.ranks[rank_idx];
+        hip::set_device(r.dev);
+        // SAFETY: peer BAR1 scratch/flag pointers remain valid for `self.ranks`' lifetime.
+        unsafe {
+            hip::fk_p2p_allreduce(
+                r.s,
+                r.ple_emb.ptr(),
+                ptr::null(),
+                r.ple_emb.ptr(),
+                r.p2p.scratch.ptr(),
+                r.p2p.flags.ptr(),
+                r.p2p.seq_ctrs.ptr(),
+                r.p2p.peer_scratch[0],
+                r.p2p.peer_flags[0],
+                r.p2p.peer_scratch[1],
+                r.p2p.peer_flags[1],
+                n_elems,
+                i32::try_from(rank_idx).expect("rank index overflow"),
+                tp,
+                hip::P2P_DEFAULT_SPIN,
+                r.err.ptr(),
+            );
         }
     }
 
-    pub(super) fn exchange_and_inject(&self, b: usize) {
+    pub(super) fn allreduce_ple_inplace(&self, b: usize) {
+        for i in 0..self.ranks.len() {
+            self.allreduce_ple_inplace_rank(i, b);
+        }
+    }
+
+    pub(super) fn exchange_and_inject_rank(&self, rank_idx: usize, b: usize) {
         let hidden = self.geom.hidden;
         assert!(
             hidden.is_multiple_of(4) && (4..=hip::P2P_CHUNK_ELEMS).contains(&hidden),
@@ -552,68 +551,72 @@ impl QwenEngine {
         let b_i32 = i32::try_from(b).expect("batch size overflow");
         let hidden_i32 = i32::try_from(hidden).expect("hidden size overflow");
         let tp = i32::try_from(self.ranks.len()).expect("TP rank count overflow");
-        for (i, r) in self.ranks.iter().enumerate() {
-            hip::set_device(r.dev);
-            // SAFETY: peer BAR1 scratch/flag pointers remain valid for `self.ranks`' lifetime.
-            unsafe {
-                hip::fk_p2p_allreduce_hc_inject(
-                    r.s,
-                    r.own_out.ptr(),
-                    r.h4.ptr(),
-                    r.hc_inj.ptr(),
-                    r.p2p.scratch.ptr(),
-                    r.p2p.flags.ptr(),
-                    r.p2p.seq_ctrs.ptr(),
-                    r.p2p.peer_scratch[0],
-                    r.p2p.peer_flags[0],
-                    r.p2p.peer_scratch[1],
-                    r.p2p.peer_flags[1],
-                    b_i32,
-                    hidden_i32,
-                    i32::try_from(i).expect("rank index overflow"),
-                    tp,
-                    hip::P2P_DEFAULT_SPIN,
-                    r.err.ptr(),
-                );
-            }
+        let r = &self.ranks[rank_idx];
+        hip::set_device(r.dev);
+        // SAFETY: peer BAR1 scratch/flag pointers remain valid for `self.ranks`' lifetime.
+        unsafe {
+            hip::fk_p2p_allreduce_hc_inject(
+                r.s,
+                r.own_out.ptr(),
+                r.h4.ptr(),
+                r.hc_inj.ptr(),
+                r.p2p.scratch.ptr(),
+                r.p2p.flags.ptr(),
+                r.p2p.seq_ctrs.ptr(),
+                r.p2p.peer_scratch[0],
+                r.p2p.peer_flags[0],
+                r.p2p.peer_scratch[1],
+                r.p2p.peer_flags[1],
+                b_i32,
+                hidden_i32,
+                i32::try_from(rank_idx).expect("rank index overflow"),
+                tp,
+                hip::P2P_DEFAULT_SPIN,
+                r.err.ptr(),
+            );
         }
     }
 
-    pub(super) fn exchange_and_add_residual(&self, b: usize) {
+    pub(super) fn exchange_and_add_residual_rank(&self, rank_idx: usize, b: usize) {
         let elems = b * self.geom.hidden;
         assert!(b <= MAX_BATCH && elems.is_multiple_of(4));
         let n_elems = i32::try_from(elems).expect("allreduce size overflow");
         let tp = i32::try_from(self.ranks.len()).expect("TP rank count overflow");
-        for (i, r) in self.ranks.iter().enumerate() {
-            hip::set_device(r.dev);
-            // SAFETY: peer BAR1 scratch/flag pointers remain valid for `self.ranks`' lifetime.
-            unsafe {
-                hip::fk_p2p_allreduce(
-                    r.s,
-                    r.own_out.ptr(),
-                    r.h4.ptr(),
-                    r.h4.ptr(),
-                    r.p2p.scratch.ptr(),
-                    r.p2p.flags.ptr(),
-                    r.p2p.seq_ctrs.ptr(),
-                    r.p2p.peer_scratch[0],
-                    r.p2p.peer_flags[0],
-                    r.p2p.peer_scratch[1],
-                    r.p2p.peer_flags[1],
-                    n_elems,
-                    i32::try_from(i).expect("rank index overflow"),
-                    tp,
-                    hip::P2P_DEFAULT_SPIN,
-                    r.err.ptr(),
-                );
-            }
+        let r = &self.ranks[rank_idx];
+        hip::set_device(r.dev);
+        // SAFETY: peer BAR1 scratch/flag pointers remain valid for `self.ranks`' lifetime.
+        unsafe {
+            hip::fk_p2p_allreduce(
+                r.s,
+                r.own_out.ptr(),
+                r.h4.ptr(),
+                r.h4.ptr(),
+                r.p2p.scratch.ptr(),
+                r.p2p.flags.ptr(),
+                r.p2p.seq_ctrs.ptr(),
+                r.p2p.peer_scratch[0],
+                r.p2p.peer_flags[0],
+                r.p2p.peer_scratch[1],
+                r.p2p.peer_flags[1],
+                n_elems,
+                i32::try_from(rank_idx).expect("rank index overflow"),
+                tp,
+                hip::P2P_DEFAULT_SPIN,
+                r.err.ptr(),
+            );
+        }
+    }
+
+    pub(super) fn exchange_residual_rank(&self, rank_idx: usize, b: usize) {
+        match self.geom.residual {
+            ResidualKind::HyperConn4 { .. } => self.exchange_and_inject_rank(rank_idx, b),
+            ResidualKind::RmsNorm => self.exchange_and_add_residual_rank(rank_idx, b),
         }
     }
 
     pub(super) fn exchange_residual(&self, b: usize) {
-        match self.geom.residual {
-            ResidualKind::HyperConn4 { .. } => self.exchange_and_inject(b),
-            ResidualKind::RmsNorm => self.exchange_and_add_residual(b),
+        for i in 0..self.ranks.len() {
+            self.exchange_residual_rank(i, b);
         }
     }
 
