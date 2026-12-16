@@ -842,7 +842,7 @@ __global__ void k_fitq_gdn_step(float * __restrict__ state, float * __restrict__
 
     float s_loc[64];
     float * s_head = state + (int64_t) h * 16384;
-    #pragma unroll 4
+    #pragma unroll
     for (int r = 0; r < 64; r++) {
         s_loc[r] = s_head[(i0 + r) * 128 + j];
     }
@@ -891,7 +891,7 @@ __global__ void k_fitq_gdn_step(float * __restrict__ state, float * __restrict__
         const float beta = sigmoid_f(b_in[(int64_t) b * ab_stride + h]);
 
         float kv_part = 0.0f;
-        #pragma unroll 4
+        #pragma unroll
         for (int r = 0; r < 64; r++) {
             const float sv = s_loc[r] * decay;
             s_loc[r] = sv;
@@ -904,7 +904,7 @@ __global__ void k_fitq_gdn_step(float * __restrict__ state, float * __restrict__
         const float delta = (v_j - (red_sh[0][j] + red_sh[1][j])) * beta;
 
         float o_part = 0.0f;
-        #pragma unroll 4
+        #pragma unroll
         for (int r = 0; r < 64; r++) {
             const float sv = s_loc[r] + k_sh[i0 + r] * delta;
             s_loc[r] = sv;
@@ -932,7 +932,7 @@ __global__ void k_fitq_gdn_step(float * __restrict__ state, float * __restrict__
         }
         if (snap_states) {
             float * s_snap = snap_states + ((int64_t) b * hv + h) * 16384;
-            #pragma unroll 4
+            #pragma unroll
             for (int r = 0; r < 64; r++) {
                 s_snap[(i0 + r) * 128 + j] = s_loc[r];
             }
@@ -941,7 +941,7 @@ __global__ void k_fitq_gdn_step(float * __restrict__ state, float * __restrict__
     }
 
     if (commit && !snap_states) {
-        #pragma unroll 4
+        #pragma unroll
         for (int r = 0; r < 64; r++) {
             s_head[(i0 + r) * 128 + j] = s_loc[r];
         }
