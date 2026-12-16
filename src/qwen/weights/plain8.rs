@@ -276,6 +276,71 @@ pub(super) fn load_plain8_full(
     })
 }
 
+/// Load a `Plain8Dev` in row-major layout alongside a WMMA-tiled copy for `B > 16` prefill.
+pub(super) fn load_plain8_dual(
+    fq: &Fitq,
+    name: &str,
+    load_sign_in: bool,
+    s: Stream,
+) -> Result<(Plain8Dev, DevBuf<u8>), String> {
+    let rec = fq.get(name)?;
+    let (rows, cols) = shape2(rec, name)?;
+    let RecordKind::Plain8 {
+        rot_in,
+        rot_out,
+        sign_in,
+        s_row,
+        u8_part,
+        out_signs,
+    } = &rec.kind
+    else {
+        return Err(format!("{name}: expected plain8"));
+    };
+    expect_len(
+        u8_part,
+        span_len(name, "u8 body", rows, cols)?,
+        name,
+        "u8 body",
+    )?;
+    expect_len(s_row, span_len(name, "s_row", rows, 2)?, name, "s_row")?;
+    if let Some(sp) = out_signs {
+        expect_len(
+            sp,
+            span_len(name, "out_signs", rows / 32, 4)?,
+            name,
+            "out_signs",
+        )?;
+    }
+    let u8_raw = fq.read_span(*u8_part).map_err(|e| format!("{name}: {e}"))?;
+    let u8_tiled = pack_plain8_tiled(&u8_raw, rows, cols)?;
+    let sr = read_span_u16(fq, *s_row, name)?;
+    let sin = if load_sign_in {
+        match sign_in {
+            Some(sn) => Some(DevBuf::from_slice(&read_signs_u32(fq, sn)?, s)),
+            None => None,
+        }
+    } else {
+        None
+    };
+    let os = match out_signs {
+        Some(sp) => Some(DevBuf::from_slice(&read_span_u32(fq, *sp, name)?, s)),
+        None => None,
+    };
+    Ok((
+        Plain8Dev {
+            u8_w: DevBuf::from_slice(&u8_raw, s),
+            s_row: DevBuf::from_slice(&sr, s),
+            sign_in: sin,
+            out_signs: os,
+            rows,
+            cols,
+            rot_in: *rot_in,
+            rot_out: *rot_out,
+        },
+        DevBuf::from_slice(&u8_tiled, s),
+    ))
+}
+
 pub(super) fn load_plain8_rows(
     fq: &Fitq,
     name: &str,
