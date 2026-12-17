@@ -6,9 +6,123 @@ use crate::hip::{DevBuf, Stream};
 use crate::qwen::geom::{FfnKind, MoeShardMode, QwenGeom, ShardPlan};
 
 use super::{
-    MoeWeights, SharedExpertWeights, expect_len, read_signs_u32, read_span_u16, read_span_u32,
-    slice, upload_bf16, upload_bf16_cols, upload_bf16_rows,
+    MoeWeights, SharedExpertWeights, check_2d, expect_len, pack_plain8_tiled, read_exact_bf16,
+    read_signs_u32, read_span_u16, read_span_u32, slice, upload_bf16,
 };
+
+fn bf16_to_f32(b: u16) -> f32 {
+    f32::from_bits((b as u32) << 16)
+}
+
+fn f32_to_f16_bits(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let frac = bits & 0x7fffff;
+    if exp <= 0 {
+        if exp < -10 {
+            return sign;
+        }
+        let mant = (frac | 0x800000) >> (1 - exp);
+        let round = (mant + 0x1000) >> 13;
+        return sign | (round as u16);
+    }
+    if exp >= 31 {
+        return sign | 0x7bff;
+    }
+    let round = frac + 0x1000;
+    if round >= 0x800000 {
+        if exp + 1 >= 31 {
+            return sign | 0x7bff;
+        }
+        return sign | (((exp + 1) as u16) << 10);
+    }
+    sign | ((exp as u16) << 10) | ((round >> 13) as u16)
+}
+
+fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = (h >> 10) & 0x1f;
+    let frac = h & 0x3ff;
+    let v = if exp == 0 {
+        (frac as f32) / 1024.0 * 2f32.powi(-14)
+    } else if exp == 31 {
+        if frac == 0 { f32::INFINITY } else { f32::NAN }
+    } else {
+        (1.0 + (frac as f32) / 1024.0) * 2f32.powi(exp as i32 - 15)
+    };
+    sign * v
+}
+
+fn fwht_inplace(x: &mut [f32]) {
+    let n = x.len();
+    let mut h = 1usize;
+    while h < n {
+        for base in (0..n).step_by(h * 2) {
+            for j in 0..h {
+                let a = x[base + j];
+                let b = x[base + j + h];
+                x[base + j] = a + b;
+                x[base + j + h] = a - b;
+            }
+        }
+        h <<= 1;
+    }
+    let sc = 1.0 / (n as f32).sqrt();
+    for v in x.iter_mut() {
+        *v *= sc;
+    }
+}
+
+/// Quantize a row-major `[rows, cols]` BF16 matrix into `plain8` (`u8`, `s_row`), optionally
+/// tile-packed for IU8 WMMA, with optional input sign-flip + block-FWHT of width `rot_in`.
+fn quantize_bf16_to_plain8(
+    bf16_rm: &[u16],
+    rows: usize,
+    cols: usize,
+    rot_in: usize,
+    sign_in: Option<&[u32]>,
+    tiled: bool,
+    s: Stream,
+) -> Result<(DevBuf<u8>, DevBuf<u16>), String> {
+    let mut u8_rm = vec![128u8; rows * cols];
+    let mut s_row = vec![0u16; rows];
+    let mut row_f = vec![0.0f32; cols];
+    for r in 0..rows {
+        let src = &bf16_rm[r * cols..(r + 1) * cols];
+        for c in 0..cols {
+            let mut v = bf16_to_f32(src[c]);
+            if let Some(sb) = sign_in
+                && ((sb[c >> 5] >> (c & 31)) & 1) != 0
+            {
+                v = -v;
+            }
+            row_f[c] = v;
+        }
+        if rot_in > 1 {
+            for blk in row_f.chunks_exact_mut(rot_in) {
+                fwht_inplace(blk);
+            }
+        }
+        let amax = row_f.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        let scale_f = amax / 127.0;
+        let scale_h = f32_to_f16_bits(scale_f);
+        s_row[r] = scale_h;
+        let s_eff = f16_bits_to_f32(scale_h);
+        let inv_s = if s_eff > 0.0 { 1.0 / s_eff } else { 0.0 };
+        let dst = &mut u8_rm[r * cols..(r + 1) * cols];
+        for c in 0..cols {
+            let q = (row_f[c] * inv_s).round().clamp(-127.0, 127.0) as i32;
+            dst[c] = (q + 128) as u8;
+        }
+    }
+    let body = if tiled {
+        pack_plain8_tiled(&u8_rm, rows, cols)?
+    } else {
+        u8_rm
+    };
+    Ok((DevBuf::from_slice(&body, s), DevBuf::from_slice(&s_row, s)))
+}
 
 pub(super) fn load_moe(
     fq: &Fitq,
@@ -51,7 +165,8 @@ pub(super) fn load_moe(
     let n_local = expert_range.len();
 
     let gu_sign_name = format!("L{l}.in.mlp.experts.gate_up");
-    let gu_sign_in = DevBuf::from_slice(&read_signs_u32(fq, &gu_sign_name)?, s);
+    let gu_sign_in_host = read_signs_u32(fq, &gu_sign_name)?;
+    let gu_sign_in = DevBuf::from_slice(&gu_sign_in_host, s);
 
     let mut gu_streams = Vec::<u32>::new();
     let mut gu_word_off = Vec::<i64>::with_capacity(n_local);
@@ -196,31 +311,68 @@ pub(super) fn load_moe(
             let sh_local = shared_inter / plan.tp;
             (plan.rank * sh_local, (plan.rank + 1) * sh_local)
         };
+        let sh_local = sh1 - sh0;
+        let gate_name = format!("{p}shared_expert.gate_proj.weight");
+        let up_name = format!("{p}shared_expert.up_proj.weight");
+        let down_name = format!("{p}shared_expert.down_proj.weight");
+
+        check_2d(fq.get(&gate_name)?, &gate_name, sh1, hidden)?;
+        let gate_full = read_exact_bf16(fq, &gate_name)?;
+        let gate_sub = slice(&gate_full, sh0 * hidden..sh1 * hidden, &gate_name, "rows")?;
+        let (gate_u8, gate_srow) = quantize_bf16_to_plain8(
+            gate_sub,
+            sh_local,
+            hidden,
+            gu_rot_in,
+            Some(&gu_sign_in_host),
+            false,
+            s,
+        )?;
+
+        check_2d(fq.get(&up_name)?, &up_name, sh1, hidden)?;
+        let up_full = read_exact_bf16(fq, &up_name)?;
+        let up_sub = slice(&up_full, sh0 * hidden..sh1 * hidden, &up_name, "rows")?;
+        let (up_u8, up_srow) = quantize_bf16_to_plain8(
+            up_sub,
+            sh_local,
+            hidden,
+            gu_rot_in,
+            Some(&gu_sign_in_host),
+            false,
+            s,
+        )?;
+
+        check_2d(fq.get(&down_name)?, &down_name, hidden, shared_inter)?;
+        let down_full = read_exact_bf16(fq, &down_name)?;
+        let mut down_sub = Vec::with_capacity(hidden * sh_local);
+        for r in 0..hidden {
+            down_sub.extend_from_slice(slice(
+                &down_full,
+                r * shared_inter + sh0..r * shared_inter + sh1,
+                &down_name,
+                "cols",
+            )?);
+        }
+        let down_rot_in_128 = sh_local.is_multiple_of(128);
+        let (down_u8, down_srow) = quantize_bf16_to_plain8(
+            &down_sub,
+            hidden,
+            sh_local,
+            if down_rot_in_128 { 128 } else { 1 },
+            None,
+            true,
+            s,
+        )?;
+
         Some(SharedExpertWeights {
-            inter_local: sh1 - sh0,
-            gate: upload_bf16_rows(
-                fq,
-                &format!("{p}shared_expert.gate_proj.weight"),
-                &[(sh0, sh1)],
-                hidden,
-                s,
-            )?,
-            up: upload_bf16_rows(
-                fq,
-                &format!("{p}shared_expert.up_proj.weight"),
-                &[(sh0, sh1)],
-                hidden,
-                s,
-            )?,
-            down: upload_bf16_cols(
-                fq,
-                &format!("{p}shared_expert.down_proj.weight"),
-                hidden,
-                shared_inter,
-                sh0,
-                sh1,
-                s,
-            )?,
+            inter_local: sh_local,
+            gate_u8,
+            gate_srow,
+            up_u8,
+            up_srow,
+            down_u8,
+            down_srow,
+            down_rot_in_128,
             gate_proj: upload_bf16(fq, &format!("{p}shared_expert_gate.weight"), s)?,
         })
     };

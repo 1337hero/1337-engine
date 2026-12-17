@@ -512,7 +512,9 @@ impl QwenEngine {
                 unsafe {
                     hip::fk_gdn_step(
                         r.s,
-                        r.gdn_states[0].ptr(),
+                        r.gdn_states.ptr(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
                         std::ptr::null_mut(),
                         r.qkv_out.ptr(),
                         r.qkv_in.ptr().add(conv_dim),
@@ -643,14 +645,19 @@ impl QwenEngine {
         ];
         if let Some(sh) = &moe.shared {
             let sh_local = sh.inter_local as i32;
-            out.push(measure!("shared gate_up_swiglu", {
+            out.push(measure!("shared gate_up_swiglu p8", {
                 unsafe {
-                    hip::fk_shared_gate_up_swiglu(
+                    hip::fk_shared_gate_up_swiglu_plain8(
                         r.s,
-                        sh.gate.ptr(),
-                        sh.up.ptr(),
+                        sh.gate_u8.ptr(),
+                        sh.gate_srow.ptr(),
+                        sh.up_u8.ptr(),
+                        sh.up_srow.ptr(),
                         sh.gate_proj.ptr(),
                         r.mixed.ptr(),
+                        r.xq.ptr(),
+                        r.xd.ptr(),
+                        xs,
                         r.sh_act.ptr(),
                         r.sh_gsc.ptr(),
                         sh_local,
@@ -659,17 +666,28 @@ impl QwenEngine {
                     );
                 }
             }));
-            out.push(measure!("shared down_add", {
+            out.push(measure!("shared down_add p8", {
                 unsafe {
-                    hip::fk_shared_down_add(
+                    hip::fk_shared_down_add_plain8(
                         r.s,
-                        sh.down.ptr(),
+                        sh.down_u8.ptr(),
+                        sh.down_srow.ptr(),
                         r.sh_act.ptr(),
                         r.sh_gsc.ptr(),
                         r.own_out.ptr(),
                         hidden,
                         sh_local,
                         1,
+                        i32::from(sh.down_rot_in_128),
+                        1,
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
                     );
                 }
             }));

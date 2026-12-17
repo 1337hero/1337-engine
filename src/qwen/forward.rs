@@ -156,21 +156,24 @@ impl QwenEngine {
                 b as i32,
                 eps,
             );
+            let verify_ple = if commit {
+                std::ptr::null_mut()
+            } else {
+                r.verify_ple_gvn.ptr()
+            };
             hip::fk_ple_conv_add(
                 r.s,
                 r.ple_gv.ptr(),
                 r.ple_gvn.ptr(),
                 ple.conv1d.ptr(),
                 r.ple_conv_state.ptr(),
+                verify_ple,
                 r.h4.ptr(),
                 hc_dim as i32,
                 b as i32,
                 r.pos_buf.ptr(),
                 i32::from(commit),
             );
-            if !commit {
-                hip::copy_d2d(r.verify_ple_gvn.ptr(), r.ple_gvn.ptr(), b * hc_dim, r.s);
-            }
         }
     }
 
@@ -185,6 +188,8 @@ impl QwenEngine {
         commit: bool,
         capture_taps: bool,
         qsa_sparse: bool,
+        pending_p2p_bf16: bool,
+        push_bf16: bool,
     ) {
         let r = &self.ranks[rank_idx];
         let hidden = self.geom.hidden;
@@ -201,11 +206,14 @@ impl QwenEngine {
         hip::set_device(r.dev);
         let lw = &r.w.layers[l];
 
-        Self::run_residual_norm(r, &lw.attn_res, b, &self.geom);
-        if rank_idx == 0
-            && let Some(tp_slot) = tap_plane
-        {
-            // SAFETY: `tap_buf` holds `5 * MAX_BATCH * hidden` floats on rank 0.
+        let p2p_recv = if pending_p2p_bf16 {
+            Some((rank_idx, self.ranks.len()))
+        } else {
+            None
+        };
+        Self::run_residual_norm(r, &lw.attn_res, b, &self.geom, p2p_recv);
+        if let Some(tp_slot) = tap_plane {
+            // SAFETY: `tap_buf` holds `5 * MAX_BATCH * hidden` floats on every rank.
             unsafe {
                 hip::copy_d2d(
                     r.tap_buf.ptr().add(tp_slot * MAX_BATCH * hidden),
@@ -226,14 +234,19 @@ impl QwenEngine {
 
                 // SAFETY: all GDN weight, state, and scratch buffers live on `r.dev`.
                 unsafe {
-                    if !commit {
-                        hip::copy_d2d(
-                            r.verify_gdn_qkv[gdn_idx].ptr(),
-                            r.qkv_in.ptr(),
-                            b * qkvz_stride,
-                            r.s,
-                        );
-                    }
+                    let gdn_conv_ring = self.geom.gdn_conv_k - 1;
+                    let gdn_conv_state = r
+                        .gdn_conv_states
+                        .ptr()
+                        .add(gdn_idx * gdn_conv_ring * conv_dim);
+                    let gdn_state = r.gdn_states.ptr().add(gdn_idx * r.gdn_state_elems);
+                    let verify_conv_dst = if commit {
+                        std::ptr::null_mut()
+                    } else {
+                        r.verify_gdn_conv_in
+                            .ptr()
+                            .add(gdn_idx * VERIFY_MAX_BATCH * conv_dim)
+                    };
                     hip::fk_bf16_gemm(
                         r.s,
                         gdn.in_proj_ab.ptr(),
@@ -248,7 +261,8 @@ impl QwenEngine {
                         r.s,
                         r.qkv_in.ptr(),
                         gdn.conv1d.ptr(),
-                        r.gdn_conv_states[gdn_idx].ptr(),
+                        gdn_conv_state,
+                        verify_conv_dst,
                         r.qkv_out.ptr(),
                         conv_dim as i32,
                         qkvz_stride as i32,
@@ -259,7 +273,7 @@ impl QwenEngine {
                     if b >= 64 && commit {
                         hip::fk_gdn_wy_prefill(
                             r.s,
-                            r.gdn_states[gdn_idx].ptr(),
+                            gdn_state,
                             r.qkv_out.ptr(),
                             r.qkv_in.ptr().add(conv_dim),
                             r.ab_buf.ptr(),
@@ -283,15 +297,31 @@ impl QwenEngine {
                             gate_is_silu,
                         );
                     } else {
-                        let snap_ptr = if commit {
-                            std::ptr::null_mut()
+                        let (vk_ptr, vv_ptr, vdb_ptr) = if commit {
+                            (
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                            )
                         } else {
-                            r.verify_gdn_states[gdn_idx].ptr()
+                            (
+                                r.verify_gdn_k
+                                    .ptr()
+                                    .add(gdn_idx * VERIFY_MAX_BATCH * gdn.hk_local * gdn_d),
+                                r.verify_gdn_v
+                                    .ptr()
+                                    .add(gdn_idx * VERIFY_MAX_BATCH * gdn.hv_local * gdn_d),
+                                r.verify_gdn_db
+                                    .ptr()
+                                    .add(gdn_idx * VERIFY_MAX_BATCH * 2 * gdn.hv_local),
+                            )
                         };
                         hip::fk_gdn_step(
                             r.s,
-                            r.gdn_states[gdn_idx].ptr(),
-                            snap_ptr,
+                            gdn_state,
+                            vk_ptr,
+                            vv_ptr,
+                            vdb_ptr,
                             r.qkv_out.ptr(),
                             r.qkv_in.ptr().add(conv_dim),
                             r.ab_buf.ptr(),
@@ -312,14 +342,18 @@ impl QwenEngine {
                     }
                 }
 
-                Self::run_proj(
+                if let Some(out_signs) = Self::run_out_proj_maybe_defer_had(
                     r,
                     &gdn.out_proj,
                     r.attn_core.ptr(),
                     r.own_out.ptr(),
                     b,
-                    true,
-                );
+                    push_bf16,
+                ) {
+                    self.push_residual_bf16_rank(rank_idx, b, out_signs, true);
+                } else if push_bf16 {
+                    self.push_residual_bf16_rank(rank_idx, b, std::ptr::null(), false);
+                }
             }
             AttnWeights::Full(attn) => {
                 let kv_half = attn.hkv_local * head_dim;
@@ -384,11 +418,13 @@ impl QwenEngine {
                             r.s,
                             r.idx_k_raw.ptr(),
                             idx.k_norm.ptr(),
-                            r.idx_k_tail[qsa_idx].ptr(),
+                            r.idx_k_tail.ptr().add(qsa_idx * r.idx_tail_elems),
                             if commit {
                                 std::ptr::null_mut()
                             } else {
-                                r.verify_idx_tail_steps[qsa_idx].ptr()
+                                r.verify_idx_tail_steps
+                                    .ptr()
+                                    .add(qsa_idx * VERIFY_MAX_BATCH * r.idx_tail_elems)
                             },
                             r.idx_kc[qsa_idx].ptr(),
                             r.pos_buf.ptr(),
@@ -465,18 +501,41 @@ impl QwenEngine {
                     }
                 }
 
-                Self::run_proj(r, &attn.o_proj, r.attn_core.ptr(), r.own_out.ptr(), b, true);
+                if let Some(out_signs) = Self::run_out_proj_maybe_defer_had(
+                    r,
+                    &attn.o_proj,
+                    r.attn_core.ptr(),
+                    r.own_out.ptr(),
+                    b,
+                    push_bf16,
+                ) {
+                    self.push_residual_bf16_rank(rank_idx, b, out_signs, true);
+                } else if push_bf16 {
+                    self.push_residual_bf16_rank(rank_idx, b, std::ptr::null(), false);
+                }
             }
         }
     }
 
-    fn launch_rank_mlp_core(&self, rank_idx: usize, l: usize, b: usize) {
+    fn launch_rank_mlp_core(
+        &self,
+        rank_idx: usize,
+        l: usize,
+        b: usize,
+        pending_p2p_bf16: bool,
+        push_bf16: bool,
+    ) {
         let r = &self.ranks[rank_idx];
         let hidden = self.geom.hidden;
         hip::set_device(r.dev);
         let lw = &r.w.layers[l];
 
-        Self::run_residual_norm(r, &lw.mlp_res, b, &self.geom);
+        let p2p_recv = if pending_p2p_bf16 {
+            Some((rank_idx, self.ranks.len()))
+        } else {
+            None
+        };
+        Self::run_residual_norm(r, &lw.mlp_res, b, &self.geom, p2p_recv);
 
         match &lw.ffn {
             FfnWeights::Moe(moe) => {
@@ -525,6 +584,25 @@ impl QwenEngine {
                         r.xtot.ptr(),
                         xs,
                     );
+                    if let Some(sh) = &moe.shared {
+                        hip::fk_shared_gate_up_swiglu_plain8(
+                            r.s,
+                            sh.gate_u8.ptr(),
+                            sh.gate_srow.ptr(),
+                            sh.up_u8.ptr(),
+                            sh.up_srow.ptr(),
+                            sh.gate_proj.ptr(),
+                            r.mixed.ptr(),
+                            r.xq.ptr(),
+                            r.xd.ptr(),
+                            xs,
+                            r.sh_act.ptr(),
+                            r.sh_gsc.ptr(),
+                            sh.inter_local as i32,
+                            hidden as i32,
+                            b as i32,
+                        );
+                    }
                     if b == 1 {
                         hip::fk_moe_pairs(
                             r.s,
@@ -661,28 +739,34 @@ impl QwenEngine {
 
                     if let Some(sh) = &moe.shared {
                         let sh_local = sh.inter_local as i32;
-                        hip::fk_shared_gate_up_swiglu(
+                        let push_tp = if push_bf16 {
+                            self.ranks.len() as i32
+                        } else {
+                            1
+                        };
+                        hip::fk_shared_down_add_plain8(
                             r.s,
-                            sh.gate.ptr(),
-                            sh.up.ptr(),
-                            sh.gate_proj.ptr(),
-                            r.mixed.ptr(),
-                            r.sh_act.ptr(),
-                            r.sh_gsc.ptr(),
-                            sh_local,
-                            hidden as i32,
-                            b as i32,
-                        );
-                        hip::fk_shared_down_add(
-                            r.s,
-                            sh.down.ptr(),
+                            sh.down_u8.ptr(),
+                            sh.down_srow.ptr(),
                             r.sh_act.ptr(),
                             r.sh_gsc.ptr(),
                             r.own_out.ptr(),
                             hidden as i32,
                             sh_local,
                             b as i32,
+                            i32::from(sh.down_rot_in_128),
+                            push_tp,
+                            rank_idx as i32,
+                            r.p2p.bf16_push_seq.ptr(),
+                            r.p2p.bf16_arrival.ptr(),
+                            r.p2p.bf16_row_hash.ptr(),
+                            r.p2p.peer_bf16_scratch[0],
+                            r.p2p.peer_bf16_flags[0],
+                            r.p2p.peer_bf16_scratch[1],
+                            r.p2p.peer_bf16_flags[1],
                         );
+                    } else if push_bf16 {
+                        self.push_residual_bf16_rank(rank_idx, b, std::ptr::null(), false);
                     }
                 }
             }
@@ -705,7 +789,18 @@ impl QwenEngine {
                         b as i32,
                     );
                 }
-                Self::run_proj(r, &dense.down, r.dense_act.ptr(), r.own_out.ptr(), b, true);
+                if let Some(out_signs) = Self::run_out_proj_maybe_defer_had(
+                    r,
+                    &dense.down,
+                    r.dense_act.ptr(),
+                    r.own_out.ptr(),
+                    b,
+                    push_bf16,
+                ) {
+                    self.push_residual_bf16_rank(rank_idx, b, out_signs, true);
+                } else if push_bf16 {
+                    self.push_residual_bf16_rank(rank_idx, b, std::ptr::null(), false);
+                }
             }
         }
     }
@@ -819,12 +914,20 @@ impl QwenEngine {
 
     fn launch_rank_full(&self, rank_idx: usize, key: GraphKey) {
         self.launch_rank_embed(rank_idx, key.b);
+        let use_bf16 = self.can_use_p2p_bf16(key.b);
+        let fuse_hc = self.can_fuse_hc_recv(key.b);
+        let ple_layer = self.geom.ple.map(|p| p.layer);
+        let mut pending_p2p = false;
         let mut gdn_idx = 0usize;
         let mut qsa_idx = 0usize;
         for l in 0..self.geom.n_layers {
             if let Some(ple_cfg) = self.geom.ple
                 && ple_cfg.layer == l
             {
+                if pending_p2p {
+                    self.recv_residual_bf16_rank(rank_idx, key.b);
+                    pending_p2p = false;
+                }
                 let needs_ar = self.launch_rank_ple_gather(rank_idx, l, key.b);
                 if needs_ar {
                     self.allreduce_ple_inplace_rank(rank_idx, key.b);
@@ -841,15 +944,36 @@ impl QwenEngine {
                 key.commit,
                 key.capture_taps,
                 key.qsa_sparse,
+                pending_p2p,
+                use_bf16,
             );
+            pending_p2p = false;
             if is_full {
                 qsa_idx += 1;
             } else {
                 gdn_idx += 1;
             }
-            self.exchange_residual_rank(rank_idx, key.b);
-            self.launch_rank_mlp_core(rank_idx, l, key.b);
-            self.exchange_residual_rank(rank_idx, key.b);
+            if use_bf16 {
+                if fuse_hc {
+                    pending_p2p = true;
+                } else {
+                    self.recv_residual_bf16_rank(rank_idx, key.b);
+                }
+            } else {
+                self.exchange_residual_rank(rank_idx, key.b);
+            }
+            self.launch_rank_mlp_core(rank_idx, l, key.b, pending_p2p, use_bf16);
+            pending_p2p = false;
+            if use_bf16 {
+                let next_has_ple = ple_layer == Some(l + 1);
+                if fuse_hc && l + 1 < self.geom.n_layers && !next_has_ple {
+                    pending_p2p = true;
+                } else {
+                    self.recv_residual_bf16_rank(rank_idx, key.b);
+                }
+            } else {
+                self.exchange_residual_rank(rank_idx, key.b);
+            }
         }
         if key.head_b > 0 {
             self.launch_rank_head(rank_idx, key.head_b, key.row_off, key.sample_k);
@@ -999,6 +1123,7 @@ impl QwenEngine {
                 }
 
                 let is_full = self.geom.is_full_attn(l);
+                let use_bf16 = self.can_use_p2p_bf16(b);
                 for ri in 0..n_ranks {
                     self.launch_rank_attn_core(
                         ri,
@@ -1009,6 +1134,8 @@ impl QwenEngine {
                         commit,
                         capture_taps,
                         qsa_sparse,
+                        false,
+                        use_bf16,
                     );
                 }
                 if is_full {
@@ -1017,7 +1144,13 @@ impl QwenEngine {
                     gdn_idx += 1;
                 }
 
-                self.exchange_residual(b);
+                if use_bf16 {
+                    for ri in 0..n_ranks {
+                        self.recv_residual_bf16_rank(ri, b);
+                    }
+                } else {
+                    self.exchange_residual(b);
+                }
 
                 if let Some(d) = dumps.as_deref_mut()
                     && (l == 0 || is_full)
@@ -1029,10 +1162,16 @@ impl QwenEngine {
                 }
 
                 for ri in 0..n_ranks {
-                    self.launch_rank_mlp_core(ri, l, b);
+                    self.launch_rank_mlp_core(ri, l, b, false, use_bf16);
                 }
 
-                self.exchange_residual(b);
+                if use_bf16 {
+                    for ri in 0..n_ranks {
+                        self.recv_residual_bf16_rank(ri, b);
+                    }
+                } else {
+                    self.exchange_residual(b);
+                }
 
                 if let Some(d) = dumps.as_deref_mut()
                     && is_parity_layer(l, self.geom.n_layers)

@@ -1,11 +1,12 @@
-//! DFlash2-FITQ-t6 5-layer parallel block drafter on GPU 0 (reusing TP=2 target `lm_head`).
+//! DFlash2-FITQ-t6 5-layer parallel block drafter sharded across TP=1/2 (reusing target `lm_head`).
 
 use std::path::Path;
+use std::ptr;
 use std::time::Instant;
 
 use crate::fitq::codec::CodeName;
 use crate::fitq::{Fitq, RecordKind};
-use crate::hip::{self, DevBuf, Stream};
+use crate::hip::{self, DevBuf, FinegrainedBuf, Stream};
 use crate::qwen::geom::QwenGeom;
 use crate::qwen::{EPS, HIDDEN, VOCAB};
 
@@ -16,6 +17,7 @@ pub const DF2_WINDOW: usize = 2048;
 pub const DF2_FF: usize = 6144;
 pub const DF2_MASK_ID: i32 = 248_077;
 pub const DF2_TAP_LAYERS: [usize; 5] = [20, 24, 28, 32, 36];
+pub const DF2_XS: usize = 256;
 
 struct PackedDev {
     is_t6: i32,
@@ -46,54 +48,82 @@ struct Df2Layer {
     mlp_conv_base: DevBuf<u16>,  // [2, 2, 2048]
 }
 
-pub struct DFlash2Drafter {
-    draft_graph: Option<(usize, usize, hip::CapturedGraph)>,
+struct QuantScratch {
+    xq: DevBuf<i8>,
+    xd: DevBuf<f32>,
+    xtot: DevBuf<f32>,
+}
+
+struct Df2P2p {
+    scratch: FinegrainedBuf<u64>,
+    flags: FinegrainedBuf<u64>,
+    seq_ctrs: DevBuf<u32>,
+    peer_scratch: *mut u64,
+    peer_flags: *mut u64,
+    top16_buf: FinegrainedBuf<u64>,
+    top16_flags: FinegrainedBuf<u64>,
+    top16_seq: DevBuf<u32>,
+    peer_top16_buf: *mut u64,
+    peer_top16_flags: *mut u64,
+}
+
+struct Df2Rank {
     dev: usize,
     s: Stream,
     fc: PackedDev,
     hidden_norm: DevBuf<u16>,
     norm: DevBuf<u16>,
     layers: Vec<Df2Layer>,
-    sel_hidden_proj: DevBuf<u16>, // [256, 2048]
-    sel_pred_cb: DevBuf<u16>,     // [248320, 256]
-    sel_succ_cb: DevBuf<u16>,     // [248320, 256]
-    // 2048-row sliding context KV rings per layer (fp16)
+    // 2048-row sliding context KV rings per layer (fp16, [2048, hkv_local * 128])
     kr: Vec<DevBuf<u16>>,
     vr: Vec<DevBuf<u16>>,
-    // Scratch buffers (all on GPU 0)
-    cat5: DevBuf<f32>,        // [MAX_CTX_STORE, 10240]
-    ax: DevBuf<f32>,          // [MAX_CTX_STORE, 2048]
-    axn: DevBuf<f32>,         // [MAX_CTX_STORE, 2048]
-    ck: DevBuf<f32>,          // [MAX_CTX_STORE, 256]
-    cv: DevBuf<f32>,          // [MAX_CTX_STORE, 256]
-    h: DevBuf<f32>,           // [8, 2048]
-    n_buf: DevBuf<f32>,       // [8, 2048]
-    cf: DevBuf<f32>,          // [8, 512]
-    a_buf: DevBuf<f32>,       // [8, 2048]
-    q_buf: DevBuf<f32>,       // [8, 2048]
-    bk_buf: DevBuf<f32>,      // [8, 256]
-    bv_buf: DevBuf<f32>,      // [8, 256]
-    ao_buf: DevBuf<f32>,      // [8, 2048]
-    mg_buf: DevBuf<f32>,      // [8, 6144]
-    mu_buf: DevBuf<f32>,      // [8, 6144]
-    ma_buf: DevBuf<f32>,      // [8, 6144]
-    pub h_draft: DevBuf<f32>, // [7, 2048]
+    // Context store scratch
+    cat5: DevBuf<f32>,
+    ax: DevBuf<f32>,
+    axn: DevBuf<f32>,
+    ck: DevBuf<f32>,
+    cv: DevBuf<f32>,
+    ctx_q: QuantScratch,
+    // Draft block scratch (B = DF2_BLOCK = 8)
+    h: DevBuf<f32>,
+    n_buf: DevBuf<f32>,
+    cf: DevBuf<f32>,
+    a_buf: DevBuf<f32>,
+    q_buf: DevBuf<f32>,
+    bk_buf: DevBuf<f32>,
+    bv_buf: DevBuf<f32>,
+    mg_buf: DevBuf<f32>,
+    mu_buf: DevBuf<f32>,
+    h_draft: DevBuf<f32>,
+    q_scratch: [QuantScratch; 3],
+    // Device-resident metadata
+    ctx_pos_buf: DevBuf<i32>,
+    draft_meta_buf: DevBuf<i32>,
+    host_ctx_pos: Box<[i32; 1]>,
+    host_draft_meta: Box<[i32; 2]>,
+    // BAR1 P2P state (used when tp == 2)
+    p2p: Df2P2p,
+}
+
+struct Df2Selector {
+    hidden_proj: DevBuf<u16>, // [256, 2048]
+    pred_cb: DevBuf<u16>,     // [248320, 256]
+    succ_cb: DevBuf<u16>,     // [248320, 256]
     sel_h: DevBuf<f32>,       // [7, 256]
     sel_cand: DevBuf<i32>,    // [7 * 16]
     sel_unary: DevBuf<f32>,   // [7 * 16]
     sel_scores: DevBuf<f32>,  // [7 * 16 * 16]
     draft_ids: DevBuf<i32>,   // [7]
-    // Quantization scratch for K up to 10240 (320 blocks) and xs = 64
-    xq: DevBuf<i8>,
-    xd: DevBuf<f32>,
-    xtot: DevBuf<f32>,
-    ctx_pos_buf: DevBuf<i32>,
-    draft_meta_buf: DevBuf<i32>,
-    host_ctx_pos: Box<[i32; 1]>,
-    host_draft_meta: Box<[i32; 2]>,
 }
 
-pub const DF2_XS: usize = 256;
+pub struct DFlash2Drafter {
+    tp: usize,
+    hq_local: usize,
+    hkv_local: usize,
+    ff_local: usize,
+    ranks: Vec<Df2Rank>,
+    selector: Df2Selector,
+}
 
 fn bytes_to_u16(raw: &[u8]) -> Vec<u16> {
     raw.as_chunks::<2>()
@@ -123,7 +153,13 @@ fn load_bf16(fq: &Fitq, name: &str, s: Stream) -> Result<DevBuf<u16>, String> {
     Ok(DevBuf::from_slice(&bytes_to_u16(&raw), s))
 }
 
-fn load_packed(fq: &Fitq, name: &str, s: Stream) -> Result<PackedDev, String> {
+fn load_packed_slice(
+    fq: &Fitq,
+    name: &str,
+    row_range: Option<(usize, usize)>,
+    col_range: Option<(usize, usize)>,
+    s: Stream,
+) -> Result<PackedDev, String> {
     let rec = fq.get(name)?;
     let RecordKind::Packed {
         code,
@@ -142,6 +178,21 @@ fn load_packed(fq: &Fitq, name: &str, s: Stream) -> Result<PackedDev, String> {
         CodeName::T4 => 0,
         other => return Err(format!("{name}: unsupported code {other:?}")),
     };
+    let full_rows = rec.shape[0];
+    let full_cols = rec.shape[1];
+    let (r0, r1) = row_range.unwrap_or((0, full_rows));
+    let (c0, c1) = col_range.unwrap_or((0, full_cols));
+    let rows = r1 - r0;
+    let cols = c1 - c0;
+    if !r0.is_multiple_of(16) || !r1.is_multiple_of(16) {
+        return Err(format!("{name}: row slice [{r0}..{r1}] not 16-aligned"));
+    }
+    if !c0.is_multiple_of(*rot_in) || !c1.is_multiple_of(*rot_in) {
+        return Err(format!(
+            "{name}: col slice [{c0}..{c1}] crosses rot_in={rot_in}"
+        ));
+    }
+
     let sin_name = sign_in
         .as_deref()
         .ok_or_else(|| format!("{name}: missing sign_in"))?;
@@ -149,28 +200,49 @@ fn load_packed(fq: &Fitq, name: &str, s: Stream) -> Result<PackedDev, String> {
     let RecordKind::Signs { bits, .. } = &sin_rec.kind else {
         return Err(format!("{sin_name}: expected signs"));
     };
-    let st_raw = fq.read_span(*streams).map_err(|e| format!("{name}: {e}"))?;
-    let sr_raw = fq.read_span(*s_row).map_err(|e| format!("{name}: {e}"))?;
-    let sin_raw = fq
-        .read_span(*bits)
-        .map_err(|e| format!("{sin_name}: {e}"))?;
+
+    let all_st = bytes_to_u32(&fq.read_span(*streams).map_err(|e| format!("{name}: {e}"))?);
+    let all_sr = bytes_to_u16(&fq.read_span(*s_row).map_err(|e| format!("{name}: {e}"))?);
+    let all_sin = bytes_to_u32(
+        &fq.read_span(*bits)
+            .map_err(|e| format!("{sin_name}: {e}"))?,
+    );
+
+    let w = code.w;
+    let ntc_full = full_cols / 16;
+    let row_words = ntc_full * w;
+    let tr0 = r0 / 16;
+    let tr1 = r1 / 16;
+    let tc0 = c0 / 16;
+    let tc1 = c1 / 16;
+
+    let mut st_sub = Vec::with_capacity((tr1 - tr0) * (tc1 - tc0) * w);
+    for tr in tr0..tr1 {
+        let base = tr * row_words;
+        st_sub.extend_from_slice(&all_st[base + tc0 * w..base + tc1 * w]);
+    }
+    let sr_sub = &all_sr[r0..r1];
+    let sin_sub = &all_sin[c0 / 32..c1 / 32];
+
     Ok(PackedDev {
         is_t6,
-        streams: DevBuf::from_slice(&bytes_to_u32(&st_raw), s),
-        s_row: DevBuf::from_slice(&bytes_to_u16(&sr_raw), s),
+        streams: DevBuf::from_slice(&st_sub, s),
+        s_row: DevBuf::from_slice(sr_sub, s),
         unit: *unit,
-        sign_in: DevBuf::from_slice(&bytes_to_u32(&sin_raw), s),
-        rows: rec.shape[0],
-        cols: rec.shape[1],
+        sign_in: DevBuf::from_slice(sin_sub, s),
+        rows,
+        cols,
         rot_in: *rot_in,
     })
 }
 
 impl DFlash2Drafter {
-    /// Load the DFlash2 block drafter. Its buffers and kernels are fixed to the
-    /// Qwen4 geometry (`HIDDEN`, `EPS`, `VOCAB`), so reject any other model instead
-    /// of drafting with wrong strides.
-    pub fn load(path: &Path, dev: usize, s: Stream, geom: &QwenGeom) -> Result<Self, String> {
+    /// Load the DFlash2 block drafter sharded across `devs_and_streams` (`TP=1` or `TP=2`).
+    pub fn load(
+        path: &Path,
+        devs_and_streams: &[(usize, Stream)],
+        geom: &QwenGeom,
+    ) -> Result<Self, String> {
         if geom.hidden != HIDDEN || geom.vocab != VOCAB || geom.rms_norm_eps != EPS {
             return Err(format!(
                 "DFlash2 drafter is built for hidden={HIDDEN} vocab={VOCAB} eps={EPS}, \
@@ -184,8 +256,19 @@ impl DFlash2Drafter {
                 geom.hc_streams()
             ));
         }
+        let tp = devs_and_streams.len();
+        if tp != 1 && tp != 2 {
+            return Err(format!(
+                "DFlash2 drafter supports TP=1 or TP=2 (KV heads=2), got TP={tp}"
+            ));
+        }
+        let hq_local = 16 / tp;
+        let hkv_local = 2 / tp;
+        let ff_local = DF2_FF / tp;
+        let q_rows = hq_local * 128;
+        let kv_rows = hkv_local * 128;
+
         let t0 = Instant::now();
-        hip::set_device(dev);
         let fq_path = if path.is_dir() {
             path.join("drafter.fitq")
         } else {
@@ -193,122 +276,259 @@ impl DFlash2Drafter {
         };
         let fq = Fitq::open(&fq_path)?;
 
-        let fc = load_packed(&fq, "fc.weight", s)?;
-        let hidden_norm = load_bf16(&fq, "hidden_norm.weight", s)?;
-        let norm = load_bf16(&fq, "norm.weight", s)?;
+        let mut ranks = Vec::with_capacity(tp);
+        for (ri, &(dev, s)) in devs_and_streams.iter().enumerate() {
+            hip::set_device(dev);
+            let fc = load_packed_slice(&fq, "fc.weight", None, None, s)?;
+            let hidden_norm = load_bf16(&fq, "hidden_norm.weight", s)?;
+            let norm = load_bf16(&fq, "norm.weight", s)?;
 
-        let mut layers = Vec::with_capacity(DF2_LAYERS);
-        let mut kr = Vec::with_capacity(DF2_LAYERS);
-        let mut vr = Vec::with_capacity(DF2_LAYERS);
-        for i in 0..DF2_LAYERS {
-            let p = format!("layers.{i}.");
-            layers.push(Df2Layer {
-                input_ln: load_bf16(&fq, &format!("{p}input_layernorm.weight"), s)?,
-                post_ln: load_bf16(&fq, &format!("{p}post_attention_layernorm.weight"), s)?,
-                q_norm: load_bf16(&fq, &format!("{p}self_attn.q_norm.weight"), s)?,
-                k_norm: load_bf16(&fq, &format!("{p}self_attn.k_norm.weight"), s)?,
-                q_proj: load_packed(&fq, &format!("{p}self_attn.q_proj.weight"), s)?,
-                k_proj: load_packed(&fq, &format!("{p}self_attn.k_proj.weight"), s)?,
-                v_proj: load_packed(&fq, &format!("{p}self_attn.v_proj.weight"), s)?,
-                o_proj: load_packed(&fq, &format!("{p}self_attn.o_proj.weight"), s)?,
-                gate_proj: load_packed(&fq, &format!("{p}mlp.gate_proj.weight"), s)?,
-                up_proj: load_packed(&fq, &format!("{p}mlp.up_proj.weight"), s)?,
-                down_proj: load_packed(&fq, &format!("{p}mlp.down_proj.weight"), s)?,
-                attn_conv_kp: load_bf16(
-                    &fq,
-                    &format!("{p}attention_conv.kernel_projection.weight"),
-                    s,
-                )?,
-                attn_conv_base: load_bf16(&fq, &format!("{p}attention_conv.base_kernel"), s)?,
-                mlp_conv_kp: load_bf16(&fq, &format!("{p}mlp_conv.kernel_projection.weight"), s)?,
-                mlp_conv_base: load_bf16(&fq, &format!("{p}mlp_conv.base_kernel"), s)?,
+            let q_r = (ri * q_rows, (ri + 1) * q_rows);
+            let kv_r = (ri * kv_rows, (ri + 1) * kv_rows);
+            let ff_r = (ri * ff_local, (ri + 1) * ff_local);
+
+            let mut layers = Vec::with_capacity(DF2_LAYERS);
+            let mut kr = Vec::with_capacity(DF2_LAYERS);
+            let mut vr = Vec::with_capacity(DF2_LAYERS);
+            for i in 0..DF2_LAYERS {
+                let p = format!("layers.{i}.");
+                layers.push(Df2Layer {
+                    input_ln: load_bf16(&fq, &format!("{p}input_layernorm.weight"), s)?,
+                    post_ln: load_bf16(&fq, &format!("{p}post_attention_layernorm.weight"), s)?,
+                    q_norm: load_bf16(&fq, &format!("{p}self_attn.q_norm.weight"), s)?,
+                    k_norm: load_bf16(&fq, &format!("{p}self_attn.k_norm.weight"), s)?,
+                    q_proj: load_packed_slice(
+                        &fq,
+                        &format!("{p}self_attn.q_proj.weight"),
+                        Some(q_r),
+                        None,
+                        s,
+                    )?,
+                    k_proj: load_packed_slice(
+                        &fq,
+                        &format!("{p}self_attn.k_proj.weight"),
+                        Some(kv_r),
+                        None,
+                        s,
+                    )?,
+                    v_proj: load_packed_slice(
+                        &fq,
+                        &format!("{p}self_attn.v_proj.weight"),
+                        Some(kv_r),
+                        None,
+                        s,
+                    )?,
+                    o_proj: load_packed_slice(
+                        &fq,
+                        &format!("{p}self_attn.o_proj.weight"),
+                        None,
+                        Some(q_r),
+                        s,
+                    )?,
+                    gate_proj: load_packed_slice(
+                        &fq,
+                        &format!("{p}mlp.gate_proj.weight"),
+                        Some(ff_r),
+                        None,
+                        s,
+                    )?,
+                    up_proj: load_packed_slice(
+                        &fq,
+                        &format!("{p}mlp.up_proj.weight"),
+                        Some(ff_r),
+                        None,
+                        s,
+                    )?,
+                    down_proj: load_packed_slice(
+                        &fq,
+                        &format!("{p}mlp.down_proj.weight"),
+                        None,
+                        Some(ff_r),
+                        s,
+                    )?,
+                    attn_conv_kp: load_bf16(
+                        &fq,
+                        &format!("{p}attention_conv.kernel_projection.weight"),
+                        s,
+                    )?,
+                    attn_conv_base: load_bf16(&fq, &format!("{p}attention_conv.base_kernel"), s)?,
+                    mlp_conv_kp: load_bf16(
+                        &fq,
+                        &format!("{p}mlp_conv.kernel_projection.weight"),
+                        s,
+                    )?,
+                    mlp_conv_base: load_bf16(&fq, &format!("{p}mlp_conv.base_kernel"), s)?,
+                });
+                kr.push(DevBuf::zeroed(DF2_WINDOW * kv_rows, s));
+                vr.push(DevBuf::zeroed(DF2_WINDOW * kv_rows, s));
+            }
+
+            let draft_blks = (ff_local.max(HIDDEN)) / 32;
+            let make_draft_q = || QuantScratch {
+                xq: DevBuf::new(draft_blks * DF2_BLOCK * 32),
+                xd: DevBuf::new(draft_blks * DF2_BLOCK),
+                xtot: DevBuf::new(DF2_BLOCK),
+            };
+            let p2p = Df2P2p {
+                scratch: FinegrainedBuf::zeroed(if tp > 1 { 2 * 16 * 256 } else { 0 }, s),
+                flags: FinegrainedBuf::zeroed(if tp > 1 { 2 * 16 } else { 0 }, s),
+                seq_ctrs: DevBuf::zeroed(if tp > 1 { 16 } else { 0 }, s),
+                peer_scratch: ptr::null_mut(),
+                peer_flags: ptr::null_mut(),
+                top16_buf: FinegrainedBuf::zeroed(if tp > 1 && ri == 0 { 2 * 112 } else { 0 }, s),
+                top16_flags: FinegrainedBuf::zeroed(if tp > 1 && ri == 0 { 2 } else { 0 }, s),
+                top16_seq: DevBuf::zeroed(usize::from(tp > 1), s),
+                peer_top16_buf: ptr::null_mut(),
+                peer_top16_flags: ptr::null_mut(),
+            };
+
+            ranks.push(Df2Rank {
+                dev,
+                s,
+                fc,
+                hidden_norm,
+                norm,
+                layers,
+                kr,
+                vr,
+                cat5: DevBuf::new(DF2_XS * 10240),
+                ax: DevBuf::new(DF2_XS * HIDDEN),
+                axn: DevBuf::new(DF2_XS * HIDDEN),
+                ck: DevBuf::new(DF2_XS * kv_rows),
+                cv: DevBuf::new(DF2_XS * kv_rows),
+                ctx_q: QuantScratch {
+                    xq: DevBuf::new(320 * DF2_XS * 32),
+                    xd: DevBuf::new(320 * DF2_XS),
+                    xtot: DevBuf::new(DF2_XS),
+                },
+                h: DevBuf::new(DF2_BLOCK * HIDDEN),
+                n_buf: DevBuf::new(DF2_BLOCK * HIDDEN),
+                cf: DevBuf::new(DF2_BLOCK * 512),
+                a_buf: DevBuf::new(DF2_BLOCK * HIDDEN),
+                q_buf: DevBuf::new(DF2_BLOCK * q_rows),
+                bk_buf: DevBuf::new(DF2_BLOCK * kv_rows),
+                bv_buf: DevBuf::new(DF2_BLOCK * kv_rows),
+                mg_buf: DevBuf::new(DF2_BLOCK * ff_local),
+                mu_buf: DevBuf::new(DF2_BLOCK * ff_local),
+                h_draft: DevBuf::new(DF2_DRAFT_K * HIDDEN),
+                q_scratch: [make_draft_q(), make_draft_q(), make_draft_q()],
+                ctx_pos_buf: DevBuf::new(1),
+                draft_meta_buf: DevBuf::new(2),
+                host_ctx_pos: Box::new([0]),
+                host_draft_meta: Box::new([0, 0]),
+                p2p,
             });
-            kr.push(DevBuf::zeroed(DF2_WINDOW * 256, s));
-            vr.push(DevBuf::zeroed(DF2_WINDOW * 256, s));
         }
 
-        let sel_hidden_proj = load_bf16(&fq, "candidate_selector.hidden_projection.weight", s)?;
-        let sel_pred_cb = load_bf16(&fq, "candidate_selector.predecessor_codebook", s)?;
-        let sel_succ_cb = load_bf16(&fq, "candidate_selector.successor_codebook", s)?;
+        if tp == 2 {
+            let s0 = ranks[0].p2p.scratch.ptr();
+            let f0 = ranks[0].p2p.flags.ptr();
+            let s1 = ranks[1].p2p.scratch.ptr();
+            let f1 = ranks[1].p2p.flags.ptr();
+            let t0_buf = ranks[0].p2p.top16_buf.ptr();
+            let t0_flg = ranks[0].p2p.top16_flags.ptr();
+            ranks[0].p2p.peer_scratch = s1;
+            ranks[0].p2p.peer_flags = f1;
+            ranks[1].p2p.peer_scratch = s0;
+            ranks[1].p2p.peer_flags = f0;
+            ranks[1].p2p.peer_top16_buf = t0_buf;
+            ranks[1].p2p.peer_top16_flags = t0_flg;
+        }
 
-        hip::sync(s);
-        eprintln!(
-            "dflash2: loaded 5-layer drafter on GPU {dev} in {:.2}s",
-            t0.elapsed().as_secs_f64()
-        );
-
-        Ok(Self {
-            draft_graph: None,
-            dev,
-            s,
-            fc,
-            hidden_norm,
-            norm,
-            layers,
-            sel_hidden_proj,
-            sel_pred_cb,
-            sel_succ_cb,
-            kr,
-            vr,
-            cat5: DevBuf::new(DF2_XS * 10240),
-            ax: DevBuf::new(DF2_XS * HIDDEN),
-            axn: DevBuf::new(DF2_XS * HIDDEN),
-            ck: DevBuf::new(DF2_XS * 256),
-            cv: DevBuf::new(DF2_XS * 256),
-            h: DevBuf::new(DF2_BLOCK * HIDDEN),
-            n_buf: DevBuf::new(DF2_BLOCK * HIDDEN),
-            cf: DevBuf::new(DF2_BLOCK * 512),
-            a_buf: DevBuf::new(DF2_BLOCK * HIDDEN),
-            q_buf: DevBuf::new(DF2_BLOCK * HIDDEN),
-            bk_buf: DevBuf::new(DF2_BLOCK * 256),
-            bv_buf: DevBuf::new(DF2_BLOCK * 256),
-            ao_buf: DevBuf::new(DF2_BLOCK * HIDDEN),
-            mg_buf: DevBuf::new(DF2_BLOCK * DF2_FF),
-            mu_buf: DevBuf::new(DF2_BLOCK * DF2_FF),
-            ma_buf: DevBuf::new(DF2_BLOCK * DF2_FF),
-            h_draft: DevBuf::new(DF2_DRAFT_K * HIDDEN),
+        // Candidate selector lives on GPU 0.
+        let (dev0, s0) = devs_and_streams[0];
+        hip::set_device(dev0);
+        let selector = Df2Selector {
+            hidden_proj: load_bf16(&fq, "candidate_selector.hidden_projection.weight", s0)?,
+            pred_cb: load_bf16(&fq, "candidate_selector.predecessor_codebook", s0)?,
+            succ_cb: load_bf16(&fq, "candidate_selector.successor_codebook", s0)?,
             sel_h: DevBuf::new(DF2_DRAFT_K * 256),
             sel_cand: DevBuf::new(DF2_DRAFT_K * 16),
             sel_unary: DevBuf::new(DF2_DRAFT_K * 16),
             sel_scores: DevBuf::new(DF2_DRAFT_K * 16 * 16),
             draft_ids: DevBuf::new(DF2_DRAFT_K),
-            xq: DevBuf::new(320 * DF2_XS * 32),
-            xd: DevBuf::new(320 * DF2_XS),
-            xtot: DevBuf::new(DF2_XS),
-            ctx_pos_buf: DevBuf::new(1),
-            draft_meta_buf: DevBuf::new(2),
-            host_ctx_pos: Box::new([0]),
-            host_draft_meta: Box::new([0, 0]),
+        };
+
+        for r in &ranks {
+            hip::set_device(r.dev);
+            hip::sync(r.s);
+        }
+        eprintln!(
+            "dflash2: loaded 5-layer drafter (TP={tp}) in {:.2}s",
+            t0.elapsed().as_secs_f64()
+        );
+
+        Ok(Self {
+            tp,
+            hq_local,
+            hkv_local,
+            ff_local,
+            ranks,
+            selector,
         })
     }
 
-    fn run_packed(&self, w: &PackedDev, x: *const f32, y: *mut f32, b: usize) {
+    pub fn reset_p2p(&self) {
+        if self.tp <= 1 {
+            return;
+        }
+        for r in &self.ranks {
+            hip::set_device(r.dev);
+            r.p2p.flags.zero(r.s);
+            r.p2p.seq_ctrs.zero(r.s);
+            r.p2p.top16_flags.zero(r.s);
+            r.p2p.top16_seq.zero(r.s);
+        }
+    }
+
+    pub fn h_draft_ptr(&self, rank_idx: usize) -> *const f32 {
+        self.ranks[rank_idx].h_draft.ptr()
+    }
+
+    pub fn draft_ids_buf(&self) -> &DevBuf<i32> {
+        &self.selector.draft_ids
+    }
+
+    pub fn upload_draft_meta(&mut self, rank_idx: usize, pos0: usize, anchor_id: u32) {
+        let r = &mut self.ranks[rank_idx];
+        hip::set_device(r.dev);
+        r.host_draft_meta[0] = i32::try_from(pos0).expect("drafter pos0 overflow");
+        r.host_draft_meta[1] = i32::try_from(anchor_id).expect("drafter anchor_id overflow");
+        // SAFETY: `r.host_draft_meta` is heap-pinned on `r`; callers synchronize `r.s` at the end
+        // of `draft_tokens` before any subsequent call overwrites it.
+        unsafe {
+            r.draft_meta_buf.upload(r.host_draft_meta.as_slice(), r.s);
+        }
+    }
+
+    fn run_packed_ctx(r: &Df2Rank, w: &PackedDev, x: *const f32, y: *mut f32, b: usize) {
         let xs = DF2_XS as i32;
+        // SAFETY: all context scratch buffers and weights live on `r.dev`.
         unsafe {
             hip::fk_had_quant(
-                self.s,
+                r.s,
                 x,
                 w.sign_in.ptr(),
                 w.cols as i32,
                 w.rot_in as i32,
                 b as i32,
-                self.xq.ptr(),
-                self.xd.ptr(),
-                self.xtot.ptr(),
+                r.ctx_q.xq.ptr(),
+                r.ctx_q.xd.ptr(),
+                r.ctx_q.xtot.ptr(),
                 xs,
             );
             let mut b_off = 0usize;
             while b_off < b {
                 let n = (b - b_off).min(16);
                 hip::fk_packed(
-                    self.s,
+                    r.s,
                     w.is_t6,
                     w.streams.ptr(),
                     w.s_row.ptr(),
                     w.unit,
-                    self.xq.ptr(),
-                    self.xd.ptr(),
-                    self.xtot.ptr(),
+                    r.ctx_q.xq.ptr(),
+                    r.ctx_q.xd.ptr(),
+                    r.ctx_q.xtot.ptr(),
                     xs,
                     b_off as i32,
                     y.add(b_off * w.rows),
@@ -322,239 +542,365 @@ impl DFlash2Drafter {
         }
     }
 
-    /// Store `m` newly accepted target tap rows from `taps` (`[5, tap_stride_rows, 2048]` on GPU 0)
-    /// into the 5 layers' 2048-row sliding context KV rings, starting at absolute sequence
-    /// position `pos0`.
-    pub fn store_context(
+    /// Store `m` newly accepted target tap rows from `taps` (`[5, tap_stride_rows, 2048]`) on
+    /// rank `rank_idx` into that rank's 5-layer sliding context KV rings starting at `pos0`.
+    pub fn store_context_rank(
         &mut self,
+        rank_idx: usize,
         taps: *const f32,
         tap_stride_rows: usize,
         m: usize,
         pos0: usize,
+        sync_before_upload: bool,
     ) {
         if m == 0 {
             return;
         }
         assert!(m <= DF2_XS);
-        hip::set_device(self.dev);
-        // The position upload below is async and reads `host_ctx_pos` at execution time, so
-        // drain the stream first: a previous `store_context` call's copy must finish before
-        // this one overwrites the value.
-        hip::sync(self.s);
-        self.host_ctx_pos[0] = i32::try_from(pos0).expect("drafter ctx_pos overflow");
-        // SAFETY: `self.host_ctx_pos` is heap-pinned on `self`; the `hip::sync` above
-        // guarantees the prior copy completed, and this buffer outlives the engine.
-        unsafe {
-            self.ctx_pos_buf
-                .upload(self.host_ctx_pos.as_slice(), self.s)
-        };
-        unsafe {
-            hip::fk_df2_cat5(
-                self.s,
-                taps,
-                tap_stride_rows as i32,
-                self.cat5.ptr(),
-                m as i32,
-            );
+        let hkv_local = self.hkv_local;
+        let kv_dim = hkv_local * 128;
+        let r = &mut self.ranks[rank_idx];
+        hip::set_device(r.dev);
+        if sync_before_upload {
+            hip::sync(r.s);
         }
-        self.run_packed(&self.fc, self.cat5.ptr(), self.ax.ptr(), m);
+        r.host_ctx_pos[0] = i32::try_from(pos0).expect("drafter ctx_pos overflow");
+        // SAFETY: `r.host_ctx_pos` is heap-pinned on `r`; callers either already drained `r.s`
+        // (e.g. end of `verify_block` or `forward_inner`) or set `sync_before_upload = true`.
+        unsafe {
+            r.ctx_pos_buf.upload(r.host_ctx_pos.as_slice(), r.s);
+            hip::fk_df2_cat5(r.s, taps, tap_stride_rows as i32, r.cat5.ptr(), m as i32);
+        }
+        Self::run_packed_ctx(r, &r.fc, r.cat5.ptr(), r.ax.ptr(), m);
+        // SAFETY: all context scratch buffers and KV rings live on `r.dev`.
         unsafe {
             hip::fk_df2_rms(
-                self.s,
-                self.ax.ptr(),
-                self.hidden_norm.ptr(),
-                self.axn.ptr(),
+                r.s,
+                r.ax.ptr(),
+                r.hidden_norm.ptr(),
+                r.axn.ptr(),
                 HIDDEN as i32,
                 m as i32,
                 EPS,
             );
         }
         for i in 0..DF2_LAYERS {
-            let l = &self.layers[i];
-            self.run_packed(&l.k_proj, self.axn.ptr(), self.ck.ptr(), m);
-            self.run_packed(&l.v_proj, self.axn.ptr(), self.cv.ptr(), m);
+            let l = &r.layers[i];
+            Self::run_packed_ctx(r, &l.k_proj, r.axn.ptr(), r.ck.ptr(), m);
+            Self::run_packed_ctx(r, &l.v_proj, r.axn.ptr(), r.cv.ptr(), m);
+            // SAFETY: `ck`/`cv` hold `[m, kv_dim]` and `kr[i]`/`vr[i]` hold `[DF2_WINDOW, kv_dim]`.
             unsafe {
                 hip::fk_df2_hnr(
-                    self.s,
-                    self.ck.ptr(),
-                    256,
+                    r.s,
+                    r.ck.ptr(),
+                    kv_dim as i32,
                     l.k_norm.ptr(),
                     m as i32,
-                    2,
-                    self.ctx_pos_buf.ptr(),
+                    hkv_local as i32,
+                    r.ctx_pos_buf.ptr(),
                     EPS,
                 );
                 hip::fk_df2_ring_write(
-                    self.s,
-                    self.ck.ptr(),
-                    self.kr[i].ptr(),
+                    r.s,
+                    r.ck.ptr(),
+                    r.kr[i].ptr(),
                     m as i32,
-                    self.ctx_pos_buf.ptr(),
+                    kv_dim as i32,
+                    r.ctx_pos_buf.ptr(),
                 );
                 hip::fk_df2_ring_write(
-                    self.s,
-                    self.cv.ptr(),
-                    self.vr[i].ptr(),
+                    r.s,
+                    r.cv.ptr(),
+                    r.vr[i].ptr(),
                     m as i32,
-                    self.ctx_pos_buf.ptr(),
+                    kv_dim as i32,
+                    r.ctx_pos_buf.ptr(),
                 );
             }
         }
     }
 
-    fn launch_draft_hidden_kernels(&self, embed_u8: *const u8, embed_scale: *const u16) {
-        let pos0_ptr = self.draft_meta_buf.ptr();
-        // SAFETY: `draft_meta_buf` has 2 elements `[pos0, anchor_id]` on `self.dev`.
+    /// Record the 5-layer DFlash2 forward kernels for `rank_idx` into its current stream
+    /// (suitable for HIP Graph capture), leaving normalized `[7, 2048]` hidden states in `h_draft`.
+    pub fn launch_rank_hidden(
+        &self,
+        rank_idx: usize,
+        embed_u8: *const u8,
+        embed_scale: *const u16,
+        err_ptr: *mut i32,
+    ) {
+        let r = &self.ranks[rank_idx];
+        let xs = DF2_BLOCK as i32;
+        let q_rows = (self.hq_local * 128) as i32;
+        let kv_rows = (self.hkv_local * 128) as i32;
+        let ff_local = self.ff_local as i32;
+        let pos0_ptr = r.draft_meta_buf.ptr();
+        // SAFETY: `draft_meta_buf` holds `[pos0, anchor_id]` on `r.dev`.
         let anchor_ptr = unsafe { pos0_ptr.add(1) };
+
+        // SAFETY: all drafter layer weights, scratch buffers, and P2P pointers live on `r.dev`
+        // (and peer BAR1 when `tp == 2`) for the lifetime of `self`.
         unsafe {
             hip::fk_df2_embed_block(
-                self.s,
+                r.s,
                 embed_u8,
                 embed_scale,
                 anchor_ptr,
                 DF2_MASK_ID,
-                self.h.ptr(),
+                r.h.ptr(),
             );
-        }
-        for i in 0..DF2_LAYERS {
-            let l = &self.layers[i];
-            unsafe {
+            for i in 0..DF2_LAYERS {
+                let l = &r.layers[i];
                 hip::fk_df2_rms(
-                    self.s,
-                    self.h.ptr(),
+                    r.s,
+                    r.h.ptr(),
                     l.input_ln.ptr(),
-                    self.n_buf.ptr(),
+                    r.n_buf.ptr(),
                     HIDDEN as i32,
                     DF2_BLOCK as i32,
                     EPS,
                 );
                 hip::fk_bf16_gemm(
-                    self.s,
+                    r.s,
                     l.attn_conv_kp.ptr(),
-                    self.n_buf.ptr(),
-                    self.cf.ptr(),
+                    r.n_buf.ptr(),
+                    r.cf.ptr(),
                     512,
                     HIDDEN as i32,
                     DF2_BLOCK as i32,
                     512,
                 );
-                hip::fk_df2_conv(
-                    self.s,
-                    self.n_buf.ptr(),
-                    self.cf.ptr(),
+                hip::fk_df2_conv_quant_3(
+                    r.s,
+                    r.n_buf.ptr(),
+                    r.cf.ptr(),
                     l.attn_conv_base.ptr(),
-                    0,
-                    self.a_buf.ptr(),
-                    0,
+                    l.q_proj.sign_in.ptr(),
+                    r.q_scratch[0].xq.ptr(),
+                    r.q_scratch[0].xd.ptr(),
+                    r.q_scratch[0].xtot.ptr(),
+                    l.k_proj.sign_in.ptr(),
+                    r.q_scratch[1].xq.ptr(),
+                    r.q_scratch[1].xd.ptr(),
+                    r.q_scratch[1].xtot.ptr(),
+                    l.v_proj.sign_in.ptr(),
+                    r.q_scratch[2].xq.ptr(),
+                    r.q_scratch[2].xd.ptr(),
+                    r.q_scratch[2].xtot.ptr(),
+                    xs,
                 );
-            }
-            self.run_packed(&l.q_proj, self.a_buf.ptr(), self.q_buf.ptr(), DF2_BLOCK);
-            self.run_packed(&l.k_proj, self.a_buf.ptr(), self.bk_buf.ptr(), DF2_BLOCK);
-            self.run_packed(&l.v_proj, self.a_buf.ptr(), self.bv_buf.ptr(), DF2_BLOCK);
-            unsafe {
-                hip::fk_df2_hnr(
-                    self.s,
-                    self.q_buf.ptr(),
-                    2048,
+                hip::fk_df2_qkv_packed(
+                    r.s,
+                    l.q_proj.streams.ptr(),
+                    l.q_proj.s_row.ptr(),
+                    l.q_proj.unit,
+                    r.q_scratch[0].xq.ptr(),
+                    r.q_scratch[0].xd.ptr(),
+                    r.q_scratch[0].xtot.ptr(),
+                    r.q_buf.ptr(),
+                    q_rows,
+                    l.k_proj.streams.ptr(),
+                    l.k_proj.s_row.ptr(),
+                    l.k_proj.unit,
+                    r.q_scratch[1].xq.ptr(),
+                    r.q_scratch[1].xd.ptr(),
+                    r.q_scratch[1].xtot.ptr(),
+                    r.bk_buf.ptr(),
+                    kv_rows,
+                    l.v_proj.streams.ptr(),
+                    l.v_proj.s_row.ptr(),
+                    l.v_proj.unit,
+                    r.q_scratch[2].xq.ptr(),
+                    r.q_scratch[2].xd.ptr(),
+                    r.q_scratch[2].xtot.ptr(),
+                    r.bv_buf.ptr(),
+                    xs,
+                );
+                hip::fk_df2_qk_hnr(
+                    r.s,
+                    r.q_buf.ptr(),
+                    r.bk_buf.ptr(),
                     l.q_norm.ptr(),
-                    DF2_BLOCK as i32,
-                    16,
-                    pos0_ptr,
-                    EPS,
-                );
-                hip::fk_df2_hnr(
-                    self.s,
-                    self.bk_buf.ptr(),
-                    256,
                     l.k_norm.ptr(),
                     DF2_BLOCK as i32,
-                    2,
+                    self.hq_local as i32,
+                    self.hkv_local as i32,
                     pos0_ptr,
                     EPS,
                 );
-                hip::fk_df2_attn(
-                    self.s,
-                    self.q_buf.ptr(),
-                    self.kr[i].ptr(),
-                    self.vr[i].ptr(),
-                    self.bk_buf.ptr(),
-                    self.bv_buf.ptr(),
-                    self.ao_buf.ptr(),
+                hip::fk_df2_attn_quant(
+                    r.s,
+                    r.q_buf.ptr(),
+                    r.kr[i].ptr(),
+                    r.vr[i].ptr(),
+                    r.bk_buf.ptr(),
+                    r.bv_buf.ptr(),
+                    l.o_proj.sign_in.ptr(),
+                    r.q_scratch[0].xq.ptr(),
+                    r.q_scratch[0].xd.ptr(),
+                    r.q_scratch[0].xtot.ptr(),
+                    self.hq_local as i32,
+                    self.hkv_local as i32,
+                    xs,
                     pos0_ptr,
                 );
-            }
-            self.run_packed(&l.o_proj, self.ao_buf.ptr(), self.a_buf.ptr(), DF2_BLOCK);
-            unsafe {
-                hip::fk_df2_conv(
-                    self.s,
-                    self.a_buf.ptr(),
-                    self.cf.ptr(),
-                    l.attn_conv_base.ptr(),
-                    1,
-                    self.h.ptr(),
-                    1,
+                hip::fk_packed(
+                    r.s,
+                    l.o_proj.is_t6,
+                    l.o_proj.streams.ptr(),
+                    l.o_proj.s_row.ptr(),
+                    l.o_proj.unit,
+                    r.q_scratch[0].xq.ptr(),
+                    r.q_scratch[0].xd.ptr(),
+                    r.q_scratch[0].xtot.ptr(),
+                    xs,
+                    0,
+                    r.a_buf.ptr(),
+                    l.o_proj.rows as i64,
+                    l.o_proj.cols as i32,
+                    DF2_BLOCK as i32,
+                    l.o_proj.rows as i32,
                 );
+                if self.tp == 2 {
+                    hip::fk_df2_p2p_allreduce_conv_add(
+                        r.s,
+                        r.a_buf.ptr(),
+                        r.cf.ptr(),
+                        l.attn_conv_base.ptr(),
+                        r.h.ptr(),
+                        r.p2p.scratch.ptr(),
+                        r.p2p.flags.ptr(),
+                        r.p2p.seq_ctrs.ptr(),
+                        r.p2p.peer_scratch,
+                        r.p2p.peer_flags,
+                        hip::P2P_DEFAULT_SPIN,
+                        err_ptr,
+                    );
+                } else {
+                    hip::fk_df2_conv(
+                        r.s,
+                        r.a_buf.ptr(),
+                        r.cf.ptr(),
+                        l.attn_conv_base.ptr(),
+                        1,
+                        r.h.ptr(),
+                        1,
+                    );
+                }
 
                 hip::fk_df2_rms(
-                    self.s,
-                    self.h.ptr(),
+                    r.s,
+                    r.h.ptr(),
                     l.post_ln.ptr(),
-                    self.n_buf.ptr(),
+                    r.n_buf.ptr(),
                     HIDDEN as i32,
                     DF2_BLOCK as i32,
                     EPS,
                 );
                 hip::fk_bf16_gemm(
-                    self.s,
+                    r.s,
                     l.mlp_conv_kp.ptr(),
-                    self.n_buf.ptr(),
-                    self.cf.ptr(),
+                    r.n_buf.ptr(),
+                    r.cf.ptr(),
                     512,
                     HIDDEN as i32,
                     DF2_BLOCK as i32,
                     512,
                 );
-                hip::fk_df2_conv(
-                    self.s,
-                    self.n_buf.ptr(),
-                    self.cf.ptr(),
+                hip::fk_df2_conv_quant_2(
+                    r.s,
+                    r.n_buf.ptr(),
+                    r.cf.ptr(),
                     l.mlp_conv_base.ptr(),
+                    l.gate_proj.sign_in.ptr(),
+                    r.q_scratch[0].xq.ptr(),
+                    r.q_scratch[0].xd.ptr(),
+                    r.q_scratch[0].xtot.ptr(),
+                    l.up_proj.sign_in.ptr(),
+                    r.q_scratch[1].xq.ptr(),
+                    r.q_scratch[1].xd.ptr(),
+                    r.q_scratch[1].xtot.ptr(),
+                    xs,
+                );
+                hip::fk_df2_gu_packed(
+                    r.s,
+                    l.gate_proj.streams.ptr(),
+                    l.gate_proj.s_row.ptr(),
+                    l.gate_proj.unit,
+                    r.q_scratch[0].xq.ptr(),
+                    r.q_scratch[0].xd.ptr(),
+                    r.q_scratch[0].xtot.ptr(),
+                    r.mg_buf.ptr(),
+                    l.up_proj.streams.ptr(),
+                    l.up_proj.s_row.ptr(),
+                    l.up_proj.unit,
+                    r.q_scratch[1].xq.ptr(),
+                    r.q_scratch[1].xd.ptr(),
+                    r.q_scratch[1].xtot.ptr(),
+                    r.mu_buf.ptr(),
+                    ff_local,
+                    xs,
+                );
+                hip::fk_df2_swiglu_quant(
+                    r.s,
+                    r.mg_buf.ptr(),
+                    r.mu_buf.ptr(),
+                    l.down_proj.sign_in.ptr(),
+                    r.q_scratch[0].xq.ptr(),
+                    r.q_scratch[0].xd.ptr(),
+                    r.q_scratch[0].xtot.ptr(),
+                    ff_local,
+                    xs,
+                );
+                hip::fk_packed(
+                    r.s,
+                    l.down_proj.is_t6,
+                    l.down_proj.streams.ptr(),
+                    l.down_proj.s_row.ptr(),
+                    l.down_proj.unit,
+                    r.q_scratch[0].xq.ptr(),
+                    r.q_scratch[0].xd.ptr(),
+                    r.q_scratch[0].xtot.ptr(),
+                    xs,
                     0,
-                    self.a_buf.ptr(),
-                    0,
+                    r.a_buf.ptr(),
+                    l.down_proj.rows as i64,
+                    l.down_proj.cols as i32,
+                    DF2_BLOCK as i32,
+                    l.down_proj.rows as i32,
                 );
+                if self.tp == 2 {
+                    hip::fk_df2_p2p_allreduce_conv_add(
+                        r.s,
+                        r.a_buf.ptr(),
+                        r.cf.ptr(),
+                        l.mlp_conv_base.ptr(),
+                        r.h.ptr(),
+                        r.p2p.scratch.ptr(),
+                        r.p2p.flags.ptr(),
+                        r.p2p.seq_ctrs.ptr(),
+                        r.p2p.peer_scratch,
+                        r.p2p.peer_flags,
+                        hip::P2P_DEFAULT_SPIN,
+                        err_ptr,
+                    );
+                } else {
+                    hip::fk_df2_conv(
+                        r.s,
+                        r.a_buf.ptr(),
+                        r.cf.ptr(),
+                        l.mlp_conv_base.ptr(),
+                        1,
+                        r.h.ptr(),
+                        1,
+                    );
+                }
             }
-            self.run_packed(&l.gate_proj, self.a_buf.ptr(), self.mg_buf.ptr(), DF2_BLOCK);
-            self.run_packed(&l.up_proj, self.a_buf.ptr(), self.mu_buf.ptr(), DF2_BLOCK);
-            unsafe {
-                hip::fk_shared_swiglu(
-                    self.s,
-                    self.mg_buf.ptr(),
-                    self.mu_buf.ptr(),
-                    self.ma_buf.ptr(),
-                    (DF2_BLOCK * DF2_FF) as i32,
-                );
-            }
-            self.run_packed(&l.down_proj, self.ma_buf.ptr(), self.a_buf.ptr(), DF2_BLOCK);
-            unsafe {
-                hip::fk_df2_conv(
-                    self.s,
-                    self.a_buf.ptr(),
-                    self.cf.ptr(),
-                    l.mlp_conv_base.ptr(),
-                    1,
-                    self.h.ptr(),
-                    1,
-                );
-            }
-        }
-        // Final plain RMSNorm on draft rows 1..8 -> h_draft [7, 2048]
-        unsafe {
             hip::fk_df2_rms(
-                self.s,
-                self.h.ptr().add(HIDDEN),
-                self.norm.ptr(),
-                self.h_draft.ptr(),
+                r.s,
+                r.h.ptr().add(HIDDEN),
+                r.norm.ptr(),
+                r.h_draft.ptr(),
                 HIDDEN as i32,
                 DF2_DRAFT_K as i32,
                 EPS,
@@ -562,89 +908,77 @@ impl DFlash2Drafter {
         }
     }
 
-    /// Run the 5-layer DFlash2 draft block for `(anchor_id, pos0)`, leaving normalized `[7, 2048]`
-    /// hidden states in `self.h_draft` ready for the target's shared TP=2 `lm_head`.
-    pub fn draft_hidden(
-        &mut self,
-        embed_u8: *const u8,
-        embed_scale: *const u16,
-        anchor_id: u32,
-        pos0: usize,
+    /// Record on-card BAR1 P2P top-16 merge + candidate selector + walk inside the per-rank
+    /// draft HIP graph. On rank 0, writes the 7 chosen draft token IDs into `draft_ids_buf()`.
+    pub fn launch_rank_top16_and_select(
+        &self,
+        rank_idx: usize,
+        own_cand: *const i32,
+        own_unary: *const f32,
+        err_ptr: *mut i32,
     ) {
-        hip::set_device(self.dev);
-        self.host_draft_meta[0] = i32::try_from(pos0).expect("drafter pos0 overflow");
-        self.host_draft_meta[1] = i32::try_from(anchor_id).expect("drafter anchor_id overflow");
-        // SAFETY: `self.host_draft_meta` is heap-pinned on `self`; `draft_tokens` synchronizes
-        // `self.s` before returning and before the next `draft_hidden` call or drop.
+        let r = &self.ranks[rank_idx];
+        // SAFETY: all selector and P2P buffers live on rank 0 / peer BAR1 for `self`'s lifetime.
         unsafe {
-            self.draft_meta_buf
-                .upload(self.host_draft_meta.as_slice(), self.s);
-        }
-
-        let key = (embed_u8 as usize, embed_scale as usize);
-        let needs_capture = !matches!(&self.draft_graph, Some((u, sc, _)) if (*u, *sc) == key);
-        if needs_capture {
-            hip::sync(self.s);
-            // SAFETY: `self.s` is idle after `hip::sync(self.s)`; all drafter buffers outlive
-            // `self.draft_graph` (which is declared first on `Self`), and `embed_u8`/`embed_scale`
-            // belong to `QwenEngine::ranks[0]` which outlives `self`.
-            let graph = unsafe {
-                hip::CapturedGraph::capture(self.s, |_| {
-                    self.launch_draft_hidden_kernels(embed_u8, embed_scale);
-                })
+            if self.tp == 2 && rank_idx == 1 {
+                hip::fk_df2_top16_p2p_send(
+                    r.s,
+                    own_cand,
+                    own_unary,
+                    r.p2p.peer_top16_buf,
+                    r.p2p.peer_top16_flags,
+                    r.p2p.top16_seq.ptr(),
+                );
+                return;
+            }
+            let (cand_ptr, unary_ptr) = if self.tp == 2 {
+                hip::fk_df2_top16_p2p_merge(
+                    r.s,
+                    own_cand,
+                    own_unary,
+                    r.p2p.top16_buf.ptr(),
+                    r.p2p.top16_flags.ptr(),
+                    r.p2p.top16_seq.ptr(),
+                    self.selector.sel_cand.ptr(),
+                    self.selector.sel_unary.ptr(),
+                    hip::P2P_DEFAULT_SPIN,
+                    err_ptr,
+                );
+                (
+                    self.selector.sel_cand.ptr() as *const i32,
+                    self.selector.sel_unary.ptr() as *const f32,
+                )
+            } else {
+                (own_cand, own_unary)
             };
-            self.draft_graph = Some((key.0, key.1, graph));
-        }
 
-        let (_, _, graph) = self
-            .draft_graph
-            .as_ref()
-            .expect("draft graph captured above");
-        // SAFETY: `self.draft_meta_buf` upload was queued earlier on `self.s`, and all captured
-        // drafter and rank-0 embedding allocations remain live.
-        unsafe { graph.launch(self.s) };
-    }
-
-    /// Run candidate selector + greedy path walk on merged global top-16 `(cand, unary)` -> 7 draft tokens.
-    pub fn select_drafts(&self, anchor_id: u32, cand: &[i32], unary: &[f32]) -> [u32; DF2_DRAFT_K] {
-        hip::set_device(self.dev);
-        let mut out_i32 = [0i32; DF2_DRAFT_K];
-        unsafe {
-            self.sel_cand.upload(cand, self.s);
-            self.sel_unary.upload(unary, self.s);
+            let anchor_ptr = r.draft_meta_buf.ptr().add(1);
             hip::fk_bf16_gemm(
-                self.s,
-                self.sel_hidden_proj.ptr(),
-                self.h_draft.ptr(),
-                self.sel_h.ptr(),
+                r.s,
+                self.selector.hidden_proj.ptr(),
+                r.h_draft.ptr(),
+                self.selector.sel_h.ptr(),
                 256,
                 HIDDEN as i32,
                 DF2_DRAFT_K as i32,
                 256,
             );
             hip::fk_df2_selector_score(
-                self.s,
-                self.sel_pred_cb.ptr(),
-                self.sel_succ_cb.ptr(),
-                self.sel_cand.ptr(),
-                self.sel_unary.ptr(),
-                self.sel_h.ptr(),
-                anchor_id as i32,
-                self.sel_scores.ptr(),
+                r.s,
+                self.selector.pred_cb.ptr(),
+                self.selector.succ_cb.ptr(),
+                cand_ptr,
+                unary_ptr,
+                self.selector.sel_h.ptr(),
+                anchor_ptr,
+                self.selector.sel_scores.ptr(),
             );
             hip::fk_df2_walk(
-                self.s,
-                self.sel_scores.ptr(),
-                self.sel_cand.ptr(),
-                self.draft_ids.ptr(),
+                r.s,
+                self.selector.sel_scores.ptr(),
+                cand_ptr,
+                self.selector.draft_ids.ptr(),
             );
-            self.draft_ids.download(&mut out_i32, self.s);
-            hip::sync(self.s);
         }
-        let mut out = [0u32; DF2_DRAFT_K];
-        for i in 0..DF2_DRAFT_K {
-            out[i] = out_i32[i] as u32;
-        }
-        out
     }
 }
