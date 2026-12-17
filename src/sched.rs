@@ -61,6 +61,10 @@ pub enum StepMode {
 }
 
 /// Inference engine interface consumed by [`Driver`].
+///
+/// `step`/`draft` return `Error::Device` when the device refuses a launch or sync. The driver
+/// then fails every active job with that error, rejects queued jobs as `Stopped`, and returns;
+/// later requests find the job channel disconnected and get 503.
 pub trait ServeBackend {
 	fn reset(&mut self, slot: usize);
 	fn step(&mut self, groups: &[(usize, &[u32], StepMode)]) -> Result<Vec<RowOut>, Error>;
@@ -382,14 +386,14 @@ impl<E: ServeBackend> Driver<E> {
 	}
 
 	fn prefill(&mut self, i: usize, max_rows: usize) -> Result<(), Error> {
-		let a = self.slots[i].active.as_ref().unwrap();
+		let a = self.slots[i].active.as_ref().expect("driver steps only active slots");
 		let want = max_rows.min(a.job.prompt.len() - a.fed);
 		let room = self.make_room(want, None);
 		if room == 0 {
 			self.finish(i, "length");
 			return Ok(());
 		}
-		let a = self.slots[i].active.as_ref().unwrap();
+		let a = self.slots[i].active.as_ref().expect("driver steps only active slots");
 		let chunk: Vec<u32> = a.job.prompt[a.fed..a.fed + want.min(room)].to_vec();
 		let is_final = a.fed + chunk.len() == a.job.prompt.len();
 		let mode = if is_final {
@@ -401,7 +405,7 @@ impl<E: ServeBackend> Driver<E> {
 		let out = self.eng.step(&[(i, &chunk, mode)])?;
 		let slot = &mut self.slots[i];
 		slot.cached.extend(&chunk);
-		let a = slot.active.as_mut().unwrap();
+		let a = slot.active.as_mut().expect("driver steps only active slots");
 		a.fed += chunk.len();
 		if is_final {
 			assert!(!out.is_empty(), "PrefillLast must return at least one scored row");
@@ -428,15 +432,27 @@ impl<E: ServeBackend> Driver<E> {
 		let sample_topk = slots
 			.iter()
 			.map(|&i| {
-				let job = &self.slots[i].active.as_ref().unwrap().job;
+				let job = &self.slots[i].active.as_ref().expect("driver steps only active slots").job;
 				SampleTopK::for_job(&job.sampling, job.logprobs)
 			})
 			.max_by_key(|s| s.k_req())
 			.unwrap_or(SampleTopK::None);
 		let mode =
 			if n_draft == 0 { StepMode::DecodeOne(sample_topk) } else { StepMode::VerifyAll(sample_topk) };
-		let lasts: Vec<(usize, u32)> =
-			slots.iter().map(|&i| (i, self.slots[i].active.as_ref().unwrap().last.unwrap())).collect();
+		let lasts: Vec<(usize, u32)> = slots
+			.iter()
+			.map(|&i| {
+				(
+					i,
+					self.slots[i]
+						.active
+						.as_ref()
+						.expect("driver steps only active slots")
+						.last
+						.expect("decoding slot has a sampled token"),
+				)
+			})
+			.collect();
 		let td = Instant::now();
 		let drafts =
 			if n_draft > 0 { self.eng.draft(&lasts, n_draft)? } else { vec![Vec::new(); slots.len()] };
@@ -454,7 +470,7 @@ impl<E: ServeBackend> Driver<E> {
 
 		let mut row0 = 0;
 		for ((&i, r), d) in slots.iter().zip(&rows).zip(&drafts) {
-			let a = self.slots[i].active.as_mut().unwrap();
+			let a = self.slots[i].active.as_mut().expect("driver steps only active slots");
 			a.timing.add(r.len(), draft_s, verify_s);
 			// Row j's target token is the model's own choice given the accepted prefix; a draft
 			// survives only if it equals that choice, so the output never depends on the drafter.
@@ -489,7 +505,7 @@ impl<E: ServeBackend> Driver<E> {
 		&mut self, i: usize, toks: &[u32], logprobs: Vec<TokenLogprob>, step_rows: usize,
 	) -> usize {
 		let slot = &mut self.slots[i];
-		let a = slot.active.as_mut().unwrap();
+		let a = slot.active.as_mut().expect("driver steps only active slots");
 		let prev_last = a.last;
 		let mut finish = None;
 		let mut used = 0;
@@ -518,7 +534,7 @@ impl<E: ServeBackend> Driver<E> {
 		// the previous last token followed by the tokens just taken (all but the newest).
 		if step_rows > 0 {
 			self.eng.accept(i, used);
-			slot.cached.push(prev_last.unwrap());
+			slot.cached.push(prev_last.expect("decode enters with a sampled token"));
 			slot.cached.extend(&toks[..used - 1]);
 		}
 		// Move complete UTF-8 into the text buffer.
