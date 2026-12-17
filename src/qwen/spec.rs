@@ -2,8 +2,6 @@
 
 use crate::hip;
 use crate::qwen::dflash::{DF2_BLOCK, DF2_DRAFT_K};
-use crate::qwen::geom::AttnKind;
-use crate::qwen::weights::AttnWeights;
 use crate::sched::SampleTopK;
 
 use super::engine::{MAX_BATCH, QwenEngine, VERIFY_MAX_BATCH};
@@ -47,76 +45,91 @@ impl QwenEngine {
         if let Some(h) = &mut self.ple_hasher {
             let _ = h.hash_tokens(&tokens[..n_accept], true);
         }
-        let hc_dim = self.geom.hc_dim();
-        let gdn_d = self.geom.gdn_d;
-        let conv_ring = (self.geom.gdn_conv_k - 1) as i32;
-        let idx_tail_elems = match self.geom.attn {
-            AttnKind::Qsa {
-                idx_group, idx_dim, ..
-            } => idx_group * idx_dim,
-            AttnKind::DenseGqa => 0,
+        let has_ple = self.geom.ple.is_some();
+        let hc_dim = if has_ple {
+            self.geom.hc_dim() as i32
+        } else {
+            0
         };
+        let conv_ring = (self.geom.gdn_conv_k - 1) as i32;
+        let pos0_i32 = i32::try_from(pos0).expect("commit pos0 overflow");
+        let n_acc_i32 = i32::try_from(n_accept).expect("commit n_accept overflow");
 
-        for r in &self.ranks {
-            hip::set_device(r.dev);
-            let gdn_dims: Vec<(usize, usize)> =
-                r.w.layers
-                    .iter()
-                    .filter_map(|lw| match &lw.attn {
-                        AttnWeights::Gdn(g) => Some((g.hk_local, g.hv_local)),
-                        _ => None,
+        if self.commit_graphs.is_empty() {
+            self.sync_all();
+            let mut graphs = Vec::with_capacity(self.ranks.len());
+            for r in &self.ranks {
+                hip::set_device(r.dev);
+                let ple_ptr = if has_ple {
+                    r.ple_conv_state.ptr()
+                } else {
+                    std::ptr::null_mut()
+                };
+                let verify_ple_ptr = if has_ple {
+                    r.verify_ple_gvn.ptr()
+                } else {
+                    std::ptr::null()
+                };
+                let idx_ptr = if r.n_qsa_layers > 0 && r.idx_tail_elems > 0 {
+                    r.idx_k_tail.ptr()
+                } else {
+                    std::ptr::null_mut()
+                };
+                let verify_idx_ptr = if r.n_qsa_layers > 0 && r.idx_tail_elems > 0 {
+                    r.verify_idx_tail_steps.ptr()
+                } else {
+                    std::ptr::null()
+                };
+                // SAFETY: `self.sync_all()` above drained `r.s`; all flat rank state and verify
+                // buffers outlive `self.commit_graphs` (cleared before `stream_destroy` in Drop).
+                let g = unsafe {
+                    hip::CapturedGraph::capture(r.s, |s| {
+                        hip::fk_commit_verify(
+                            s,
+                            r.gdn_states.ptr(),
+                            r.gdn_conv_states.ptr(),
+                            r.verify_gdn_conv_in.ptr(),
+                            r.verify_gdn_k.ptr(),
+                            r.verify_gdn_v.ptr(),
+                            r.verify_gdn_db.ptr(),
+                            ple_ptr,
+                            verify_ple_ptr,
+                            idx_ptr,
+                            verify_idx_ptr,
+                            r.commit_meta_buf.ptr(),
+                            r.n_gdn_layers as i32,
+                            r.gdn_hk_local as i32,
+                            r.gdn_hv_local as i32,
+                            r.gdn_conv_dim as i32,
+                            conv_ring,
+                            hc_dim,
+                            r.n_qsa_layers as i32,
+                            r.idx_tail_elems as i32,
+                            VERIFY_MAX_BATCH as i32,
+                        );
                     })
-                    .collect();
+                };
+                graphs.push(g);
+            }
+            self.commit_graphs = graphs;
+        }
+
+        for (r, g) in self.ranks.iter_mut().zip(self.commit_graphs.iter()) {
+            hip::set_device(r.dev);
+            r.host_commit_meta[0] = pos0_i32;
+            r.host_commit_meta[1] = n_acc_i32;
+            // SAFETY: `r.host_commit_meta` is heap-pinned on `r`; the preceding `verify_block`
+            // synchronized `r.s`, so no prior upload from `host_commit_meta` is in flight, and
+            // `g` only references rank buffers that outlive `self.commit_graphs`.
             unsafe {
-                if self.geom.ple.is_some() {
-                    hip::fk_commit_conv_ring(
-                        r.s,
-                        r.ple_conv_state.ptr(),
-                        r.verify_ple_gvn.ptr(),
-                        hc_dim as i32,
-                        hc_dim as i32,
-                        9,
-                        pos0 as i32,
-                        n_accept as i32,
-                    );
-                }
-                for (i, &(hk, hv)) in gdn_dims.iter().enumerate() {
-                    let state_elems = hv * gdn_d * gdn_d;
-                    let conv_dim = (2 * hk + hv) * gdn_d;
-                    let src_stride = conv_dim + hv * gdn_d;
-                    hip::fk_commit_conv_ring(
-                        r.s,
-                        r.gdn_conv_states[i].ptr(),
-                        r.verify_gdn_qkv[i].ptr(),
-                        conv_dim as i32,
-                        src_stride as i32,
-                        conv_ring,
-                        pos0 as i32,
-                        n_accept as i32,
-                    );
-                    hip::copy_d2d(
-                        r.gdn_states[i].ptr(),
-                        r.verify_gdn_states[i]
-                            .ptr()
-                            .add((n_accept - 1) * state_elems),
-                        state_elems,
-                        r.s,
-                    );
-                }
-                for i in 0..r.idx_k_tail.len() {
-                    hip::copy_d2d(
-                        r.idx_k_tail[i].ptr(),
-                        r.verify_idx_tail_steps[i]
-                            .ptr()
-                            .add((n_accept - 1) * idx_tail_elems),
-                        idx_tail_elems,
-                        r.s,
-                    );
-                }
+                r.commit_meta_buf.upload(r.host_commit_meta.as_slice(), r.s);
+                g.launch(r.s);
             }
         }
         if let Some(dr) = &mut self.drafter {
-            dr.store_context(self.ranks[0].tap_buf.ptr(), MAX_BATCH, n_accept, pos0);
+            for (ri, r) in self.ranks.iter().enumerate() {
+                dr.store_context_rank(ri, r.tap_buf.ptr(), MAX_BATCH, n_accept, pos0, false);
+            }
         }
         self.pos += n_accept;
     }
@@ -131,78 +144,75 @@ impl QwenEngine {
             return Vec::new();
         }
         let pos0 = self.pos;
-        let hidden = self.geom.hidden;
-        let embed_u8 = self.ranks[0].w.embed_u8.ptr();
-        let embed_scale = self.ranks[0].w.embed_scale.ptr();
-        let dr = self.drafter.as_mut().expect("checked above");
-        dr.draft_hidden(embed_u8, embed_scale, anchor, pos0);
-        let h_draft_ptr0 = dr.h_draft.ptr();
-        hip::set_device(self.ranks[0].dev);
-        unsafe {
-            for r in &self.ranks[1..] {
-                hip::copy_peer(
-                    r.mixed.ptr(),
-                    r.dev,
-                    h_draft_ptr0,
-                    self.ranks[0].dev,
-                    DF2_DRAFT_K * hidden,
-                    self.ranks[0].s,
-                );
+
+        if self.draft_graphs.is_empty() {
+            self.sync_all();
+            let dr = self.drafter.as_ref().expect("checked above");
+            let mut graphs = Vec::with_capacity(self.ranks.len());
+            for (ri, r) in self.ranks.iter().enumerate() {
+                hip::set_device(r.dev);
+                // SAFETY: `self.sync_all()` above drained `r.s`; all target and drafter device
+                // allocations outlive `self.draft_graphs` (cleared first in `QwenEngine::drop`).
+                let g = unsafe {
+                    hip::CapturedGraph::capture(r.s, |_| {
+                        dr.launch_rank_hidden(
+                            ri,
+                            r.w.embed_u8.ptr(),
+                            r.w.embed_scale.ptr(),
+                            r.err.ptr(),
+                        );
+                        Self::run_proj(
+                            r,
+                            &r.w.lm_head,
+                            dr.h_draft_ptr(ri),
+                            r.logits.ptr(),
+                            DF2_DRAFT_K,
+                            true,
+                        );
+                        hip::fk_df2_top16(
+                            r.s,
+                            r.logits.ptr(),
+                            DF2_DRAFT_K as i32,
+                            r.w.vocab_n as i32,
+                            r.w.vocab0 as i32,
+                            r.top16_part_i.ptr(),
+                            r.top16_part_v.ptr(),
+                            r.top16_cand.ptr(),
+                            r.top16_unary.ptr(),
+                        );
+                        dr.launch_rank_top16_and_select(
+                            ri,
+                            r.top16_cand.ptr(),
+                            r.top16_unary.ptr(),
+                            r.err.ptr(),
+                        );
+                    })
+                };
+                graphs.push(g);
             }
+            self.draft_graphs = graphs;
+        }
+
+        let dr = self.drafter.as_mut().expect("checked above");
+        for (ri, (r, g)) in self.ranks.iter().zip(self.draft_graphs.iter()).enumerate() {
+            dr.upload_draft_meta(ri, pos0, anchor);
+            // SAFETY: `draft_meta_buf` upload was queued earlier on `r.s`, and all captured
+            // target and drafter buffers remain live across the launch.
+            unsafe { g.launch(r.s) };
+        }
+
+        let mut out_i32 = [0i32; DF2_DRAFT_K];
+        hip::set_device(self.ranks[0].dev);
+        // SAFETY: `out_i32` remains live and unaccessed until `hip::sync(self.ranks[0].s)` below.
+        unsafe {
+            dr.draft_ids_buf().download(&mut out_i32, self.ranks[0].s);
         }
         hip::sync(self.ranks[0].s);
-
-        for (ri, r) in self.ranks.iter().enumerate() {
+        for r in &self.ranks[1..] {
             hip::set_device(r.dev);
-            let x_ptr = if ri == 0 { h_draft_ptr0 } else { r.mixed.ptr() };
-            Self::run_proj(r, &r.w.lm_head, x_ptr, r.logits.ptr(), DF2_DRAFT_K, true);
-            unsafe {
-                hip::fk_df2_top16(
-                    r.s,
-                    r.logits.ptr(),
-                    DF2_DRAFT_K as i32,
-                    r.w.vocab_n as i32,
-                    r.w.vocab0 as i32,
-                    r.top16_part_i.ptr(),
-                    r.top16_part_v.ptr(),
-                    r.top16_cand.ptr(),
-                    r.top16_unary.ptr(),
-                );
-            }
-        }
-
-        let mut per_rank = Vec::with_capacity(self.ranks.len());
-        for r in &self.ranks {
-            hip::set_device(r.dev);
-            let mut c = vec![0i32; DF2_DRAFT_K * 16];
-            let mut u = vec![0.0f32; DF2_DRAFT_K * 16];
-            // SAFETY: c and u stay live until hip::sync(r.s) immediately below.
-            unsafe {
-                r.top16_cand.download(&mut c, r.s);
-                r.top16_unary.download(&mut u, r.s);
-            }
             hip::sync(r.s);
-            per_rank.push((c, u));
         }
-
-        let mut cand = vec![0i32; DF2_DRAFT_K * 16];
-        let mut unary = vec![0.0f32; DF2_DRAFT_K * 16];
-        let mut merged = Vec::with_capacity(16 * per_rank.len());
-        for l in 0..DF2_DRAFT_K {
-            merged.clear();
-            for (c, u) in &per_rank {
-                for j in 0..16 {
-                    merged.push((u[l * 16 + j], c[l * 16 + j]));
-                }
-            }
-            merged.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            for j in 0..16 {
-                unary[l * 16 + j] = merged[j].0;
-                cand[l * 16 + j] = merged[j].1;
-            }
-        }
-
-        dr.select_drafts(anchor, &cand, &unary)[..n].to_vec()
+        out_i32[..n].iter().map(|&id| id as u32).collect()
     }
 
     pub fn row_logits(&self, row: usize) -> Vec<f32> {

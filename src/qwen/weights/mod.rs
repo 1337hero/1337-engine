@@ -168,9 +168,13 @@ pub enum AttnWeights {
 
 pub struct SharedExpertWeights {
     pub inter_local: usize,
-    pub gate: DevBuf<u16>,
-    pub up: DevBuf<u16>,
-    pub down: DevBuf<u16>,
+    pub gate_u8: DevBuf<u8>,
+    pub gate_srow: DevBuf<u16>,
+    pub up_u8: DevBuf<u8>,
+    pub up_srow: DevBuf<u16>,
+    pub down_u8: DevBuf<u8>,
+    pub down_srow: DevBuf<u16>,
+    pub down_rot_in_128: bool,
     pub gate_proj: DevBuf<u16>,
 }
 
@@ -362,6 +366,7 @@ pub(super) fn upload_bf16_rows(
     Ok(DevBuf::from_slice(&out, s))
 }
 
+#[allow(dead_code)]
 pub(super) fn upload_bf16_cols(
     fq: &Fitq,
     name: &str,
@@ -408,7 +413,7 @@ pub(super) fn read_span_u16(fq: &Fitq, span: Span, ctx: &str) -> Result<Vec<u16>
     Ok(bytes_to_u16(&raw))
 }
 
-fn pack_plain8_tiled(u8_rm: &[u8], rows: usize, cols: usize) -> Result<Vec<u8>, String> {
+pub(super) fn pack_plain8_tiled(u8_rm: &[u8], rows: usize, cols: usize) -> Result<Vec<u8>, String> {
     if !rows.is_multiple_of(16) || !cols.is_multiple_of(32) {
         return Err(format!(
             "plain8 tile needs 16-aligned rows and 32-aligned cols, got [{rows}, {cols}]"
