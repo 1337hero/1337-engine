@@ -579,6 +579,24 @@ static __device__ __forceinline__ float4 f4_add(float4 a, float4 b) {
     return make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
 }
 
+/// Adds the bf16 P2P contributions in rank order: slot `vN` holds rank N's value, so every
+/// rank computes ((v0 + v1) + v2) and the replicated stream is bit-identical on all of them.
+/// The branches only say which slot a wire value belongs to -- they must agree with the
+/// peer_r0/peer_r1 mapping used for the wire addresses, and they cannot change the order
+/// the slots are added in.
+template <int TP>
+static __device__ __forceinline__ float4 p2p_rank_ordered_sum(int my_rank, float4 own, float4 p0, float4 p1) {
+    if constexpr (TP == 2) {
+        return (my_rank == 0) ? f4_add(own, p0) : f4_add(p0, own);
+    } else {
+        float4 v0, v1, v2;
+        if (my_rank == 0)      { v0 = own; v1 = p0; v2 = p1; }
+        else if (my_rank == 1) { v0 = p0;  v1 = own; v2 = p1; }
+        else                   { v0 = p0;  v1 = p1; v2 = own; }
+        return f4_add(f4_add(v0, v1), v2);
+    }
+}
+
 static constexpr uint32_t P2P_SALT = 0x9e3779b9u;
 static constexpr int P2P_BF16_MAX_B = 16;
 
@@ -3042,15 +3060,8 @@ __global__ void k_fitq_hc_norm_quant_inject_impl(float * __restrict__ x,
         if (t < HVEC) {
             const float4 own = ((const float4 *) (own_out + (int64_t) b * 2048))[t];
             const float4 p0 = bf16_u64_to_f4(r0_pk);
-            float4 sum;
-            if constexpr (TP == 2) {
-                sum = (my_rank == 0) ? f4_add(own, p0) : f4_add(p0, own);
-            } else {
-                const float4 p1 = bf16_u64_to_f4(r1_pk);
-                if (my_rank == 0) sum = f4_add(f4_add(own, p0), p1);
-                else if (my_rank == 1) sum = f4_add(f4_add(p0, own), p1);
-                else sum = f4_add(f4_add(p0, p1), own);
-            }
+            const float4 p1 = bf16_u64_to_f4(r1_pk);
+            const float4 sum = p2p_rank_ordered_sum<TP>(my_rank, own, p0, p1);
             ((float4 *) sh)[t] = sum;
         }
         __syncthreads();
@@ -4991,15 +5002,11 @@ __global__ void k_fitq_p2p_recv_bf16(
     for (int d4 = t; d4 < hidden_vec; d4 += 512) {
         const float4 own = own4[d4];
         const float4 p0 = bf16_u64_to_f4(__hip_atomic_load(&src0[d4], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM));
-        float4 sum;
-        if constexpr (TP == 2) {
-            sum = (my_rank == 0) ? f4_add(own, p0) : f4_add(p0, own);
-        } else {
-            const float4 p1 = bf16_u64_to_f4(__hip_atomic_load(&src1[d4], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM));
-            if (my_rank == 0) sum = f4_add(f4_add(own, p0), p1);
-            else if (my_rank == 1) sum = f4_add(f4_add(p0, own), p1);
-            else sum = f4_add(f4_add(p0, p1), own);
+        float4 p1 = make_float4(0.f, 0.f, 0.f, 0.f);
+        if constexpr (TP == 3) {
+            p1 = bf16_u64_to_f4(__hip_atomic_load(&src1[d4], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM));
         }
+        const float4 sum = p2p_rank_ordered_sum<TP>(my_rank, own, p0, p1);
         if constexpr (HC_INJECT) {
             p2p_write_hc_inject(sum, hidden, inj_logits, b * hidden_vec + d4, hidden_vec);
         } else {

@@ -1493,3 +1493,265 @@ fn gpu_qsa_attn_timing() {
 	// SAFETY: `s` was synced above and all device allocations using it have dropped.
 	unsafe { stream_destroy(s) };
 }
+
+/// The bf16 wire's own round-trip, matching the `(__bf16)` cast in `f4_to_bf16_u64`.
+fn bf16_roundtrip(x: f32) -> f32 {
+	let bits = x.to_bits();
+	f32::from_bits(bits.wrapping_add(0x7FFF + ((bits >> 16) & 1)) & 0xFFFF_0000)
+}
+
+/// Values whose exponents are spread wide, plus a per-64-element triple whose sum is
+/// order-sensitive: rank 0 carries 2^24 and the others carry terms small enough to be
+/// lost if a rank adds them after the large one instead of before it.
+fn bf16_wire_pattern(rank: usize, iter: usize, idx: usize) -> f32 {
+	match (idx % 64, rank) {
+		(0, 0) => 16_777_216.0,
+		(0, 1) => 1.0,
+		(0, 2) => 0.5,
+		(1, 0) => 1.0,
+		(1, 1) => 0.5,
+		(1, 2) => 16_777_216.0,
+		_ => test_pattern(rank, iter, idx) * 2f32.powi(((idx % 13) as i32) - 6),
+	}
+}
+
+/// The bf16 push/recv pair the TP serve path runs every decode step: each rank rounds its
+/// own contribution to bf16, ships it to the peers, and every rank sums all contributions
+/// into a replicated stream. The sum is written once per rank and the ranks must land on
+/// identical bytes, so the association is fixed by rank index, not by which rank is running,
+/// and the wire carries every rank's contribution exactly once.
+fn verify_p2p_bf16_tp(devs: &[usize]) {
+	let tp = devs.len();
+	enable_peer_mesh(devs).expect("enable_peer_mesh");
+
+	const MAX_B: usize = 16;
+	const MAX_H: usize = 2560;
+
+	struct WireRank {
+		dev: usize,
+		s: Stream,
+		own: DevBuf<f32>,
+		hidden: DevBuf<f32>,
+		inj: DevBuf<f32>,
+		scratch: FinegrainedBuf<u64>,
+		flags: FinegrainedBuf<u64>,
+		push_seq: DevBuf<u32>,
+		recv_seq: DevBuf<u32>,
+		arrival: DevBuf<u32>,
+		row_hash: DevBuf<u32>,
+		err: DevBuf<i32>,
+		peer_scratch: [*mut u64; 2],
+		peer_flags: [*mut u64; 2],
+	}
+
+	let mut ranks = Vec::with_capacity(tp);
+	for &dev in devs {
+		set_device(dev);
+		let s = stream_create();
+		let w = WireRank {
+			dev,
+			s,
+			own: DevBuf::zeroed(MAX_B * MAX_H, s),
+			hidden: DevBuf::zeroed(4 * MAX_B * MAX_H, s),
+			inj: DevBuf::zeroed(MAX_B * 4, s),
+			scratch: FinegrainedBuf::zeroed(2 * tp * MAX_B * (MAX_H / 4), s),
+			flags: FinegrainedBuf::zeroed(2 * tp * MAX_B, s),
+			push_seq: DevBuf::zeroed(1, s),
+			recv_seq: DevBuf::zeroed(MAX_B, s),
+			arrival: DevBuf::zeroed(1, s),
+			row_hash: DevBuf::zeroed(2 * MAX_B, s),
+			err: DevBuf::zeroed(1, s),
+			peer_scratch: [ptr::null_mut(); 2],
+			peer_flags: [ptr::null_mut(); 2],
+		};
+		sync(s);
+		ranks.push(w);
+	}
+
+	let scr_ptrs: Vec<*mut u64> = ranks.iter().map(|w| w.scratch.ptr()).collect();
+	let flg_ptrs: Vec<*mut u64> = ranks.iter().map(|w| w.flags.ptr()).collect();
+	for (i, w) in ranks.iter_mut().enumerate() {
+		let mut slot = 0;
+		for peer in 0..tp {
+			if peer != i {
+				w.peer_scratch[slot] = scr_ptrs[peer];
+				w.peer_flags[slot] = flg_ptrs[peer];
+				slot += 1;
+			}
+		}
+	}
+
+	let shapes: [(usize, usize, i32); 4] = [(1, 2048, 0), (8, 2048, 1), (16, 2560, 0), (2, 2560, 1)];
+
+	for iter in 0..12usize {
+		let (b, h, inject) = shapes[iter % shapes.len()];
+		let n = b * h;
+		let out_len = if inject == 1 { 4 * n } else { n };
+
+		// One iteration is one forward: the engine rebases both seq counters at the start of
+		// every bf16 forward (a push carries one seq for all its rows, so a forward that used
+		// fewer rows leaves the unused rows' recv counters stale), and keeps B fixed inside it.
+		// The wire and flags are cleared too, so a receiver can never accept the previous
+		// iteration's flag -- with one launch per iteration every seq would be 1.
+		for w in &ranks {
+			set_device(w.dev);
+			w.flags.zero(w.s);
+			w.scratch.zero(w.s);
+			w.push_seq.zero(w.s);
+			w.recv_seq.zero(w.s);
+			w.arrival.zero(w.s);
+			w.row_hash.zero(w.s);
+			sync(w.s);
+		}
+		let host_own: Vec<Vec<f32>> =
+			(0..tp).map(|rank| (0..n).map(|idx| bf16_wire_pattern(rank, iter, idx)).collect()).collect();
+		let host_h4: Vec<f32> = (0..out_len).map(|idx| test_pattern(9, iter, idx)).collect();
+		let host_inj: Vec<f32> = (0..b * 4).map(|idx| -0.75 + 0.35 * (idx % 7) as f32).collect();
+
+		for (i, w) in ranks.iter().enumerate() {
+			set_device(w.dev);
+			// SAFETY: host slices stay alive until `sync(w.s)` below.
+			unsafe {
+				w.own.upload(&host_own[i], w.s);
+				w.hidden.upload(&host_h4, w.s);
+				w.inj.upload(&host_inj, w.s);
+			}
+			sync(w.s);
+		}
+
+		for (i, w) in ranks.iter().enumerate() {
+			set_device(w.dev);
+			// SAFETY: peer BAR1 scratch/flag pointers are valid for `ranks`' lifetime and
+			// `enable_peer_mesh` verified peer access across `devs`.
+			unsafe {
+				fk_p2p_push_bf16(
+					w.s,
+					w.own.ptr(),
+					ptr::null(),
+					0,
+					w.push_seq.ptr(),
+					w.arrival.ptr(),
+					w.row_hash.ptr(),
+					w.peer_scratch[0],
+					w.peer_flags[0],
+					w.peer_scratch[1],
+					w.peer_flags[1],
+					h as i32,
+					b as i32,
+					i as i32,
+					tp as i32,
+				);
+			}
+		}
+		for (i, w) in ranks.iter().enumerate() {
+			set_device(w.dev);
+			// SAFETY: as above, and `w`'s own buffers outlive `sync(w.s)` below.
+			unsafe {
+				fk_p2p_recv_bf16(
+					w.s,
+					w.own.ptr(),
+					w.hidden.ptr(),
+					if inject == 1 { w.inj.ptr() } else { ptr::null() },
+					w.scratch.ptr(),
+					w.flags.ptr(),
+					w.recv_seq.ptr(),
+					h as i32,
+					b as i32,
+					i as i32,
+					tp as i32,
+					inject,
+					P2P_DEFAULT_SPIN,
+					w.err.ptr(),
+				);
+			}
+		}
+
+		let mut rank_results: Vec<Vec<u32>> = Vec::with_capacity(tp);
+		for w in &ranks {
+			set_device(w.dev);
+			let mut err = [0i32; 1];
+			let mut buf = vec![0.0f32; out_len];
+			// SAFETY: `err` and `buf` stay alive until `sync(w.s)`.
+			unsafe {
+				w.err.download(&mut err, w.s);
+				w.hidden.download(&mut buf, w.s);
+			}
+			sync(w.s);
+			assert_eq!(err[0], 0, "TP={tp} iter={iter} dev={} reported P2P error", w.dev);
+			rank_results.push(buf.into_iter().map(f32::to_bits).collect());
+		}
+
+		for rank in 1..tp {
+			assert_eq!(
+				rank_results[rank], rank_results[0],
+				"TP={tp} iter={iter} inject={inject}: rank {rank} diverged from rank 0"
+			);
+		}
+
+		let mut expected = vec![0.0f32; out_len];
+		for row in 0..b {
+			for d in 0..h {
+				let idx = row * h + d;
+				let mut sum = bf16_roundtrip(host_own[0][idx]);
+				for own in &host_own[1..] {
+					sum += bf16_roundtrip(own[idx]);
+				}
+				if inject == 1 {
+					for s in 0..4 {
+						let w = 2.0f32 / (1.0f32 + (-host_inj[row * 4 + s]).exp());
+						let at = row * 4 * h + s * h + d;
+						expected[at] = host_h4[at] + sum * w;
+					}
+				} else {
+					expected[idx] = host_h4[idx] + sum;
+				}
+			}
+		}
+
+		for (idx, (&got_bits, &exp)) in rank_results[0].iter().zip(expected.iter()).enumerate() {
+			let got = f32::from_bits(got_bits);
+			if inject == 1 {
+				// The inject write is `cur += sum * w`, which the compiler contracts into an FMA;
+				// the host expression rounds the product first. Rank agreement is exact (asserted
+				// above), the host value is the uncontracted reference.
+				let tol = 1e-5 * exp.abs().max(1.0);
+				assert!((got - exp).abs() <= tol, "TP={tp} iter={iter} inject idx={idx}: got {got}, exp {exp}");
+			} else {
+				assert_eq!(
+					rank_results[0][idx],
+					exp.to_bits(),
+					"TP={tp} iter={iter} idx={idx}: bf16 wire sum bit mismatch (got {got}, exp {exp})"
+				);
+			}
+		}
+	}
+
+	for w in &ranks {
+		set_device(w.dev);
+		let mut err = [0i32; 1];
+		// SAFETY: `err` remains live until `sync(w.s)`.
+		unsafe { w.err.download(&mut err, w.s) };
+		sync(w.s);
+		assert_eq!(err[0], 0, "TP={tp} final err flag non-zero on dev={}", w.dev);
+	}
+
+	let streams: Vec<(usize, Stream)> = ranks.iter().map(|w| (w.dev, w.s)).collect();
+	drop(ranks);
+	for (dev, s) in streams {
+		set_device(dev);
+		// SAFETY: all rank streams were synced above and `ranks` buffers are already dropped.
+		unsafe { stream_destroy(s) };
+	}
+}
+
+#[test]
+fn p2p_bf16_push_recv_tp2_tp3_bit_exact() {
+	let n_dev = init();
+	if n_dev < 2 {
+		return;
+	}
+	verify_p2p_bf16_tp(&[0, 1]);
+	if n_dev >= 3 {
+		verify_p2p_bf16_tp(&[0, 1, 2]);
+	}
+}
