@@ -9,20 +9,22 @@ FITQ-native Rust + HIP inference engine for hybrid Qwen models (**Qwen4-35B-A3B*
 - **GPU Sampling & RDNA4 ISA Gate:** `fk_sample_topk_shard` computes per-shard top-`K` (`K<=256`) and exact softmax stats on GPU (`<=2 KB/row` DtoH vs `1 MB/row` FP32 logits) with exact CPU parity. `build.rs` compiles `kernels/fitq.cpp` with `--save-temps` and fails the build on any hot-kernel scratch spill or `>96` VGPR regression (`LEET_ISA_REPORT=1` prints the VGPR/wave table).
 - **Tokenizers & chat protocols:** Qwen4 (`tiktoken.model` BPE + segment chat) and Qwen3.8 (`tokenizer.json` BPE/NFC + ChatML).
 - **QSA sparse attention:** QSA layers attend a fixed `indexer_budget = 2048` tokens (512 groups of `indexer_compress_ratio = 4`, both from `config.json`). Group keys are the 4-token mean, zero-centred RMSNormed and RoPE'd at the group start; each query scores complete groups as `Σ_h relu(q_h · kc_g) / √128`, keeps the top 512 (lower group id wins ties) plus the ≤3 tail tokens of the incomplete group, and runs 8-way split-K online softmax over only those groups (`fk_qsa_attn_sparse` + `fk_qsa_attn_merge`). Below the budget (`pos + b ≤ 2048`) the dense path attends every token. The indexer is replicated across ranks, so selection costs no communication.
-- **Speculative Decoding:** 5-layer parallel block drafter (`Qwen4-35B-A3B-DFlash2-FITQ-t6/drafter.fitq`, 469 MB on GPU 0, `0.18s` load, block size 8 = 1 anchor + 7 drafts) sharing the TP=2 `lm_head` with rollback-safe PLE/GDN/QSA state snapshots and GPU-grouped MoE verification.
+- **Speculative Decoding:** 5-layer parallel block drafter (`Qwen4-35B-A3B-DFlash2-FITQ-t6/drafter.fitq`, 469 MB, TP=1/2 sharded across both ranks with on-card BAR1 P2P top-16 merge, block size 8 = 1 anchor + 7 drafts) sharing the TP=2 `lm_head` with rollback-safe PLE/GDN/QSA state snapshots and GPU-grouped MoE verification.
 - **Minimal dependencies:** only `serde_json`, `unicode-general-category`, and `unicode-normalization` in `Cargo.toml`; single HIP kernel file `kernels/fitq.cpp`.
 
 ## Measured Performance (2× R9700, `--release`, `TP=2`)
 
 | Model / Workload | Metric | Result |
 |---|---|---|
-| `Qwen4-35B-A3B` single-token decode (`B=1`, HIP graph) | latency / throughput | `9.54 ms/step` (**104.8 tok/s**) |
-| `Qwen4-35B-A3B` verify step (`B=8` / `N=16`, HIP graph) | latency / ceiling | `16.37 ms` (**488.8 tok/s** ceiling) / `24.40 ms` |
+| `Qwen4-35B-A3B` single-token decode (`B=1`, HIP graph) | latency / throughput | `~8.4 ms/step` (**~119 tok/s**) |
+| `Qwen4-35B-A3B` verify step (`B=8`, HIP graph) | latency / ceiling | `13.41 ms` (**~597 tok/s** ceiling) |
 | `Qwen4-35B-A3B` 2048-token prefill (`B=256`, WMMA + WY GDN + FlashAttn + FP16 SDMA) | latency / throughput | `505.5 ms` (**4,052 tok/s**) |
-| `Qwen4-35B-A3B` fixed-prompt greedy DFlash2 (`bench --greedy`, 128 tok, `--no-think`) | throughput (`tok/step`) | **192.0 tok/s** (`20.04 ms/step`, `3.85 tok/step`, 128/128 exact) |
-| `Qwen4-35B-A3B` DFlash2 lossless greedy — Math reasoning (256 tok, thinking on) | throughput (`tok/step`) | **277.0 tok/s** (`7.29 tok/step`) |
+| `Qwen4-35B-A3B` fixed-prompt greedy DFlash2 (`bench --greedy`, 128 tok, `--no-think`) | throughput (`tok/step`) | **~277 tok/s** (`~13.9 ms/step`, `3.85 tok/step`, 128/128 exact) |
+| `Qwen4-35B-A3B` DFlash2 lossless greedy — Math reasoning (256 tok, thinking on) | throughput (`tok/step`) | `7.29 tok/step` (tok/s not re-measured post-Phase-B) |
 | `Qwen3.8-27B` single-token decode (`B=1`, `plain8`, HIP graph) | latency / throughput | `27.48 ms/step` (**36.4 tok/s**) |
 | `Qwen3.8-27B` 2048-token prefill (`B=256`, WMMA + FlashAttn + FP16 SDMA) | latency / throughput | `1,188 ms` (**1,724 tok/s**) |
+
+Bench protocol numbers above. Served same-protocol comparison vs Saber (BetterBench `--quick`, temp 0.7, thinking off, TP=2, same checkpoint/drafter): decode **281 vs 440 tok/s** (update p50 15.5 vs 9.6 ms, tok/update parity), prefill **3.8k vs 15.6k tok/s** at 8k depth. See `HANDOFF.md` for the full tables and protocol caveats.
 
 ## Build
 
@@ -72,6 +74,8 @@ MODEL=/path/to/Qwen4-35B-A3B-FITQ
 - `POST /v1/responses` (OpenAI Responses API)
 - `POST /v1/messages`, `POST /v1/messages/count_tokens` (Anthropic Messages API)
 - `POST /v1/completions`, `POST /completion`, `POST /tokenize`, `POST /detokenize`, `POST /apply-template`
+
+Serving is single-slot (`n_slots = 1`); concurrent requests are not supported and currently panic in the verify block (`BAR1 P2P allreduce timed out`).
 
 ## Verification
 
