@@ -12,682 +12,625 @@ const BMAX: usize = 64;
 /// Argmax token produced for one forward row.
 #[derive(Clone, Copy, Debug)]
 pub struct RowOut {
-    pub token: u32,
+	pub token: u32,
 }
 
 /// Device top-K sampling width computed alongside argmax.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SampleTopK {
-    /// Greedy (`T == 0` / `top_k == 1`), logprobs, or `top_k > 256` (full-logit host fallback).
-    #[default]
-    None,
-    /// Bounded `1 < top_k <= 32` (`2 KB/rank` DtoH, 4-pass shard merge).
-    Top32,
-    /// `top_k > 32` or `top_k == 0` (`top_p` / `min_p` bounded inside top-256).
-    Top256,
+	/// Greedy (`T == 0` / `top_k == 1`), logprobs, or `top_k > 256` (full-logit host fallback).
+	#[default]
+	None,
+	/// Bounded `1 < top_k <= 32` (`2 KB/rank` DtoH, 4-pass shard merge).
+	Top32,
+	/// `top_k > 32` or `top_k == 0` (`top_p` / `min_p` bounded inside top-256).
+	Top256,
 }
 
 impl SampleTopK {
-    pub fn for_job(sampling: &SampleParams, logprobs: Option<usize>) -> Self {
-        if sampling.greedy() || logprobs.is_some() || sampling.top_k > 256 {
-            Self::None
-        } else if sampling.top_k > 0 && sampling.top_k <= 32 {
-            Self::Top32
-        } else {
-            Self::Top256
-        }
-    }
+	pub fn for_job(sampling: &SampleParams, logprobs: Option<usize>) -> Self {
+		if sampling.greedy() || logprobs.is_some() || sampling.top_k > 256 {
+			Self::None
+		} else if sampling.top_k > 0 && sampling.top_k <= 32 {
+			Self::Top32
+		} else {
+			Self::Top256
+		}
+	}
 
-    pub fn k_req(self) -> usize {
-        match self {
-            Self::None => 0,
-            Self::Top32 => 32,
-            Self::Top256 => 256,
-        }
-    }
+	pub fn k_req(self) -> usize {
+		match self {
+			Self::None => 0,
+			Self::Top32 => 32,
+			Self::Top256 => 256,
+		}
+	}
 }
 
 /// What `ServeBackend::step` should commit and score for a token group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepMode {
-    /// Commit recurrent/KV state and skip final norm, `lm_head`, and argmax.
-    PrefillOnly,
-    /// Commit recurrent/KV state and score only the last token into logit row 0.
-    PrefillLast(SampleTopK),
-    /// Speculative verify without committing state; score every token into rows `0..tokens.len()`.
-    VerifyAll(SampleTopK),
-    /// Single-row decode that commits state in-kernel: no verify snapshots, no rollback pass.
-    DecodeOne(SampleTopK),
+	/// Commit recurrent/KV state and skip final norm, `lm_head`, and argmax.
+	PrefillOnly,
+	/// Commit recurrent/KV state and score only the last token into logit row 0.
+	PrefillLast(SampleTopK),
+	/// Speculative verify without committing state; score every token into rows `0..tokens.len()`.
+	VerifyAll(SampleTopK),
+	/// Single-row decode that commits state in-kernel: no verify snapshots, no rollback pass.
+	DecodeOne(SampleTopK),
 }
 
 /// Inference engine interface consumed by [`Driver`].
 pub trait ServeBackend {
-    fn reset(&mut self, slot: usize);
-    fn step(&mut self, groups: &[(usize, &[u32], StepMode)]) -> Vec<RowOut>;
-    fn draft(&mut self, lasts: &[(usize, u32)], n: usize) -> Vec<Vec<u32>>;
-    fn accept(&mut self, slot: usize, n: usize);
-    /// Announce the total token count of the prompt being prefilled so the backend can skip
-    /// drafter context work for tokens outside its sliding window. The driver passes the same
-    /// value before every prefill step of a job.
-    fn prefill_len(&mut self, _prompt_len: usize) {}
-    fn logits(&self, row: usize) -> Vec<f32>;
+	fn reset(&mut self, slot: usize);
+	fn step(&mut self, groups: &[(usize, &[u32], StepMode)]) -> Result<Vec<RowOut>, Error>;
+	fn draft(&mut self, lasts: &[(usize, u32)], n: usize) -> Result<Vec<Vec<u32>>, Error>;
+	fn accept(&mut self, slot: usize, n: usize);
+	/// Announce the total token count of the prompt being prefilled so the backend can skip
+	/// drafter context work for tokens outside its sliding window. The driver passes the same
+	/// value before every prefill step of a job.
+	fn prefill_len(&mut self, _prompt_len: usize) {}
+	fn logits(&self, row: usize) -> Vec<f32>;
 
-    /// Sample one token directly from `row`'s device logits without downloading the full
-    /// vocabulary. Returns `None` without consuming `rng` to fall back to `logits(row)`.
-    fn sample_row(&self, _row: usize, _params: &SampleParams, _rng: &mut Rng) -> Option<u32> {
-        None
-    }
+	/// Sample one token directly from `row`'s device logits without downloading the full
+	/// vocabulary. Returns `None` without consuming `rng` to fall back to `logits(row)`.
+	fn sample_row(&self, _row: usize, _params: &SampleParams, _rng: &mut Rng) -> Option<u32> {
+		None
+	}
 }
 
 #[derive(Default, Clone, Copy)]
 pub struct StepTiming {
-    pub steps: u64,
-    pub rows: u64,
-    pub draft_s: f64,
-    pub verify_s: f64,
+	pub steps: u64,
+	pub rows: u64,
+	pub draft_s: f64,
+	pub verify_s: f64,
 }
 
 impl StepTiming {
-    pub fn add(&mut self, rows: usize, draft_s: f64, verify_s: f64) {
-        self.steps += 1;
-        self.rows += rows as u64;
-        self.draft_s += draft_s;
-        self.verify_s += verify_s;
-    }
+	pub fn add(&mut self, rows: usize, draft_s: f64, verify_s: f64) {
+		self.steps += 1;
+		self.rows += rows as u64;
+		self.draft_s += draft_s;
+		self.verify_s += verify_s;
+	}
 
-    pub fn report(&self, drafted: usize, accepted: usize, tokens: usize, decode_s: f64) {
-        let s = self.steps.max(1) as f64;
-        eprintln!(
-            "[step] {:.0} steps  rows/step {:.2}  draft {:.0} us/step  verify {:.0} us/step  \
+	pub fn report(&self, drafted: usize, accepted: usize, tokens: usize, decode_s: f64) {
+		let s = self.steps.max(1) as f64;
+		eprintln!(
+			"[step] {:.0} steps  rows/step {:.2}  draft {:.0} us/step  verify {:.0} us/step  \
              accept {:.2}/{:.2} ({:.1}%)  tok/step {:.2}  {} tok in {:.0} ms = {:.1} tok/s",
-            s,
-            self.rows as f64 / s,
-            self.draft_s * 1e6 / s,
-            self.verify_s * 1e6 / s,
-            accepted as f64 / s,
-            drafted as f64 / s,
-            100.0 * accepted as f64 / drafted.max(1) as f64,
-            (accepted + self.steps as usize) as f64 / s,
-            tokens,
-            decode_s * 1e3,
-            tokens as f64 / decode_s.max(1e-9),
-        );
-    }
+			s,
+			self.rows as f64 / s,
+			self.draft_s * 1e6 / s,
+			self.verify_s * 1e6 / s,
+			accepted as f64 / s,
+			drafted as f64 / s,
+			100.0 * accepted as f64 / drafted.max(1) as f64,
+			(accepted + self.steps as usize) as f64 / s,
+			tokens,
+			decode_s * 1e3,
+			tokens as f64 / decode_s.max(1e-9),
+		);
+	}
 }
 
 pub struct Job {
-    pub prompt: Vec<u32>,
-    pub max_tokens: usize,
-    pub sampling: SampleParams,
-    pub stop: Vec<String>,
-    /// Report every generated token's log-probability with this many alternatives.
-    pub logprobs: Option<usize>,
-    pub tx: Sender<Event>,
+	pub prompt: Vec<u32>,
+	pub max_tokens: usize,
+	pub sampling: SampleParams,
+	pub stop: Vec<String>,
+	/// Report every generated token's log-probability with this many alternatives.
+	pub logprobs: Option<usize>,
+	pub tx: Sender<Event>,
 }
 
 pub enum Event {
-    Text(String),
-    /// Tokens behind text that is being sent, in generation order. Sent only when the job asked
-    /// for log-probabilities, always before the `Text` that carries those tokens' first bytes.
-    Logprobs(Vec<TokenLogprob>),
-    Done(Done),
-    Error(Error),
+	Text(String),
+	/// Tokens behind text that is being sent, in generation order. Sent only when the job asked
+	/// for log-probabilities, always before the `Text` that carries those tokens' first bytes.
+	Logprobs(Vec<TokenLogprob>),
+	Done(Done),
+	Error(Error),
 }
 
 pub struct Done {
-    pub finish_reason: &'static str,
-    pub prompt_tokens: usize,
-    pub cached_tokens: usize,
-    pub completion_tokens: usize,
-    pub prefill_s: f64,
-    pub decode_s: f64,
-    pub drafted: usize,
-    pub accepted: usize,
+	pub finish_reason: &'static str,
+	pub prompt_tokens: usize,
+	pub cached_tokens: usize,
+	pub completion_tokens: usize,
+	pub prefill_s: f64,
+	pub decode_s: f64,
+	pub drafted: usize,
+	pub accepted: usize,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
-    Invalid {
-        param: Option<&'static str>,
-        message: String,
-    },
-    Unsupported {
-        param: &'static str,
-        message: String,
-    },
-    PromptTooLong {
-        got: usize,
-        max: usize,
-    },
-    AtCapacity,
-    Stopped,
+	Invalid { param: Option<&'static str>, message: String },
+	Unsupported { param: &'static str, message: String },
+	PromptTooLong { got: usize, max: usize },
+	Device(String),
+	AtCapacity,
+	Stopped,
 }
 
 impl Error {
-    pub fn status(&self) -> u16 {
-        match self {
-            Error::Invalid { .. } | Error::Unsupported { .. } | Error::PromptTooLong { .. } => 400,
-            Error::AtCapacity | Error::Stopped => 503,
-        }
-    }
+	pub fn status(&self) -> u16 {
+		match self {
+			Error::Invalid { .. } | Error::Unsupported { .. } | Error::PromptTooLong { .. } => 400,
+			Error::Device(_) => 500,
+			Error::AtCapacity | Error::Stopped => 503,
+		}
+	}
 }
 
 impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Error::Invalid { message, .. } | Error::Unsupported { message, .. } => {
-                f.write_str(message)
-            }
-            Error::PromptTooLong { got, max } => {
-                write!(f, "prompt is {got} tokens, longer than the model's {max}")
-            }
-            Error::AtCapacity => f.write_str("engine is at capacity"),
-            Error::Stopped => f.write_str("engine stopped"),
-        }
-    }
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Error::Invalid { message, .. } | Error::Unsupported { message, .. } | Error::Device(message) => {
+				f.write_str(message)
+			}
+			Error::PromptTooLong { got, max } => {
+				write!(f, "prompt is {got} tokens, longer than the model's {max}")
+			}
+			Error::AtCapacity => f.write_str("engine is at capacity"),
+			Error::Stopped => f.write_str("engine stopped"),
+		}
+	}
 }
 
 impl std::error::Error for Error {}
 
 impl From<String> for Error {
-    fn from(message: String) -> Self {
-        Error::Invalid {
-            param: None,
-            message,
-        }
-    }
+	fn from(message: String) -> Self {
+		Error::Invalid { param: None, message }
+	}
 }
 
 struct Active {
-    job: Job,
-    /// Prompt tokens already in the engine.
-    fed: usize,
-    cached_tokens: usize,
-    /// Sampled but not yet run through the trunk.
-    last: Option<u32>,
-    n_gen: usize,
-    rng: Rng,
-    /// Bytes decoded but not yet sent (incomplete UTF-8, or held back for stop matching).
-    pending: Vec<u8>,
-    text: String,
-    sent: usize,
-    /// Log-probabilities not yet sent, each with the offset in `text` where its token starts:
-    /// a token is reported once its text starts going out, so a stop string can still drop it.
-    held_logprobs: Vec<(usize, TokenLogprob)>,
-    t0: Instant,
-    t_first: Option<Instant>,
-    drafted: usize,
-    accepted: usize,
-    timing: StepTiming,
+	job: Job,
+	/// Prompt tokens already in the engine.
+	fed: usize,
+	cached_tokens: usize,
+	/// Sampled but not yet run through the trunk.
+	last: Option<u32>,
+	n_gen: usize,
+	rng: Rng,
+	/// Bytes decoded but not yet sent (incomplete UTF-8, or held back for stop matching).
+	pending: Vec<u8>,
+	text: String,
+	sent: usize,
+	/// Log-probabilities not yet sent, each with the offset in `text` where its token starts:
+	/// a token is reported once its text starts going out, so a stop string can still drop it.
+	held_logprobs: Vec<(usize, TokenLogprob)>,
+	t0: Instant,
+	t_first: Option<Instant>,
+	drafted: usize,
+	accepted: usize,
+	timing: StepTiming,
 }
 
 #[derive(Default)]
 struct Slot {
-    /// Tokens whose effects are in the engine state for this slot.
-    cached: Vec<u32>,
-    active: Option<Active>,
+	/// Tokens whose effects are in the engine state for this slot.
+	cached: Vec<u32>,
+	active: Option<Active>,
 }
 
 /// Prefill rows per step while another slot is decoding.
 const SHARED_CHUNK: usize = 256;
 
 pub struct Config {
-    pub draft_n: usize,
-    pub ctx: usize,
-    /// Prefill rows per engine step.
-    pub chunk: usize,
+	pub draft_n: usize,
+	pub ctx: usize,
+	/// Prefill rows per engine step.
+	pub chunk: usize,
 }
 
 pub struct Driver<E: ServeBackend> {
-    eng: E,
-    tok: Tokenizer,
-    slots: Vec<Slot>,
-    cfg: Config,
-    stop_ids: Vec<u32>,
-    prefill_turn: bool,
+	eng: E,
+	tok: Tokenizer,
+	slots: Vec<Slot>,
+	cfg: Config,
+	stop_ids: Vec<u32>,
+	prefill_turn: bool,
 }
 
 impl<E: ServeBackend> Driver<E> {
-    pub fn new(eng: E, tok: Tokenizer, n_slots: usize, cfg: Config) -> Self {
-        let stop_ids = vec![tok.eos, tok.bos];
-        Self {
-            eng,
-            tok,
-            slots: (0..n_slots).map(|_| Slot::default()).collect(),
-            cfg,
-            stop_ids,
-            prefill_turn: false,
-        }
-    }
+	pub fn new(eng: E, tok: Tokenizer, n_slots: usize, cfg: Config) -> Self {
+		let stop_ids = vec![tok.eos, tok.bos];
+		Self {
+			eng,
+			tok,
+			slots: (0..n_slots).map(|_| Slot::default()).collect(),
+			cfg,
+			stop_ids,
+			prefill_turn: false,
+		}
+	}
 
-    pub fn run(mut self, rx: Receiver<Job>) {
-        let mut queue: Vec<Job> = Vec::new();
-        loop {
-            if queue.is_empty() && self.slots.iter().all(|s| s.active.is_none()) {
-                match rx.recv() {
-                    Ok(j) => queue.push(j),
-                    Err(_) => return,
-                }
-            }
-            loop {
-                match rx.try_recv() {
-                    Ok(j) => queue.push(j),
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => return,
-                }
-            }
-            while !queue.is_empty() && self.slots.iter().any(|s| s.active.is_none()) {
-                let job = queue.remove(0);
-                self.admit(job);
-            }
-            self.tick();
-        }
-    }
+	pub fn run(mut self, rx: Receiver<Job>) {
+		let mut queue: Vec<Job> = Vec::new();
+		loop {
+			if queue.is_empty() && self.slots.iter().all(|s| s.active.is_none()) {
+				match rx.recv() {
+					Ok(j) => queue.push(j),
+					Err(_) => return,
+				}
+			}
+			loop {
+				match rx.try_recv() {
+					Ok(j) => queue.push(j),
+					Err(TryRecvError::Empty) => break,
+					Err(TryRecvError::Disconnected) => return,
+				}
+			}
+			while !queue.is_empty() && self.slots.iter().any(|s| s.active.is_none()) {
+				let job = queue.remove(0);
+				self.admit(job);
+			}
+			if let Err(err) = self.tick() {
+				for job in queue {
+					let _ = job.tx.send(Event::Error(Error::Stopped));
+				}
+				self.fail_stop(err);
+				return;
+			}
+		}
+	}
 
-    /// Place a job on an idle slot, reusing the slot's state when it is a prefix of the prompt.
-    /// The KV pool is shared, so other idle slots give up their cached prefix if the prompt
-    /// would not fit otherwise.
-    fn admit(&mut self, job: Job) {
-        if job.max_tokens == 0 {
-            let _ = job.tx.send(Event::Done(Done {
-                finish_reason: "length",
-                prompt_tokens: job.prompt.len(),
-                cached_tokens: 0,
-                completion_tokens: 0,
-                prefill_s: 0.0,
-                decode_s: 0.0,
-                drafted: 0,
-                accepted: 0,
-            }));
-            return;
-        }
-        if job.prompt.is_empty() {
-            let _ = job.tx.send(Event::Error(Error::Invalid {
-                param: None,
-                message: "prompt is empty".into(),
-            }));
-            return;
-        }
-        if job.prompt.len() + 1 > self.cfg.ctx {
-            let _ = job.tx.send(Event::Error(Error::PromptTooLong {
-                got: job.prompt.len(),
-                max: self.cfg.ctx.saturating_sub(1),
-            }));
-            return;
-        }
-        let reusable =
-            |s: &Slot| s.cached.len() < job.prompt.len() && job.prompt.starts_with(&s.cached);
-        let idle = || {
-            self.slots
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| s.active.is_none())
-        };
-        // Longest reusable prefix first; otherwise evict the idle slot holding the least.
-        let pick = idle()
-            .filter(|(_, s)| reusable(s))
-            .max_by_key(|(_, s)| s.cached.len())
-            .or_else(|| idle().min_by_key(|(_, s)| s.cached.len()));
-        let (i, slot) = pick.expect("admit called without an idle slot");
-        let keep = if reusable(slot) { slot.cached.len() } else { 0 };
-        if keep == 0 {
-            self.eng.reset(i);
-            self.slots[i].cached.clear();
-        }
-        // The prompt (beyond what the slot already holds) and one generated row must fit.
-        let need = job.prompt.len() - keep + 1;
-        if self.make_room(need, Some(i)) < need {
-            let _ = job.tx.send(Event::Error(Error::AtCapacity));
-            return;
-        }
-        let rng = Rng::new(job.sampling.seed);
-        self.slots[i].active = Some(Active {
-            job,
-            fed: keep,
-            cached_tokens: keep,
-            last: None,
-            n_gen: 0,
-            rng,
-            pending: Vec::new(),
-            text: String::new(),
-            sent: 0,
-            held_logprobs: Vec::new(),
-            t0: Instant::now(),
-            t_first: None,
-            drafted: 0,
-            accepted: 0,
-            timing: StepTiming::default(),
-        });
-    }
+	/// The device failed mid-step: every active job gets the fault, and the driver stops.
+	/// Later requests find the job channel disconnected and get 503.
+	fn fail_stop(&mut self, err: Error) {
+		for slot in &mut self.slots {
+			if let Some(a) = slot.active.take() {
+				let _ = a.job.tx.send(Event::Error(err.clone()));
+			}
+		}
+	}
 
-    /// One engine step: a prefill chunk for one slot, or a decode step for all decoding slots.
-    fn tick(&mut self) {
-        let prefilling: Vec<usize> = (0..self.slots.len())
-            .filter(|&i| {
-                self.slots[i]
-                    .active
-                    .as_ref()
-                    .is_some_and(|a| a.last.is_none())
-            })
-            .collect();
-        let decoding: Vec<usize> = (0..self.slots.len())
-            .filter(|&i| {
-                self.slots[i]
-                    .active
-                    .as_ref()
-                    .is_some_and(|a| a.last.is_some())
-            })
-            .collect();
-        // Alternate so a long prefill cannot starve the other slot's decode.
-        let do_prefill = !prefilling.is_empty() && (decoding.is_empty() || self.prefill_turn);
-        self.prefill_turn = !self.prefill_turn;
-        if do_prefill {
-            // Beside a decoding slot, prefill in short steps: each one stalls the decoder.
-            self.prefill(
-                prefilling[0],
-                if decoding.is_empty() {
-                    self.cfg.chunk
-                } else {
-                    self.cfg.chunk.min(SHARED_CHUNK)
-                },
-            );
-        } else if !decoding.is_empty() {
-            self.decode(&decoding);
-        }
-    }
+	/// Place a job on an idle slot, reusing the slot's state when it is a prefix of the prompt.
+	/// The KV pool is shared, so other idle slots give up their cached prefix if the prompt
+	/// would not fit otherwise.
+	fn admit(&mut self, job: Job) {
+		if job.max_tokens == 0 {
+			let _ = job.tx.send(Event::Done(Done {
+				finish_reason: "length",
+				prompt_tokens: job.prompt.len(),
+				cached_tokens: 0,
+				completion_tokens: 0,
+				prefill_s: 0.0,
+				decode_s: 0.0,
+				drafted: 0,
+				accepted: 0,
+			}));
+			return;
+		}
+		if job.prompt.is_empty() {
+			let _ =
+				job.tx.send(Event::Error(Error::Invalid { param: None, message: "prompt is empty".into() }));
+			return;
+		}
+		if job.prompt.len() + 1 > self.cfg.ctx {
+			let _ = job.tx.send(Event::Error(Error::PromptTooLong {
+				got: job.prompt.len(),
+				max: self.cfg.ctx.saturating_sub(1),
+			}));
+			return;
+		}
+		let reusable = |s: &Slot| s.cached.len() < job.prompt.len() && job.prompt.starts_with(&s.cached);
+		let idle = || self.slots.iter().enumerate().filter(|(_, s)| s.active.is_none());
+		// Longest reusable prefix first; otherwise evict the idle slot holding the least.
+		let pick = idle()
+			.filter(|(_, s)| reusable(s))
+			.max_by_key(|(_, s)| s.cached.len())
+			.or_else(|| idle().min_by_key(|(_, s)| s.cached.len()));
+		let (i, slot) = pick.expect("admit called without an idle slot");
+		let keep = if reusable(slot) { slot.cached.len() } else { 0 };
+		if keep == 0 {
+			self.eng.reset(i);
+			self.slots[i].cached.clear();
+		}
+		// The prompt (beyond what the slot already holds) and one generated row must fit.
+		let need = job.prompt.len() - keep + 1;
+		if self.make_room(need, Some(i)) < need {
+			let _ = job.tx.send(Event::Error(Error::AtCapacity));
+			return;
+		}
+		let rng = Rng::new(job.sampling.seed);
+		self.slots[i].active = Some(Active {
+			job,
+			fed: keep,
+			cached_tokens: keep,
+			last: None,
+			n_gen: 0,
+			rng,
+			pending: Vec::new(),
+			text: String::new(),
+			sent: 0,
+			held_logprobs: Vec::new(),
+			t0: Instant::now(),
+			t_first: None,
+			drafted: 0,
+			accepted: 0,
+			timing: StepTiming::default(),
+		});
+	}
 
-    fn prefill(&mut self, i: usize, max_rows: usize) {
-        let a = self.slots[i].active.as_ref().unwrap();
-        let want = max_rows.min(a.job.prompt.len() - a.fed);
-        let room = self.make_room(want, None);
-        if room == 0 {
-            return self.finish(i, "length");
-        }
-        let a = self.slots[i].active.as_ref().unwrap();
-        let chunk: Vec<u32> = a.job.prompt[a.fed..a.fed + want.min(room)].to_vec();
-        let is_final = a.fed + chunk.len() == a.job.prompt.len();
-        let mode = if is_final {
-            StepMode::PrefillLast(SampleTopK::for_job(&a.job.sampling, a.job.logprobs))
-        } else {
-            StepMode::PrefillOnly
-        };
-        self.eng.prefill_len(a.job.prompt.len());
-        let out = self.eng.step(&[(i, &chunk, mode)]);
-        let slot = &mut self.slots[i];
-        slot.cached.extend(&chunk);
-        let a = slot.active.as_mut().unwrap();
-        a.fed += chunk.len();
-        if is_final {
-            assert!(
-                !out.is_empty(),
-                "PrefillLast must return at least one scored row"
-            );
-            let row = out.len() - 1;
-            let (tok, logprob) = choose(&self.eng, &out[row], row, &a.job, &mut a.rng);
-            a.t_first = Some(Instant::now());
-            self.emit(i, &[tok], logprob.into_iter().collect(), 0);
-        }
-    }
+	/// One engine step: a prefill chunk for one slot, or a decode step for all decoding slots.
+	fn tick(&mut self) -> Result<(), Error> {
+		let prefilling: Vec<usize> = (0..self.slots.len())
+			.filter(|&i| self.slots[i].active.as_ref().is_some_and(|a| a.last.is_none()))
+			.collect();
+		let decoding: Vec<usize> = (0..self.slots.len())
+			.filter(|&i| self.slots[i].active.as_ref().is_some_and(|a| a.last.is_some()))
+			.collect();
+		// Alternate so a long prefill cannot starve the other slot's decode.
+		let do_prefill = !prefilling.is_empty() && (decoding.is_empty() || self.prefill_turn);
+		self.prefill_turn = !self.prefill_turn;
+		if do_prefill {
+			// Beside a decoding slot, prefill in short steps: each one stalls the decoder.
+			self.prefill(
+				prefilling[0],
+				if decoding.is_empty() { self.cfg.chunk } else { self.cfg.chunk.min(SHARED_CHUNK) },
+			)?;
+		} else if !decoding.is_empty() {
+			self.decode(&decoding)?;
+		}
+		Ok(())
+	}
 
-    fn decode(&mut self, slots: &[usize]) {
-        // Every row of the step takes a KV slot, accepted or not. Short of room, draft less;
-        // with no room for even one row each, the pool is full and the requests end.
-        let n_draft = self.cfg.draft_n.min(BMAX / slots.len() - 1);
-        let room = self.make_room(slots.len() * (1 + n_draft), None);
-        if room < slots.len() {
-            for &i in slots {
-                self.finish(i, "length");
-            }
-            return;
-        }
-        let n_draft = n_draft.min(room / slots.len() - 1);
-        let sample_topk = slots
-            .iter()
-            .map(|&i| {
-                let job = &self.slots[i].active.as_ref().unwrap().job;
-                SampleTopK::for_job(&job.sampling, job.logprobs)
-            })
-            .max_by_key(|s| s.k_req())
-            .unwrap_or(SampleTopK::None);
-        let mode = if n_draft == 0 {
-            StepMode::DecodeOne(sample_topk)
-        } else {
-            StepMode::VerifyAll(sample_topk)
-        };
-        let lasts: Vec<(usize, u32)> = slots
-            .iter()
-            .map(|&i| (i, self.slots[i].active.as_ref().unwrap().last.unwrap()))
-            .collect();
-        let td = Instant::now();
-        let drafts = if n_draft > 0 {
-            self.eng.draft(&lasts, n_draft)
-        } else {
-            vec![Vec::new(); slots.len()]
-        };
-        let draft_s = td.elapsed().as_secs_f64();
-        let rows: Vec<Vec<u32>> = lasts
-            .iter()
-            .zip(&drafts)
-            .map(|(&(_, last), d)| std::iter::once(last).chain(d.iter().copied()).collect())
-            .collect();
-        let groups: Vec<(usize, &[u32], StepMode)> = slots
-            .iter()
-            .zip(&rows)
-            .map(|(&i, r)| (i, r.as_slice(), mode))
-            .collect();
-        let tv = Instant::now();
-        let out = self.eng.step(&groups);
-        let verify_s = tv.elapsed().as_secs_f64();
+	fn prefill(&mut self, i: usize, max_rows: usize) -> Result<(), Error> {
+		let a = self.slots[i].active.as_ref().unwrap();
+		let want = max_rows.min(a.job.prompt.len() - a.fed);
+		let room = self.make_room(want, None);
+		if room == 0 {
+			self.finish(i, "length");
+			return Ok(());
+		}
+		let a = self.slots[i].active.as_ref().unwrap();
+		let chunk: Vec<u32> = a.job.prompt[a.fed..a.fed + want.min(room)].to_vec();
+		let is_final = a.fed + chunk.len() == a.job.prompt.len();
+		let mode = if is_final {
+			StepMode::PrefillLast(SampleTopK::for_job(&a.job.sampling, a.job.logprobs))
+		} else {
+			StepMode::PrefillOnly
+		};
+		self.eng.prefill_len(a.job.prompt.len());
+		let out = self.eng.step(&[(i, &chunk, mode)])?;
+		let slot = &mut self.slots[i];
+		slot.cached.extend(&chunk);
+		let a = slot.active.as_mut().unwrap();
+		a.fed += chunk.len();
+		if is_final {
+			assert!(!out.is_empty(), "PrefillLast must return at least one scored row");
+			let row = out.len() - 1;
+			let (tok, logprob) = choose(&self.eng, &out[row], row, &a.job, &mut a.rng);
+			a.t_first = Some(Instant::now());
+			self.emit(i, &[tok], logprob.into_iter().collect(), 0);
+		}
+		Ok(())
+	}
 
-        let mut row0 = 0;
-        for ((&i, r), d) in slots.iter().zip(&rows).zip(&drafts) {
-            let a = self.slots[i].active.as_mut().unwrap();
-            a.timing.add(r.len(), draft_s, verify_s);
-            // Row j's target token is the model's own choice given the accepted prefix; a draft
-            // survives only if it equals that choice, so the output never depends on the drafter.
-            let mut toks = Vec::new();
-            let mut logprobs = Vec::new();
-            for j in 0..r.len() {
-                let (t, logprob) = choose(&self.eng, &out[row0 + j], row0 + j, &a.job, &mut a.rng);
-                toks.push(t);
-                logprobs.extend(logprob);
-                if j >= d.len() || d[j] != t {
-                    break;
-                }
-            }
-            a.drafted += d.len();
-            let n = self.emit(i, &toks, logprobs, if n_draft == 0 { 0 } else { r.len() });
-            if n_draft == 0 {
-                // The single row committed inside the step; its input token still joins the cache.
-                self.slots[i].cached.push(r[0]);
-            }
-            if let Some(a) = self.slots[i].active.as_mut() {
-                a.accepted += n - 1;
-            }
-            row0 += r.len();
-        }
-    }
+	fn decode(&mut self, slots: &[usize]) -> Result<(), Error> {
+		// Every row of the step takes a KV slot, accepted or not. Short of room, draft less;
+		// with no room for even one row each, the pool is full and the requests end.
+		let n_draft = self.cfg.draft_n.min(BMAX / slots.len() - 1);
+		let room = self.make_room(slots.len() * (1 + n_draft), None);
+		if room < slots.len() {
+			for &i in slots {
+				self.finish(i, "length");
+			}
+			return Ok(());
+		}
+		let n_draft = n_draft.min(room / slots.len() - 1);
+		let sample_topk = slots
+			.iter()
+			.map(|&i| {
+				let job = &self.slots[i].active.as_ref().unwrap().job;
+				SampleTopK::for_job(&job.sampling, job.logprobs)
+			})
+			.max_by_key(|s| s.k_req())
+			.unwrap_or(SampleTopK::None);
+		let mode =
+			if n_draft == 0 { StepMode::DecodeOne(sample_topk) } else { StepMode::VerifyAll(sample_topk) };
+		let lasts: Vec<(usize, u32)> =
+			slots.iter().map(|&i| (i, self.slots[i].active.as_ref().unwrap().last.unwrap())).collect();
+		let td = Instant::now();
+		let drafts =
+			if n_draft > 0 { self.eng.draft(&lasts, n_draft)? } else { vec![Vec::new(); slots.len()] };
+		let draft_s = td.elapsed().as_secs_f64();
+		let rows: Vec<Vec<u32>> = lasts
+			.iter()
+			.zip(&drafts)
+			.map(|(&(_, last), d)| std::iter::once(last).chain(d.iter().copied()).collect())
+			.collect();
+		let groups: Vec<(usize, &[u32], StepMode)> =
+			slots.iter().zip(&rows).map(|(&i, r)| (i, r.as_slice(), mode)).collect();
+		let tv = Instant::now();
+		let out = self.eng.step(&groups)?;
+		let verify_s = tv.elapsed().as_secs_f64();
 
-    /// Take `toks` (targets of consecutive rows of the last step) as output for slot `i`: accept
-    /// their rows, stream the text, finish on a stop condition. `step_rows` is 0 after a commit
-    /// step. `logprobs` is empty or parallel to `toks`. Returns how many tokens were consumed.
-    fn emit(
-        &mut self,
-        i: usize,
-        toks: &[u32],
-        logprobs: Vec<TokenLogprob>,
-        step_rows: usize,
-    ) -> usize {
-        let slot = &mut self.slots[i];
-        let a = slot.active.as_mut().unwrap();
-        let prev_last = a.last;
-        let mut finish = None;
-        let mut used = 0;
-        let mut logprobs = logprobs.into_iter();
-        for &t in toks {
-            used += 1;
-            let logprob = logprobs.next();
-            if self.stop_ids.contains(&t) {
-                finish = Some("stop");
-                break;
-            }
-            a.n_gen += 1;
-            if let Some(logprob) = logprob {
-                a.held_logprobs
-                    .push((a.text.len() + a.pending.len(), logprob));
-            }
-            if self.tok.token_types.get(t as usize).copied() != Some(3) {
-                a.pending.extend_from_slice(self.tok.decode_id(t));
-            }
-            a.last = Some(t);
-            if a.n_gen >= a.job.max_tokens {
-                finish = Some("length");
-                break;
-            }
-        }
-        // The rows whose targets we consumed are now part of the sequence: their inputs were
-        // the previous last token followed by the tokens just taken (all but the newest).
-        if step_rows > 0 {
-            self.eng.accept(i, used);
-            slot.cached.push(prev_last.unwrap());
-            slot.cached.extend(&toks[..used - 1]);
-        }
-        // Move complete UTF-8 into the text buffer.
-        let valid = match std::str::from_utf8(&a.pending) {
-            Ok(s) => s.len(),
-            Err(e) => e.valid_up_to() + e.error_len().unwrap_or(0),
-        };
-        a.text
-            .push_str(&String::from_utf8_lossy(&a.pending[..valid]));
-        a.pending.drain(..valid);
+		let mut row0 = 0;
+		for ((&i, r), d) in slots.iter().zip(&rows).zip(&drafts) {
+			let a = self.slots[i].active.as_mut().unwrap();
+			a.timing.add(r.len(), draft_s, verify_s);
+			// Row j's target token is the model's own choice given the accepted prefix; a draft
+			// survives only if it equals that choice, so the output never depends on the drafter.
+			let mut toks = Vec::new();
+			let mut logprobs = Vec::new();
+			for j in 0..r.len() {
+				let (t, logprob) = choose(&self.eng, &out[row0 + j], row0 + j, &a.job, &mut a.rng);
+				toks.push(t);
+				logprobs.extend(logprob);
+				if j >= d.len() || d[j] != t {
+					break;
+				}
+			}
+			a.drafted += d.len();
+			let n = self.emit(i, &toks, logprobs, if n_draft == 0 { 0 } else { r.len() });
+			if n_draft == 0 {
+				// The single row committed inside the step; its input token still joins the cache.
+				self.slots[i].cached.push(r[0]);
+			}
+			if let Some(a) = self.slots[i].active.as_mut() {
+				a.accepted += n - 1;
+			}
+			row0 += r.len();
+		}
+		Ok(())
+	}
 
-        let mut ok = true;
-        // Unsent text always covers the last `hold` bytes, so a stop string can only start there.
-        let hold = a.job.stop.iter().map(|s| s.len()).max().unwrap_or(0);
-        if let Some(pos) = a
-            .job
-            .stop
-            .iter()
-            .filter_map(|s| a.text[a.sent..].find(s.as_str()))
-            .min()
-        {
-            a.text.truncate(a.sent + pos);
-            a.pending.clear();
-            // Tokens that begin inside the stop string were never part of the output.
-            let kept = a.text.len();
-            a.held_logprobs.retain(|&(start, _)| start < kept);
-            finish = Some("stop");
-        }
-        let mut upto = if finish.is_some() {
-            a.text.len()
-        } else {
-            a.text.len().saturating_sub(hold).max(a.sent)
-        };
-        while !a.text.is_char_boundary(upto) {
-            upto -= 1;
-        }
-        let due = a.held_logprobs.partition_point(|&(start, _)| start < upto);
-        if due > 0 {
-            let due = a.held_logprobs.drain(..due).map(|(_, l)| l).collect();
-            ok = a.job.tx.send(Event::Logprobs(due)).is_ok();
-        }
-        if upto > a.sent {
-            ok &= a
-                .job
-                .tx
-                .send(Event::Text(a.text[a.sent..upto].to_string()))
-                .is_ok();
-            a.sent = upto;
-        }
-        if finish.is_some() || !ok {
-            self.finish(i, finish.unwrap_or("abort"));
-        }
-        used
-    }
+	/// Take `toks` (targets of consecutive rows of the last step) as output for slot `i`: accept
+	/// their rows, stream the text, finish on a stop condition. `step_rows` is 0 after a commit
+	/// step. `logprobs` is empty or parallel to `toks`. Returns how many tokens were consumed.
+	fn emit(
+		&mut self, i: usize, toks: &[u32], logprobs: Vec<TokenLogprob>, step_rows: usize,
+	) -> usize {
+		let slot = &mut self.slots[i];
+		let a = slot.active.as_mut().unwrap();
+		let prev_last = a.last;
+		let mut finish = None;
+		let mut used = 0;
+		let mut logprobs = logprobs.into_iter();
+		for &t in toks {
+			used += 1;
+			let logprob = logprobs.next();
+			if self.stop_ids.contains(&t) {
+				finish = Some("stop");
+				break;
+			}
+			a.n_gen += 1;
+			if let Some(logprob) = logprob {
+				a.held_logprobs.push((a.text.len() + a.pending.len(), logprob));
+			}
+			if self.tok.token_types.get(t as usize).copied() != Some(3) {
+				a.pending.extend_from_slice(self.tok.decode_id(t));
+			}
+			a.last = Some(t);
+			if a.n_gen >= a.job.max_tokens {
+				finish = Some("length");
+				break;
+			}
+		}
+		// The rows whose targets we consumed are now part of the sequence: their inputs were
+		// the previous last token followed by the tokens just taken (all but the newest).
+		if step_rows > 0 {
+			self.eng.accept(i, used);
+			slot.cached.push(prev_last.unwrap());
+			slot.cached.extend(&toks[..used - 1]);
+		}
+		// Move complete UTF-8 into the text buffer.
+		let valid = match std::str::from_utf8(&a.pending) {
+			Ok(s) => s.len(),
+			Err(e) => e.valid_up_to() + e.error_len().unwrap_or(0),
+		};
+		a.text.push_str(&String::from_utf8_lossy(&a.pending[..valid]));
+		a.pending.drain(..valid);
 
-    /// End slot `i`'s request and report its totals. The slot keeps its cached state.
-    fn finish(&mut self, i: usize, reason: &'static str) {
-        let Some(mut a) = self.slots[i].active.take() else {
-            return;
-        };
-        if reason != "abort" {
-            a.text.push_str(&String::from_utf8_lossy(&a.pending));
-            if !a.held_logprobs.is_empty() {
-                let rest = a.held_logprobs.drain(..).map(|(_, l)| l).collect();
-                let _ = a.job.tx.send(Event::Logprobs(rest));
-            }
-            if a.sent < a.text.len() {
-                let _ = a.job.tx.send(Event::Text(a.text[a.sent..].to_owned()));
-            }
-        }
-        let t_first = a.t_first.unwrap_or_else(Instant::now);
-        let decode_s = t_first.elapsed().as_secs_f64();
-        if std::env::var_os("LEET_STEP_STATS").is_some() {
-            a.timing.report(a.drafted, a.accepted, a.n_gen, decode_s);
-        }
-        let _ = a.job.tx.send(Event::Done(Done {
-            finish_reason: reason,
-            prompt_tokens: a.job.prompt.len(),
-            cached_tokens: a.cached_tokens,
-            completion_tokens: a.n_gen,
-            prefill_s: (t_first - a.t0).as_secs_f64(),
-            decode_s,
-            drafted: a.drafted,
-            accepted: a.accepted,
-        }));
-    }
+		let mut ok = true;
+		// Unsent text always covers the last `hold` bytes, so a stop string can only start there.
+		let hold = a.job.stop.iter().map(|s| s.len()).max().unwrap_or(0);
+		if let Some(pos) = a.job.stop.iter().filter_map(|s| a.text[a.sent..].find(s.as_str())).min() {
+			a.text.truncate(a.sent + pos);
+			a.pending.clear();
+			// Tokens that begin inside the stop string were never part of the output.
+			let kept = a.text.len();
+			a.held_logprobs.retain(|&(start, _)| start < kept);
+			finish = Some("stop");
+		}
+		let mut upto =
+			if finish.is_some() { a.text.len() } else { a.text.len().saturating_sub(hold).max(a.sent) };
+		while !a.text.is_char_boundary(upto) {
+			upto -= 1;
+		}
+		let due = a.held_logprobs.partition_point(|&(start, _)| start < upto);
+		if due > 0 {
+			let due = a.held_logprobs.drain(..due).map(|(_, l)| l).collect();
+			ok = a.job.tx.send(Event::Logprobs(due)).is_ok();
+		}
+		if upto > a.sent {
+			ok &= a.job.tx.send(Event::Text(a.text[a.sent..upto].to_string())).is_ok();
+			a.sent = upto;
+		}
+		if finish.is_some() || !ok {
+			self.finish(i, finish.unwrap_or("abort"));
+		}
+		used
+	}
 
-    /// Free KV slots: the pool is one, shared by every sequence.
-    fn free(&self) -> usize {
-        self.cfg.ctx - self.slots.iter().map(|s| s.cached.len()).sum::<usize>()
-    }
+	/// End slot `i`'s request and report its totals. The slot keeps its cached state.
+	fn finish(&mut self, i: usize, reason: &'static str) {
+		let Some(mut a) = self.slots[i].active.take() else {
+			return;
+		};
+		if reason != "abort" {
+			a.text.push_str(&String::from_utf8_lossy(&a.pending));
+			if !a.held_logprobs.is_empty() {
+				let rest = a.held_logprobs.drain(..).map(|(_, l)| l).collect();
+				let _ = a.job.tx.send(Event::Logprobs(rest));
+			}
+			if a.sent < a.text.len() {
+				let _ = a.job.tx.send(Event::Text(a.text[a.sent..].to_owned()));
+			}
+		}
+		let t_first = a.t_first.unwrap_or_else(Instant::now);
+		let decode_s = t_first.elapsed().as_secs_f64();
+		if std::env::var_os("LEET_STEP_STATS").is_some() {
+			a.timing.report(a.drafted, a.accepted, a.n_gen, decode_s);
+		}
+		let _ = a.job.tx.send(Event::Done(Done {
+			finish_reason: reason,
+			prompt_tokens: a.job.prompt.len(),
+			cached_tokens: a.cached_tokens,
+			completion_tokens: a.n_gen,
+			prefill_s: (t_first - a.t0).as_secs_f64(),
+			decode_s,
+			drafted: a.drafted,
+			accepted: a.accepted,
+		}));
+	}
 
-    /// Try to have `rows` free KV slots by dropping the cached state of idle sequences
-    /// (largest first, never `keep`). Returns what is free afterwards.
-    fn make_room(&mut self, rows: usize, keep: Option<usize>) -> usize {
-        while self.free() < rows {
-            let idle = (0..self.slots.len()).filter(|&j| {
-                Some(j) != keep
-                    && self.slots[j].active.is_none()
-                    && !self.slots[j].cached.is_empty()
-            });
-            let Some(j) = idle.max_by_key(|&j| self.slots[j].cached.len()) else {
-                break;
-            };
-            self.eng.reset(j);
-            self.slots[j].cached.clear();
-        }
-        self.free()
-    }
+	/// Free KV slots: the pool is one, shared by every sequence.
+	fn free(&self) -> usize {
+		self.cfg.ctx - self.slots.iter().map(|s| s.cached.len()).sum::<usize>()
+	}
+
+	/// Try to have `rows` free KV slots by dropping the cached state of idle sequences
+	/// (largest first, never `keep`). Returns what is free afterwards.
+	fn make_room(&mut self, rows: usize, keep: Option<usize>) -> usize {
+		while self.free() < rows {
+			let idle = (0..self.slots.len()).filter(|&j| {
+				Some(j) != keep && self.slots[j].active.is_none() && !self.slots[j].cached.is_empty()
+			});
+			let Some(j) = idle.max_by_key(|&j| self.slots[j].cached.len()) else {
+				break;
+			};
+			self.eng.reset(j);
+			self.slots[j].cached.clear();
+		}
+		self.free()
+	}
 }
 
 /// The token for one scored row: the card's argmax under greedy sampling, a host draw otherwise.
 /// The row's logits come to the host only when sampling or log-probabilities need them.
 fn choose<E: ServeBackend>(
-    eng: &E,
-    out: &RowOut,
-    row: usize,
-    job: &Job,
-    rng: &mut Rng,
+	eng: &E, out: &RowOut, row: usize, job: &Job, rng: &mut Rng,
 ) -> (u32, Option<TokenLogprob>) {
-    let greedy = job.sampling.greedy();
-    if greedy && job.logprobs.is_none() {
-        return (out.token, None);
-    }
-    if !greedy
-        && job.logprobs.is_none()
-        && let Some(token) = eng.sample_row(row, &job.sampling, rng)
-    {
-        return (token, None);
-    }
-    let logits = eng.logits(row);
-    let token = if greedy {
-        out.token
-    } else {
-        sample(&logits, &job.sampling, rng)
-    };
-    let logprob = job
-        .logprobs
-        .map(|top_n| token_logprob(&logits, token, top_n));
-    (token, logprob)
+	let greedy = job.sampling.greedy();
+	if greedy && job.logprobs.is_none() {
+		return (out.token, None);
+	}
+	if !greedy
+		&& job.logprobs.is_none()
+		&& let Some(token) = eng.sample_row(row, &job.sampling, rng)
+	{
+		return (token, None);
+	}
+	let logits = eng.logits(row);
+	let token = if greedy { out.token } else { sample(&logits, &job.sampling, rng) };
+	let logprob = job.logprobs.map(|top_n| token_logprob(&logits, token, top_n));
+	(token, logprob)
 }
