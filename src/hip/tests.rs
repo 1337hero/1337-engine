@@ -569,7 +569,7 @@ fn unpinned_kernels_match_cpu_reference() {
         let dalog = DevBuf::from_slice(&alog_h, s);
         let ddtb = DevBuf::from_slice(&dtb_h, s);
         let dgnw = DevBuf::from_slice(&gnw_h, s);
-        let dstate = DevBuf::<f32>::zeroed(hv * 128 * 128, s);
+        let dstate = DevBuf::<u16>::zeroed(hv * 128 * 128, s);
         let gout_sig = DevBuf::<f32>::new(hv * 128);
         let gout_silu = DevBuf::<f32>::new(hv * 128);
         // SAFETY: all GDN buffers match hk=6, hv=18, B=1 on device 0; commit=0 leaves state zeroed.
@@ -577,6 +577,8 @@ fn unpinned_kernels_match_cpu_reference() {
             fk_gdn_step(
                 s,
                 dstate.ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
                 ptr::null_mut(),
                 dqkv.ptr(),
                 dz.ptr(),
@@ -598,6 +600,8 @@ fn unpinned_kernels_match_cpu_reference() {
             fk_gdn_step(
                 s,
                 dstate.ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
                 ptr::null_mut(),
                 dqkv.ptr(),
                 dz.ptr(),
@@ -947,6 +951,34 @@ fn gpu_plain8_tiled_m64_matches_m16_exact() {
     unsafe { stream_destroy(s) };
 }
 
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exp = (h >> 10) & 0x1f;
+    let frac = h & 0x3ff;
+    let v = if exp == 0 {
+        (frac as f32) / 1024.0 * 2f32.powi(-14)
+    } else if exp == 31 {
+        if frac == 0 { f32::INFINITY } else { f32::NAN }
+    } else {
+        (1.0 + (frac as f32) / 1024.0) * 2f32.powi(exp as i32 - 15)
+    };
+    sign * v
+}
+
+fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let frac = bits & 0x7fffff;
+    if exp <= 0 {
+        return sign;
+    }
+    if exp >= 31 {
+        return sign | 0x7c00;
+    }
+    sign | ((exp as u16) << 10) | ((frac >> 13) as u16)
+}
+
 #[test]
 #[ignore = "requires ROCm GPU"]
 fn gpu_gdn_chunked_matches_sequential_exact() {
@@ -980,8 +1012,9 @@ fn gpu_gdn_chunked_matches_sequential_exact() {
             let dt_bias = vec![0x3f00u16; hv]; // 0.5 in bf16
             let norm_w = vec![0x3f80u16; 128]; // 1.0 in bf16
 
-            let d_s_seq = DevBuf::from_slice(&state0, s);
-            let d_s_chk = DevBuf::from_slice(&state0, s);
+            let state0_h: Vec<u16> = state0.iter().map(|&v| f32_to_f16(v)).collect();
+            let d_s_seq = DevBuf::from_slice(&state0_h, s);
+            let d_s_chk = DevBuf::from_slice(&state0_h, s);
             let d_qkv = DevBuf::from_slice(&qkv, s);
             let d_z = DevBuf::from_slice(&z, s);
             let d_a = DevBuf::from_slice(&a_in, s);
@@ -999,6 +1032,8 @@ fn gpu_gdn_chunked_matches_sequential_exact() {
                     fk_gdn_step(
                         s,
                         d_s_seq.ptr(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
                         std::ptr::null_mut(),
                         d_qkv.ptr().add(t * conv_dim),
                         d_z.ptr().add(t * z_stride),
@@ -1023,6 +1058,8 @@ fn gpu_gdn_chunked_matches_sequential_exact() {
                     s,
                     d_s_chk.ptr(),
                     std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
                     d_qkv.ptr(),
                     d_z.ptr(),
                     d_a.ptr(),
@@ -1044,16 +1081,18 @@ fn gpu_gdn_chunked_matches_sequential_exact() {
 
             let mut o_seq = vec![0.0f32; b * hv * 128];
             let mut o_chk = vec![0.0f32; b * hv * 128];
-            let mut s_seq = vec![0.0f32; hv * 128 * 128];
-            let mut s_chk = vec![0.0f32; hv * 128 * 128];
+            let mut s_seq_h = vec![0u16; hv * 128 * 128];
+            let mut s_chk_h = vec![0u16; hv * 128 * 128];
             // SAFETY: host vecs remain live until `sync(s)`.
             unsafe {
                 d_o_seq.download(&mut o_seq, s);
                 d_o_chk.download(&mut o_chk, s);
-                d_s_seq.download(&mut s_seq, s);
-                d_s_chk.download(&mut s_chk, s);
+                d_s_seq.download(&mut s_seq_h, s);
+                d_s_chk.download(&mut s_chk_h, s);
             }
             sync(s);
+            let s_seq: Vec<f32> = s_seq_h.iter().map(|&h| f16_to_f32(h)).collect();
+            let s_chk: Vec<f32> = s_chk_h.iter().map(|&h| f16_to_f32(h)).collect();
 
             let max_o = o_seq
                 .iter()
@@ -1272,8 +1311,9 @@ fn gpu_gdn_wy_wmma_matches_sequential() {
             let dt_bias = vec![0x3f00u16; hv];
             let norm_w = vec![0x3f80u16; 128];
 
-            let d_s_seq = DevBuf::from_slice(&state0, s);
-            let d_s_wy = DevBuf::from_slice(&state0, s);
+            let state0_h: Vec<u16> = state0.iter().map(|&v| f32_to_f16(v)).collect();
+            let d_s_seq = DevBuf::from_slice(&state0_h, s);
+            let d_s_wy = DevBuf::from_slice(&state0_h, s);
             let d_qkv = DevBuf::from_slice(&qkv, s);
             let d_z = DevBuf::from_slice(&z, s);
             let d_a = DevBuf::from_slice(&a_in, s);
@@ -1295,6 +1335,8 @@ fn gpu_gdn_wy_wmma_matches_sequential() {
                     fk_gdn_step(
                         s,
                         d_s_seq.ptr(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
                         std::ptr::null_mut(),
                         d_qkv.ptr().add(t * conv_dim),
                         d_z.ptr().add(t * z_stride),
@@ -1343,15 +1385,17 @@ fn gpu_gdn_wy_wmma_matches_sequential() {
 
             let mut o_seq = vec![0.0f32; b * hv * 128];
             let mut o_wy = vec![0.0f32; b * hv * 128];
-            let mut s_seq = vec![0.0f32; hv * 128 * 128];
-            let mut s_wy = vec![0.0f32; hv * 128 * 128];
+            let mut s_seq_h = vec![0u16; hv * 128 * 128];
+            let mut s_wy_h = vec![0u16; hv * 128 * 128];
             unsafe {
                 d_o_seq.download(&mut o_seq, s);
                 d_o_wy.download(&mut o_wy, s);
-                d_s_seq.download(&mut s_seq, s);
-                d_s_wy.download(&mut s_wy, s);
+                d_s_seq.download(&mut s_seq_h, s);
+                d_s_wy.download(&mut s_wy_h, s);
             }
             sync(s);
+            let s_seq: Vec<f32> = s_seq_h.iter().map(|&h| f16_to_f32(h)).collect();
+            let s_wy: Vec<f32> = s_wy_h.iter().map(|&h| f16_to_f32(h)).collect();
 
             let cos = |a: &[f32], b: &[f32]| -> f64 {
                 let mut dot = 0.0f64;

@@ -41,6 +41,14 @@ pub(super) struct P2pRank {
     pub(super) seq_ctrs: DevBuf<u32>,
     pub(super) peer_scratch: [*mut f32; 2],
     pub(super) peer_flags: [*mut u64; 2],
+    pub(super) bf16_scratch: FinegrainedBuf<u64>,
+    pub(super) bf16_flags: FinegrainedBuf<u64>,
+    pub(super) bf16_push_seq: DevBuf<u32>,
+    pub(super) bf16_recv_seq: DevBuf<u32>,
+    pub(super) bf16_arrival: DevBuf<u32>,
+    pub(super) bf16_row_hash: DevBuf<u32>,
+    pub(super) peer_bf16_scratch: [*mut u64; 2],
+    pub(super) peer_bf16_flags: [*mut u64; 2],
 }
 
 pub(super) struct RankState {
@@ -48,16 +56,25 @@ pub(super) struct RankState {
     pub(super) s: Stream,
     pub(super) w: QwenRankWeights,
     pub(super) xs: i32,
+    pub(super) n_gdn_layers: usize,
+    pub(super) n_qsa_layers: usize,
+    pub(super) gdn_hk_local: usize,
+    pub(super) gdn_hv_local: usize,
+    pub(super) gdn_conv_dim: usize,
+    pub(super) gdn_state_elems: usize,
+    pub(super) idx_tail_elems: usize,
     pub(super) ple_conv_state: DevBuf<f32>,
-    pub(super) gdn_conv_states: Vec<DevBuf<f32>>,
-    pub(super) gdn_states: Vec<DevBuf<f32>>,
+    pub(super) gdn_conv_states: DevBuf<f32>,
+    pub(super) gdn_states: DevBuf<u16>,
     pub(super) qsa_kc: Vec<DevBuf<u16>>,
     pub(super) qsa_vc: Vec<DevBuf<u16>>,
     pub(super) idx_kc: Vec<DevBuf<u16>>,
-    pub(super) idx_k_tail: Vec<DevBuf<f32>>,
-    pub(super) verify_idx_tail_steps: Vec<DevBuf<f32>>,
+    pub(super) idx_k_tail: DevBuf<f32>,
+    pub(super) verify_idx_tail_steps: DevBuf<f32>,
     pub(super) tok_buf: DevBuf<i32>,
     pub(super) pos_buf: DevBuf<i32>,
+    pub(super) commit_meta_buf: DevBuf<i32>,
+    pub(super) host_commit_meta: Box<[i32; 2]>,
     pub(super) ple_row_ids: DevBuf<i64>,
     pub(super) h4: DevBuf<f32>,
     pub(super) hc_normed: DevBuf<f32>,
@@ -112,8 +129,10 @@ pub(super) struct RankState {
     pub(super) best: DevBuf<i32>,
     pub(super) err: DevBuf<i32>,
     pub(super) verify_ple_gvn: DevBuf<f32>,
-    pub(super) verify_gdn_qkv: Vec<DevBuf<f32>>,
-    pub(super) verify_gdn_states: Vec<DevBuf<f32>>,
+    pub(super) verify_gdn_conv_in: DevBuf<f32>,
+    pub(super) verify_gdn_k: DevBuf<f32>,
+    pub(super) verify_gdn_v: DevBuf<f32>,
+    pub(super) verify_gdn_db: DevBuf<f32>,
     pub(super) tap_buf: DevBuf<f32>,
     pub(super) top16_part_i: DevBuf<i32>,
     pub(super) top16_part_v: DevBuf<f32>,
@@ -141,6 +160,9 @@ impl Drop for QwenEngine {
     fn drop(&mut self) {
         self.sync_all();
         self.graphs.clear();
+        self.commit_graphs.clear();
+        self.draft_graphs.clear();
+        self.drafter = None;
         for r in &self.ranks {
             hip::set_device(r.dev);
             hip::event_destroy(r.sdma_own_ready);
@@ -154,6 +176,8 @@ impl Drop for QwenEngine {
 
 pub struct QwenEngine {
     pub(super) graphs: HashMap<GraphKey, Vec<CapturedGraph>>,
+    pub(super) commit_graphs: Vec<CapturedGraph>,
+    pub(super) draft_graphs: Vec<CapturedGraph>,
     pub(super) ranks: Vec<RankState>,
     pub(super) geom: QwenGeom,
     pub(super) ple_hasher: Option<PleHasher>,
@@ -257,15 +281,11 @@ impl QwenEngine {
         for (rank, (dev, s, w)) in loaded.into_iter().enumerate() {
             hip::set_device(dev);
             let plan = &plans[rank];
-            let mut gdn_conv_states = Vec::new();
-            let mut gdn_states = Vec::new();
-            let mut verify_gdn_qkv = Vec::new();
-            let mut verify_gdn_states = Vec::new();
+            let mut n_gdn_layers = 0usize;
+            let mut n_qsa_layers = 0usize;
             let mut qsa_kc = Vec::new();
             let mut qsa_vc = Vec::new();
             let mut idx_kc = Vec::new();
-            let mut idx_k_tail = Vec::new();
-            let mut verify_idx_tail_steps = Vec::new();
             let mut idx_sel = Vec::new();
             let mut idx_sel_n = Vec::new();
             for l in 0..geom.n_layers {
@@ -273,23 +293,31 @@ impl QwenEngine {
                     qsa_kc.push(DevBuf::zeroed(max_ctx * plan.hkv_local * geom.head_dim, s));
                     qsa_vc.push(DevBuf::zeroed(max_ctx * plan.hkv_local * geom.head_dim, s));
                     if has_idx {
+                        n_qsa_layers += 1;
                         idx_kc.push(DevBuf::zeroed(max_groups * idx_dim, s));
-                        idx_k_tail.push(DevBuf::zeroed(idx_group * idx_dim, s));
-                        verify_idx_tail_steps
-                            .push(DevBuf::new(VERIFY_MAX_BATCH * idx_group * idx_dim));
                         idx_sel.push(DevBuf::new(MAX_BATCH * IDX_SEL_STRIDE));
                         idx_sel_n.push(DevBuf::new(MAX_BATCH));
                     }
                 } else {
-                    let conv_dim = plan.gdn_conv_dim(&geom);
-                    let qkvz_dim = plan.gdn_qkvz_dim(&geom);
-                    let state_elems = plan.gdn_hv_local * geom.gdn_d * geom.gdn_d;
-                    gdn_conv_states.push(DevBuf::zeroed((geom.gdn_conv_k - 1) * conv_dim, s));
-                    gdn_states.push(DevBuf::zeroed(state_elems, s));
-                    verify_gdn_qkv.push(DevBuf::new(VERIFY_MAX_BATCH * qkvz_dim));
-                    verify_gdn_states.push(DevBuf::new(VERIFY_MAX_BATCH * state_elems));
+                    n_gdn_layers += 1;
                 }
             }
+            let gdn_conv_dim = plan.gdn_conv_dim(&geom);
+            let gdn_state_elems = plan.gdn_hv_local * geom.gdn_d * geom.gdn_d;
+            let idx_tail_elems = if has_idx { idx_group * idx_dim } else { 0 };
+            let gdn_conv_states =
+                DevBuf::zeroed(n_gdn_layers * (geom.gdn_conv_k - 1) * gdn_conv_dim, s);
+            let gdn_states = DevBuf::zeroed(n_gdn_layers * gdn_state_elems, s);
+            let verify_gdn_conv_in = DevBuf::new(n_gdn_layers * VERIFY_MAX_BATCH * gdn_conv_dim);
+            let verify_gdn_k =
+                DevBuf::new(n_gdn_layers * VERIFY_MAX_BATCH * plan.gdn_hk_local * geom.gdn_d);
+            let verify_gdn_v =
+                DevBuf::new(n_gdn_layers * VERIFY_MAX_BATCH * plan.gdn_hv_local * geom.gdn_d);
+            let verify_gdn_db =
+                DevBuf::new(n_gdn_layers * VERIFY_MAX_BATCH * 2 * plan.gdn_hv_local);
+            let idx_k_tail = DevBuf::zeroed(n_qsa_layers * idx_tail_elems, s);
+            let verify_idx_tail_steps =
+                DevBuf::new(n_qsa_layers * VERIFY_MAX_BATCH * idx_tail_elems);
             let moe_inter_local = if n_experts == 0 {
                 0
             } else if plan.moe_mode == MoeShardMode::OwnedExperts {
@@ -311,6 +339,13 @@ impl QwenEngine {
                 s,
                 w,
                 xs: xs as i32,
+                n_gdn_layers,
+                n_qsa_layers,
+                gdn_hk_local: plan.gdn_hk_local,
+                gdn_hv_local: plan.gdn_hv_local,
+                gdn_conv_dim,
+                gdn_state_elems,
+                idx_tail_elems,
                 ple_conv_state: DevBuf::zeroed(if has_ple { 9 * hc_dim } else { 0 }, s),
                 gdn_conv_states,
                 gdn_states,
@@ -321,6 +356,8 @@ impl QwenEngine {
                 verify_idx_tail_steps,
                 tok_buf: DevBuf::new(MAX_BATCH),
                 pos_buf: DevBuf::new(1),
+                commit_meta_buf: DevBuf::new(2),
+                host_commit_meta: Box::new([0, 0]),
                 ple_row_ids: DevBuf::new(MAX_BATCH * ple_heads),
                 h4: DevBuf::new(MAX_BATCH * hc_dim),
                 hc_normed: DevBuf::new(if has_hc { MAX_BATCH * hc_dim } else { 0 }),
@@ -380,6 +417,24 @@ impl QwenEngine {
                     seq_ctrs: DevBuf::zeroed(hip::P2P_MAX_BLOCKS, s),
                     peer_scratch: [ptr::null_mut(); 2],
                     peer_flags: [ptr::null_mut(); 2],
+                    bf16_scratch: FinegrainedBuf::zeroed(
+                        if tp > 1 {
+                            2 * tp * VERIFY_MAX_BATCH * (hidden / 4)
+                        } else {
+                            0
+                        },
+                        s,
+                    ),
+                    bf16_flags: FinegrainedBuf::zeroed(
+                        if tp > 1 { 2 * tp * VERIFY_MAX_BATCH } else { 0 },
+                        s,
+                    ),
+                    bf16_push_seq: DevBuf::zeroed(usize::from(tp > 1), s),
+                    bf16_recv_seq: DevBuf::zeroed(if tp > 1 { VERIFY_MAX_BATCH } else { 0 }, s),
+                    bf16_arrival: DevBuf::zeroed(usize::from(tp > 1), s),
+                    bf16_row_hash: DevBuf::zeroed(if tp > 1 { 2 * VERIFY_MAX_BATCH } else { 0 }, s),
+                    peer_bf16_scratch: [ptr::null_mut(); 2],
+                    peer_bf16_flags: [ptr::null_mut(); 2],
                 },
                 xq: DevBuf::new(max_k_blks * xs * 32),
                 xd: DevBuf::new(max_k_blks * xs),
@@ -408,8 +463,10 @@ impl QwenEngine {
                 } else {
                     0
                 }),
-                verify_gdn_qkv,
-                verify_gdn_states,
+                verify_gdn_conv_in,
+                verify_gdn_k,
+                verify_gdn_v,
+                verify_gdn_db,
                 tap_buf: DevBuf::new(5 * MAX_BATCH * hidden),
                 top16_part_i: DevBuf::new(DF2_DRAFT_K * 256),
                 top16_part_v: DevBuf::new(DF2_DRAFT_K * 256),
@@ -465,12 +522,17 @@ impl QwenEngine {
 
         let scratch_ptrs: Vec<*mut f32> = ranks.iter().map(|r| r.p2p.scratch.ptr()).collect();
         let flag_ptrs: Vec<*mut u64> = ranks.iter().map(|r| r.p2p.flags.ptr()).collect();
+        let bf16_scratch_ptrs: Vec<*mut u64> =
+            ranks.iter().map(|r| r.p2p.bf16_scratch.ptr()).collect();
+        let bf16_flag_ptrs: Vec<*mut u64> = ranks.iter().map(|r| r.p2p.bf16_flags.ptr()).collect();
         for (i, r) in ranks.iter_mut().enumerate() {
             let mut slot = 0;
             for peer in 0..tp {
                 if peer != i {
                     r.p2p.peer_scratch[slot] = scratch_ptrs[peer];
                     r.p2p.peer_flags[slot] = flag_ptrs[peer];
+                    r.p2p.peer_bf16_scratch[slot] = bf16_scratch_ptrs[peer];
+                    r.p2p.peer_bf16_flags[slot] = bf16_flag_ptrs[peer];
                     slot += 1;
                 }
             }
@@ -499,6 +561,8 @@ impl QwenEngine {
 
         Ok(Self {
             graphs: HashMap::new(),
+            commit_graphs: Vec::new(),
+            draft_graphs: Vec::new(),
             ranks,
             geom,
             ple_hasher,
@@ -522,8 +586,10 @@ impl QwenEngine {
     }
 
     pub fn load_drafter(&mut self, drafter_path: &Path) -> Result<(), String> {
-        let dr =
-            DFlash2Drafter::load(drafter_path, self.ranks[0].dev, self.ranks[0].s, &self.geom)?;
+        self.draft_graphs.clear();
+        let devs_and_streams: Vec<(usize, Stream)> =
+            self.ranks.iter().map(|r| (r.dev, r.s)).collect();
+        let dr = DFlash2Drafter::load(drafter_path, &devs_and_streams, &self.geom)?;
         self.drafter = Some(dr);
         Ok(())
     }
@@ -537,18 +603,20 @@ impl QwenEngine {
         for r in &self.ranks {
             hip::set_device(r.dev);
             r.ple_conv_state.zero(r.s);
-            for b in &r.gdn_conv_states {
-                b.zero(r.s);
-            }
-            for b in &r.gdn_states {
-                b.zero(r.s);
-            }
-            for b in &r.idx_k_tail {
-                b.zero(r.s);
-            }
+            r.gdn_conv_states.zero(r.s);
+            r.gdn_states.zero(r.s);
+            r.idx_k_tail.zero(r.s);
             r.p2p.flags.zero(r.s);
             r.p2p.seq_ctrs.zero(r.s);
+            r.p2p.bf16_flags.zero(r.s);
+            r.p2p.bf16_push_seq.zero(r.s);
+            r.p2p.bf16_recv_seq.zero(r.s);
+            r.p2p.bf16_arrival.zero(r.s);
+            r.p2p.bf16_row_hash.zero(r.s);
             r.err.zero(r.s);
+        }
+        if let Some(dr) = &self.drafter {
+            dr.reset_p2p();
         }
         self.sync_all();
         if let Some(h) = &mut self.ple_hasher {
@@ -574,9 +642,87 @@ impl QwenEngine {
             hip::set_device(r.dev);
             r.p2p.flags.zero(r.s);
             r.p2p.seq_ctrs.zero(r.s);
+            r.p2p.bf16_flags.zero(r.s);
+            r.p2p.bf16_push_seq.zero(r.s);
+            r.p2p.bf16_recv_seq.zero(r.s);
+            r.p2p.bf16_arrival.zero(r.s);
+            r.p2p.bf16_row_hash.zero(r.s);
             r.err.zero(r.s);
         }
+        if let Some(dr) = &self.drafter {
+            dr.reset_p2p();
+        }
         self.sync_all();
+    }
+
+    pub(super) fn can_use_p2p_bf16(&self, b: usize) -> bool {
+        self.ranks.len() > 1 && b <= VERIFY_MAX_BATCH && self.geom.hidden.is_multiple_of(128)
+    }
+
+    pub(super) fn can_fuse_hc_recv(&self, b: usize) -> bool {
+        self.can_use_p2p_bf16(b)
+            && matches!(self.geom.residual, ResidualKind::HyperConn4 { .. })
+            && self.geom.hidden == 2048
+    }
+
+    pub(super) fn push_residual_bf16_rank(
+        &self,
+        rank_idx: usize,
+        b: usize,
+        out_signs: *const u32,
+        do_had_out128: bool,
+    ) {
+        let r = &self.ranks[rank_idx];
+        hip::set_device(r.dev);
+        // SAFETY: peer BAR1 BF16 scratch/flag pointers remain valid for `self.ranks`' lifetime.
+        unsafe {
+            hip::fk_p2p_push_bf16(
+                r.s,
+                r.own_out.ptr(),
+                out_signs,
+                i32::from(do_had_out128),
+                r.p2p.bf16_push_seq.ptr(),
+                r.p2p.bf16_arrival.ptr(),
+                r.p2p.bf16_row_hash.ptr(),
+                r.p2p.peer_bf16_scratch[0],
+                r.p2p.peer_bf16_flags[0],
+                r.p2p.peer_bf16_scratch[1],
+                r.p2p.peer_bf16_flags[1],
+                self.geom.hidden as i32,
+                b as i32,
+                rank_idx as i32,
+                self.ranks.len() as i32,
+            );
+        }
+    }
+
+    pub(super) fn recv_residual_bf16_rank(&self, rank_idx: usize, b: usize) {
+        let r = &self.ranks[rank_idx];
+        let hc_inject = matches!(self.geom.residual, ResidualKind::HyperConn4 { .. });
+        hip::set_device(r.dev);
+        // SAFETY: local BAR1 BF16 scratch/flags and `r.h4` live on `r.dev` for `self`'s lifetime.
+        unsafe {
+            hip::fk_p2p_recv_bf16(
+                r.s,
+                r.own_out.ptr(),
+                r.h4.ptr(),
+                if hc_inject {
+                    r.hc_inj.ptr()
+                } else {
+                    ptr::null()
+                },
+                r.p2p.bf16_scratch.ptr(),
+                r.p2p.bf16_flags.ptr(),
+                r.p2p.bf16_recv_seq.ptr(),
+                self.geom.hidden as i32,
+                b as i32,
+                rank_idx as i32,
+                self.ranks.len() as i32,
+                i32::from(hc_inject),
+                hip::P2P_DEFAULT_SPIN,
+                r.err.ptr(),
+            );
+        }
     }
 
     pub(super) fn allreduce_ple_inplace_rank(&self, rank_idx: usize, b: usize) {
@@ -805,34 +951,32 @@ impl QwenEngine {
         b: usize,
         quantize: bool,
     ) {
+        Self::run_plain8_strided_opt(r, w, x, y, y_stride, b, quantize, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_plain8_strided_opt(
+        r: &RankState,
+        w: &Plain8Dev,
+        x: *const f32,
+        y: *mut f32,
+        y_stride: usize,
+        b: usize,
+        quantize: bool,
+        skip_had_out128: bool,
+    ) {
         debug_assert!(y_stride >= w.rows);
         let xs = i32::try_from(b).expect("batch size overflow");
         // SAFETY: `x`, `y`, `w`, and rank scratch buffers are allocated on `r.dev` for `MAX_BATCH`.
         unsafe {
-            if quantize {
+            if quantize && w.rot_in == 128 && b <= 16 {
                 let sptr = w.sign_in.as_ref().map_or(std::ptr::null(), |b| b.ptr());
-                hip::fk_had_quant(
-                    r.s,
-                    x,
-                    sptr,
-                    w.cols as i32,
-                    w.rot_in as i32,
-                    b as i32,
-                    r.xq.ptr(),
-                    r.xd.ptr(),
-                    std::ptr::null_mut(),
-                    xs,
-                );
-            }
-            if b <= 16 {
-                hip::fk_plain8_tiled(
+                hip::fk_plain8_tiled_had128(
                     r.s,
                     w.u8_w.ptr(),
                     w.s_row.ptr(),
-                    r.xq.ptr(),
-                    r.xd.ptr(),
-                    xs,
-                    0,
+                    x,
+                    sptr,
                     y,
                     w.rows as i64,
                     w.cols as i32,
@@ -840,26 +984,79 @@ impl QwenEngine {
                     y_stride as i32,
                 );
             } else {
-                hip::fk_plain8_tiled_m64(
-                    r.s,
-                    w.u8_w.ptr(),
-                    w.s_row.ptr(),
-                    r.xq.ptr(),
-                    r.xd.ptr(),
-                    xs,
-                    0,
-                    y,
-                    w.rows as i64,
-                    w.cols as i32,
-                    b as i32,
-                    y_stride as i32,
-                );
+                if quantize {
+                    let sptr = w.sign_in.as_ref().map_or(std::ptr::null(), |b| b.ptr());
+                    hip::fk_had_quant(
+                        r.s,
+                        x,
+                        sptr,
+                        w.cols as i32,
+                        w.rot_in as i32,
+                        b as i32,
+                        r.xq.ptr(),
+                        r.xd.ptr(),
+                        std::ptr::null_mut(),
+                        xs,
+                    );
+                }
+                if b <= 16 {
+                    hip::fk_plain8_tiled(
+                        r.s,
+                        w.u8_w.ptr(),
+                        w.s_row.ptr(),
+                        r.xq.ptr(),
+                        r.xd.ptr(),
+                        xs,
+                        0,
+                        y,
+                        w.rows as i64,
+                        w.cols as i32,
+                        b as i32,
+                        y_stride as i32,
+                    );
+                } else {
+                    hip::fk_plain8_tiled_m64(
+                        r.s,
+                        w.u8_w.ptr(),
+                        w.s_row.ptr(),
+                        r.xq.ptr(),
+                        r.xd.ptr(),
+                        xs,
+                        0,
+                        y,
+                        w.rows as i64,
+                        w.cols as i32,
+                        b as i32,
+                        y_stride as i32,
+                    );
+                }
             }
-            if w.rot_out == 128 {
+            if w.rot_out == 128 && !skip_had_out128 {
                 let optr = w.out_signs.as_ref().map_or(std::ptr::null(), |b| b.ptr());
                 hip::fk_had_out128(r.s, y, optr, w.rows as i32, b as i32, y_stride as i32);
             }
         }
+    }
+
+    /// Run an output projection whose `rot_out=128` unrotation can be deferred into a posted
+    /// BF16 BAR1 push. Returns `Some(out_signs_ptr)` if `had_out128` was deferred.
+    pub(super) fn run_out_proj_maybe_defer_had(
+        r: &RankState,
+        w: &ProjDev,
+        x: *const f32,
+        y: *mut f32,
+        b: usize,
+        defer_had: bool,
+    ) -> Option<*const u32> {
+        if defer_had
+            && let ProjDev::Plain8(p) = w
+            && p.rot_out == 128
+        {
+            Self::run_plain8_strided_opt(r, p, x, y, p.rows, b, true, true);
+            return Some(p.out_signs.as_ref().map_or(std::ptr::null(), |s| s.ptr()));
+        }
+        Self::run_proj(r, w, x, y, b, true);
+        None
     }
 
     pub(super) fn run_proj(
@@ -998,11 +1195,13 @@ impl QwenEngine {
         res: &ResidualWeights,
         b: usize,
         geom: &QwenGeom,
+        p2p_recv: Option<(usize, usize)>,
     ) {
         match res {
-            ResidualWeights::HyperConn(hc) => Self::run_hc_mix(r, hc, b, geom),
+            ResidualWeights::HyperConn(hc) => Self::run_hc_mix(r, hc, b, geom, p2p_recv),
             // SAFETY: `r.h4`, `nw`, and `r.mixed` are allocated on `r.dev` for `MAX_BATCH * hidden`.
             ResidualWeights::RmsNorm(nw) => unsafe {
+                debug_assert!(p2p_recv.is_none());
                 hip::fk_rmsnorm(
                     r.s,
                     r.h4.ptr(),
@@ -1017,7 +1216,13 @@ impl QwenEngine {
         }
     }
 
-    pub(super) fn run_hc_mix(r: &RankState, hc: &HcWeights, b: usize, geom: &QwenGeom) {
+    pub(super) fn run_hc_mix(
+        r: &RankState,
+        hc: &HcWeights,
+        b: usize,
+        geom: &QwenGeom,
+        p2p_recv: Option<(usize, usize)>,
+    ) {
         let xs = i32::try_from(b).expect("batch size overflow");
         let h = geom.hidden as i32;
         let hc_dim = geom.hc_dim() as i32;
@@ -1043,23 +1248,51 @@ impl QwenEngine {
                 .out_signs
                 .as_ref()
                 .map_or(std::ptr::null(), |b| b.ptr());
-            hip::fk_hc_norm_quant_inject(
-                r.s,
-                r.h4.ptr(),
-                hc.hc_norm.ptr(),
-                hc.w_inject.ptr(),
-                down_sin,
-                r.hc_normed.ptr(),
-                r.hc_inj.ptr(),
-                r.xq.ptr(),
-                r.xd.ptr(),
-                std::ptr::null_mut(),
-                xs,
-                h,
-                hc.w_down.rot_in as i32,
-                b as i32,
-                geom.rms_norm_eps,
-            );
+            if let Some((rank_idx, tp)) = p2p_recv
+                && h == 2048
+                && hc.w_down.rot_in == 8192
+            {
+                hip::fk_hc_norm_quant_inject_p2p_bf16(
+                    r.s,
+                    r.h4.ptr(),
+                    hc.hc_norm.ptr(),
+                    hc.w_inject.ptr(),
+                    down_sin,
+                    r.hc_normed.ptr(),
+                    r.hc_inj.ptr(),
+                    r.xq.ptr(),
+                    r.xd.ptr(),
+                    std::ptr::null_mut(),
+                    xs,
+                    r.own_out.ptr(),
+                    r.p2p.bf16_scratch.ptr(),
+                    r.p2p.bf16_flags.ptr(),
+                    r.p2p.bf16_recv_seq.ptr(),
+                    rank_idx as i32,
+                    tp as i32,
+                    b as i32,
+                    hip::P2P_DEFAULT_SPIN,
+                    r.err.ptr(),
+                );
+            } else {
+                hip::fk_hc_norm_quant_inject(
+                    r.s,
+                    r.h4.ptr(),
+                    hc.hc_norm.ptr(),
+                    hc.w_inject.ptr(),
+                    down_sin,
+                    r.hc_normed.ptr(),
+                    r.hc_inj.ptr(),
+                    r.xq.ptr(),
+                    r.xd.ptr(),
+                    std::ptr::null_mut(),
+                    xs,
+                    h,
+                    hc.w_down.rot_in as i32,
+                    b as i32,
+                    geom.rms_norm_eps,
+                );
+            }
             if b >= 64 {
                 hip::fk_plain8_tiled_m64(
                     r.s,
@@ -1090,61 +1323,87 @@ impl QwenEngine {
                     hc_rank,
                 );
             }
-            hip::fk_hc_lora_act_quant(
-                r.s,
-                r.hc_lora.ptr(),
-                down_sout,
-                up_sin,
-                r.xq.ptr(),
-                r.xd.ptr(),
-                r.xtot.ptr(),
-                xs,
-                hc_rank,
-                hc.w_down.rot_out as i32,
-                hc.w_up.rot_in as i32,
-                b as i32,
-            );
-            if b >= 64 {
-                hip::fk_plain8_tiled_m64(
-                    r.s,
-                    hc.w_up_tiled.ptr(),
-                    hc.w_up.s_row.ptr(),
-                    r.xq.ptr(),
-                    r.xd.ptr(),
-                    xs,
-                    0,
-                    r.hc_mix_w.ptr(),
-                    hc_dim as i64,
-                    hc_rank,
-                    b as i32,
-                    hc_dim,
-                );
-                if hc.w_up.rot_out == 128 {
-                    hip::fk_had_out128(r.s, r.hc_mix_w.ptr(), up_sout, hc_dim, b as i32, hc_dim);
-                }
-                hip::fk_hc_mix_combine(
-                    r.s,
-                    r.hc_mix_w.ptr(),
-                    r.hc_normed.ptr(),
-                    r.mixed.ptr(),
-                    h,
-                    b as i32,
-                );
-            } else {
-                hip::fk_hc_up_combine(
+            let can_fuse_lora =
+                b <= 16 && hc_rank == 256 && hc.w_down.rot_out == 128 && hc.w_up.rot_in == 256;
+            if can_fuse_lora {
+                hip::fk_hc_lora_up_combine(
                     r.s,
                     hc.w_up.u8_w.ptr(),
                     hc.w_up.s_row.ptr(),
                     up_sout,
-                    r.xq.ptr(),
-                    r.xd.ptr(),
-                    xs,
+                    r.hc_lora.ptr(),
+                    down_sout,
+                    up_sin,
                     r.hc_normed.ptr(),
                     r.mixed.ptr(),
                     h,
                     hc_rank,
                     b as i32,
                 );
+            } else {
+                hip::fk_hc_lora_act_quant(
+                    r.s,
+                    r.hc_lora.ptr(),
+                    down_sout,
+                    up_sin,
+                    r.xq.ptr(),
+                    r.xd.ptr(),
+                    r.xtot.ptr(),
+                    xs,
+                    hc_rank,
+                    hc.w_down.rot_out as i32,
+                    hc.w_up.rot_in as i32,
+                    b as i32,
+                );
+                if b >= 64 {
+                    hip::fk_plain8_tiled_m64(
+                        r.s,
+                        hc.w_up_tiled.ptr(),
+                        hc.w_up.s_row.ptr(),
+                        r.xq.ptr(),
+                        r.xd.ptr(),
+                        xs,
+                        0,
+                        r.hc_mix_w.ptr(),
+                        hc_dim as i64,
+                        hc_rank,
+                        b as i32,
+                        hc_dim,
+                    );
+                    if hc.w_up.rot_out == 128 {
+                        hip::fk_had_out128(
+                            r.s,
+                            r.hc_mix_w.ptr(),
+                            up_sout,
+                            hc_dim,
+                            b as i32,
+                            hc_dim,
+                        );
+                    }
+                    hip::fk_hc_mix_combine(
+                        r.s,
+                        r.hc_mix_w.ptr(),
+                        r.hc_normed.ptr(),
+                        r.mixed.ptr(),
+                        h,
+                        b as i32,
+                    );
+                } else {
+                    hip::fk_hc_up_combine(
+                        r.s,
+                        hc.w_up.u8_w.ptr(),
+                        hc.w_up.s_row.ptr(),
+                        up_sout,
+                        r.xq.ptr(),
+                        r.xd.ptr(),
+                        xs,
+                        r.hc_normed.ptr(),
+                        r.mixed.ptr(),
+                        h,
+                        hc_rank,
+                        b as i32,
+                    );
+                }
             }
         }
     }
@@ -1225,11 +1484,13 @@ impl QwenEngine {
         let mut done = 0;
         while done < rows {
             let n = (rows - done).min(DF2_XS);
-            // SAFETY: `tap_buf` holds `5 * MAX_BATCH * hidden` floats on rank 0; the window
-            // rows were captured by the previous forward on rank 0's stream, which is
-            // ordered before this enqueue.
-            let base = unsafe { self.ranks[0].tap_buf.ptr().add((row_off + done) * hidden) };
-            dr.store_context(base, MAX_BATCH, n, pos0 + done);
+            let need_sync = done > 0;
+            for (ri, r) in self.ranks.iter().enumerate() {
+                // SAFETY: `tap_buf` holds `5 * MAX_BATCH * hidden` floats on each rank; the
+                // window rows were captured by the previous forward on `r.s`.
+                let base = unsafe { r.tap_buf.ptr().add((row_off + done) * hidden) };
+                dr.store_context_rank(ri, base, MAX_BATCH, n, pos0 + done, need_sync);
+            }
             done += n;
         }
     }
