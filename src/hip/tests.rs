@@ -1389,3 +1389,107 @@ fn gpu_qsa_attn_flash_matches_scalar() {
 	// SAFETY: `s` was synced above and all device allocations using it have dropped.
 	unsafe { stream_destroy(s) };
 }
+
+/// Times the QSA attention dispatch across shapes that separate a serial per-position
+/// loop from a bandwidth-bound one: B=1 and B=8 do the same work per block, and
+/// kv_len scales the loop.
+#[test]
+#[ignore = "requires ROCm GPU"]
+fn gpu_qsa_attn_timing() {
+	set_device(0);
+	let s = stream_create();
+	{
+		let hq = 8usize;
+		let hkv = 1usize;
+		let kv_group_size = 8usize;
+		let max_kv = 1100usize;
+		let max_b = 64usize;
+
+		let f16 = |v: f32| -> u16 {
+			let bits = v.to_bits();
+			let sign = ((bits >> 16) & 0x8000) as u16;
+			let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+			let mant = (bits >> 13) & 0x03ff;
+			if exp <= 0 {
+				sign
+			} else if exp >= 31 {
+				sign | 0x7c00
+			} else {
+				sign | ((exp as u16) << 10) | (mant as u16)
+			}
+		};
+		let rnd = |i: usize, salt: u32| -> f32 {
+			let x = (i as u32).wrapping_mul(2654435761).wrapping_add(salt.wrapping_mul(40503));
+			let x = (x ^ (x >> 13)).wrapping_mul(1274126177);
+			((x ^ (x >> 16)) % 2001) as f32 / 1000.0 - 1.0
+		};
+		let q: Vec<f32> = (0..max_b * hq * 256).map(|i| rnd(i, 1) * 0.6).collect();
+		let qg: Vec<f32> = (0..max_b * hq * 512).map(|i| rnd(i, 2) * 0.5).collect();
+		let kc: Vec<u16> = (0..max_kv * hkv * 256).map(|i| f16(rnd(i, 3) * 0.5)).collect();
+		let vc: Vec<u16> = (0..max_kv * hkv * 256).map(|i| f16(rnd(i, 4) * 0.5)).collect();
+		let d_q = DevBuf::from_slice(&q, s);
+		let d_qg = DevBuf::from_slice(&qg, s);
+		let d_kc = DevBuf::from_slice(&kc, s);
+		let d_vc = DevBuf::from_slice(&vc, s);
+		let d_pos = DevBuf::<i32>::new(1);
+		let d_out = DevBuf::<f32>::new(max_b * hq * 256);
+
+		let time = |b: usize, pos0: usize, iters: usize| -> f64 {
+			let p = [pos0 as i32];
+			// SAFETY: `d_pos` is a one-element device buffer; the stream is synced below.
+			unsafe { d_pos.upload(&p, s) };
+			sync(s);
+			let e0 = event_create();
+			let e1 = event_create();
+			let mut samples = Vec::with_capacity(7);
+			for _ in 0..7 {
+				event_record(e0, s);
+				for _ in 0..iters {
+					// SAFETY: all buffers stay live and untouched until the event sync below.
+					unsafe {
+						fk_qsa_attn(
+							s,
+							d_q.ptr(),
+							d_qg.ptr(),
+							d_kc.ptr(),
+							d_vc.ptr(),
+							d_out.ptr(),
+							hq as i32,
+							hkv as i32,
+							0,
+							0,
+							kv_group_size as i32,
+							d_pos.ptr(),
+							b as i32,
+						)
+					};
+				}
+				event_record(e1, s);
+				samples.push(event_elapsed_ms(e0, e1) as f64 * 1000.0 / iters as f64);
+			}
+			event_destroy(e0);
+			event_destroy(e1);
+			samples.sort_by(f64::total_cmp);
+			samples[samples.len() / 2]
+		};
+
+		for (b, pos0, iters) in [
+			(8usize, 300usize, 200usize),
+			(1, 300, 200),
+			(8, 64, 200),
+			(8, 1024, 200),
+			(8, 0, 200),
+			(44, 0, 200),
+			(64, 300, 100),
+		] {
+			let us = time(b, pos0, iters);
+			let kv_len = pos0 + b + 1;
+			eprintln!(
+				"qsa_attn b={b:>2} pos0={pos0:>4} kv_len={kv_len:>4}: {us:7.2} us/call ({:6.1} ns/pos)",
+				us * 1000.0 / kv_len as f64
+			);
+		}
+	}
+	// SAFETY: `s` was synced above and all device allocations using it have dropped.
+	unsafe { stream_destroy(s) };
+}

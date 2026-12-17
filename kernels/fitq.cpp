@@ -2073,6 +2073,9 @@ __global__ void k_fitq_qsa_attn(const float * __restrict__ q_in, const float * _
     const _Float16 * kbase = kc + (int64_t) kh * 256 + d0;
     const _Float16 * vbase = vc + (int64_t) kh * 256 + d0;
 
+    // 4-way unroll lets the scheduler hoist the next three KV loads ahead of the serial
+    // online-softmax chain; the chain itself stays sequential, so the arithmetic is unchanged.
+    #pragma unroll 4
     for (int s = 0; s < kv_len; s++) {
         v8h kv, vv;
         memcpy(&kv, kbase + (int64_t) s * kv_stride, 16);
