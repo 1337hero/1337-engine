@@ -4,6 +4,7 @@ use crate::hip;
 use crate::qwen::dflash::{DF2_BLOCK, DF2_DRAFT_K};
 use crate::qwen::geom::AttnKind;
 use crate::qwen::weights::AttnWeights;
+use crate::sched::SampleTopK;
 
 use super::engine::{MAX_BATCH, QwenEngine, VERIFY_MAX_BATCH};
 use super::forward::HeadMode;
@@ -11,6 +12,14 @@ use super::forward::HeadMode;
 impl QwenEngine {
     /// Does NOT advance `self.pos` or commit PLE/GDN states; call `commit_verify` afterwards.
     pub fn verify_block(&mut self, tokens: &[u32]) -> Result<Vec<u32>, String> {
+        self.verify_block_with_sample(tokens, SampleTopK::None)
+    }
+
+    pub(super) fn verify_block_with_sample(
+        &mut self,
+        tokens: &[u32],
+        sample_k: SampleTopK,
+    ) -> Result<Vec<u32>, String> {
         if tokens.is_empty() || tokens.len() > VERIFY_MAX_BATCH {
             return Err(format!(
                 "verify block len {} out of 1..={VERIFY_MAX_BATCH}",
@@ -20,7 +29,10 @@ impl QwenEngine {
         let capture_taps = self.drafter.is_some();
         let (am, _) = self.forward_inner(
             tokens,
-            HeadMode::AllRows { want_logits: false },
+            HeadMode::AllRows {
+                want_logits: false,
+                sample_k,
+            },
             false,
             capture_taps,
             None,
@@ -104,7 +116,7 @@ impl QwenEngine {
             }
         }
         if let Some(dr) = &mut self.drafter {
-            dr.store_context(self.ranks[0].tap_buf.ptr(), MAX_BATCH, n_accept);
+            dr.store_context(self.ranks[0].tap_buf.ptr(), MAX_BATCH, n_accept, pos0);
         }
         self.pos += n_accept;
     }
@@ -113,6 +125,7 @@ impl QwenEngine {
         if self.drafter.is_none() {
             return Vec::new();
         }
+        self.flush_pending_taps();
         let n = n.min(DF2_DRAFT_K);
         if n == 0 {
             return Vec::new();

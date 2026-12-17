@@ -15,15 +15,49 @@ pub struct RowOut {
     pub token: u32,
 }
 
+/// Device top-K sampling width computed alongside argmax.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SampleTopK {
+    /// Greedy (`T == 0` / `top_k == 1`), logprobs, or `top_k > 256` (full-logit host fallback).
+    #[default]
+    None,
+    /// Bounded `1 < top_k <= 32` (`2 KB/rank` DtoH, 4-pass shard merge).
+    Top32,
+    /// `top_k > 32` or `top_k == 0` (`top_p` / `min_p` bounded inside top-256).
+    Top256,
+}
+
+impl SampleTopK {
+    pub fn for_job(sampling: &SampleParams, logprobs: Option<usize>) -> Self {
+        if sampling.greedy() || logprobs.is_some() || sampling.top_k > 256 {
+            Self::None
+        } else if sampling.top_k > 0 && sampling.top_k <= 32 {
+            Self::Top32
+        } else {
+            Self::Top256
+        }
+    }
+
+    pub fn k_req(self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Top32 => 32,
+            Self::Top256 => 256,
+        }
+    }
+}
+
 /// What `ServeBackend::step` should commit and score for a token group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepMode {
     /// Commit recurrent/KV state and skip final norm, `lm_head`, and argmax.
     PrefillOnly,
     /// Commit recurrent/KV state and score only the last token into logit row 0.
-    PrefillLast,
+    PrefillLast(SampleTopK),
     /// Speculative verify without committing state; score every token into rows `0..tokens.len()`.
-    VerifyAll,
+    VerifyAll(SampleTopK),
+    /// Single-row decode that commits state in-kernel: no verify snapshots, no rollback pass.
+    DecodeOne(SampleTopK),
 }
 
 /// Inference engine interface consumed by [`Driver`].
@@ -32,6 +66,10 @@ pub trait ServeBackend {
     fn step(&mut self, groups: &[(usize, &[u32], StepMode)]) -> Vec<RowOut>;
     fn draft(&mut self, lasts: &[(usize, u32)], n: usize) -> Vec<Vec<u32>>;
     fn accept(&mut self, slot: usize, n: usize);
+    /// Announce the total token count of the prompt being prefilled so the backend can skip
+    /// drafter context work for tokens outside its sliding window. The driver passes the same
+    /// value before every prefill step of a job.
+    fn prefill_len(&mut self, _prompt_len: usize) {}
     fn logits(&self, row: usize) -> Vec<f32>;
 
     /// Sample one token directly from `row`'s device logits without downloading the full
@@ -310,10 +348,11 @@ impl<E: ServeBackend> Driver<E> {
         let chunk: Vec<u32> = a.job.prompt[a.fed..a.fed + want.min(room)].to_vec();
         let is_final = a.fed + chunk.len() == a.job.prompt.len();
         let mode = if is_final {
-            StepMode::PrefillLast
+            StepMode::PrefillLast(SampleTopK::for_job(&a.job.sampling, a.job.logprobs))
         } else {
             StepMode::PrefillOnly
         };
+        self.eng.prefill_len(a.job.prompt.len());
         let out = self.eng.step(&[(i, &chunk, mode)]);
         let slot = &mut self.slots[i];
         slot.cached.extend(&chunk);
@@ -343,6 +382,19 @@ impl<E: ServeBackend> Driver<E> {
             return;
         }
         let n_draft = n_draft.min(room / slots.len() - 1);
+        let sample_topk = slots
+            .iter()
+            .map(|&i| {
+                let job = &self.slots[i].active.as_ref().unwrap().job;
+                SampleTopK::for_job(&job.sampling, job.logprobs)
+            })
+            .max_by_key(|s| s.k_req())
+            .unwrap_or(SampleTopK::None);
+        let mode = if n_draft == 0 {
+            StepMode::DecodeOne(sample_topk)
+        } else {
+            StepMode::VerifyAll(sample_topk)
+        };
         let lasts: Vec<(usize, u32)> = slots
             .iter()
             .map(|&i| (i, self.slots[i].active.as_ref().unwrap().last.unwrap()))
@@ -362,7 +414,7 @@ impl<E: ServeBackend> Driver<E> {
         let groups: Vec<(usize, &[u32], StepMode)> = slots
             .iter()
             .zip(&rows)
-            .map(|(&i, r)| (i, r.as_slice(), StepMode::VerifyAll))
+            .map(|(&i, r)| (i, r.as_slice(), mode))
             .collect();
         let tv = Instant::now();
         let out = self.eng.step(&groups);
@@ -385,7 +437,11 @@ impl<E: ServeBackend> Driver<E> {
                 }
             }
             a.drafted += d.len();
-            let n = self.emit(i, &toks, logprobs, r.len());
+            let n = self.emit(i, &toks, logprobs, if n_draft == 0 { 0 } else { r.len() });
+            if n_draft == 0 {
+                // The single row committed inside the step; its input token still joins the cache.
+                self.slots[i].cached.push(r[0]);
+            }
             if let Some(a) = self.slots[i].active.as_mut() {
                 a.accepted += n - 1;
             }
