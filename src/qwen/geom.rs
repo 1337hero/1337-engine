@@ -2,7 +2,17 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::fitq::codec::sha256_hex;
 use crate::fitq::{Fitq, RecordKind};
+
+/// Identity of the target checkpoint a drafter is anchored to. FITQ records the same pair in a
+/// drafter's `meta.drafter.target`, so loading a drafter can prove it was built for the target it
+/// is about to speculate for.
+#[derive(Clone, Debug)]
+pub struct TargetAnchor {
+	pub model_type: String,
+	pub config_sha256: String,
+}
 
 /// Shape contract of the HIP kernels. The kernels trade generality for fixed
 /// shared-memory tiles and warp-wide reductions, so a geometry outside these
@@ -81,6 +91,9 @@ pub struct PleConfig {
 
 #[derive(Clone, Debug)]
 pub struct QwenGeom {
+	/// The on-disk target this geometry was loaded from. `None` for a geometry parsed from a
+	/// synthetic config, which has no checkpoint to anchor a drafter to.
+	pub target_anchor: Option<TargetAnchor>,
 	pub model_type: String,
 	pub tensor_prefix: String,
 	pub n_layers: usize,
@@ -293,6 +306,7 @@ impl QwenGeom {
 		let rotary_dim = ((head_dim as f64) * partial_rotary).round() as usize;
 
 		Ok(Self {
+			target_anchor: None,
 			model_type,
 			tensor_prefix: "model.language_model.".into(),
 			n_layers,
@@ -326,6 +340,10 @@ impl QwenGeom {
 		let cfg: Value =
 			serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
 		let mut geom = Self::from_config(&cfg, ple_placement)?;
+		geom.target_anchor = Some(TargetAnchor {
+			model_type: geom.model_type.clone(),
+			config_sha256: sha256_hex(text.as_bytes()),
+		});
 
 		let gen_cfg_path = dir.join("generation_config.json");
 		if let Ok(gen_text) = std::fs::read_to_string(&gen_cfg_path)

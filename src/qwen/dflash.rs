@@ -4,10 +4,12 @@ use std::path::Path;
 use std::ptr;
 use std::time::Instant;
 
+use serde_json::Value;
+
 use crate::fitq::codec::CodeName;
 use crate::fitq::{Fitq, RecordKind};
 use crate::hip::{self, DevBuf, FinegrainedBuf, Stream};
-use crate::qwen::geom::QwenGeom;
+use crate::qwen::geom::{QwenGeom, TargetAnchor};
 use crate::qwen::{EPS, HIDDEN, VOCAB};
 
 pub const DF2_LAYERS: usize = 5;
@@ -209,6 +211,38 @@ fn load_packed_slice(
 	})
 }
 
+/// The target a drafter declares it was converted for (`meta.drafter.target`).
+fn declared_target_anchor(meta: &Value, origin: &str) -> Result<TargetAnchor, String> {
+	let field = |key: &str| {
+		meta
+			.get("drafter")
+			.and_then(|d| d.get("target"))
+			.and_then(|t| t.get(key))
+			.and_then(Value::as_str)
+			.ok_or_else(|| format!("{origin}: meta.drafter.target.{key} is missing or not a string"))
+			.map(str::to_string)
+	};
+	Ok(TargetAnchor { model_type: field("model_type")?, config_sha256: field("config_sha256")? })
+}
+
+/// Reject a drafter whose anchor names a different checkpoint than the one it will speculate for.
+fn require_matching_anchor(declared: &TargetAnchor, target: &TargetAnchor) -> Result<(), String> {
+	if declared.model_type != target.model_type {
+		return Err(format!(
+			"drafter is anchored to model_type {:?}, target is {:?}: wrong drafter for this checkpoint",
+			declared.model_type, target.model_type
+		));
+	}
+	if !declared.config_sha256.eq_ignore_ascii_case(&target.config_sha256) {
+		return Err(format!(
+			"drafter is anchored to target config.json sha256 {}, this checkpoint's config.json is {}: \
+			 drafter and target were not built together",
+			declared.config_sha256, target.config_sha256
+		));
+	}
+	Ok(())
+}
+
 impl DFlash2Drafter {
 	/// Load the DFlash2 block drafter sharded across `devs_and_streams` (`TP=1` or `TP=2`).
 	pub fn load(
@@ -240,6 +274,15 @@ impl DFlash2Drafter {
 		let t0 = Instant::now();
 		let fq_path = if path.is_dir() { path.join("drafter.fitq") } else { path.to_path_buf() };
 		let fq = Fitq::open(&fq_path)?;
+		let target = geom.target_anchor.as_ref().ok_or_else(|| {
+			"target geometry carries no config.json anchor, cannot pair it with a drafter".to_string()
+		})?;
+		let declared = declared_target_anchor(&fq.meta, &fq.path.display().to_string())?;
+		require_matching_anchor(&declared, target)?;
+		eprintln!(
+			"dflash2: anchored to {} target config.json sha256 {}",
+			declared.model_type, declared.config_sha256
+		);
 
 		let mut ranks = Vec::with_capacity(tp);
 		for (ri, &(dev, s)) in devs_and_streams.iter().enumerate() {
@@ -833,5 +876,90 @@ impl DFlash2Drafter {
 			);
 			hip::fk_df2_walk(r.s, self.selector.sel_scores.ptr(), cand_ptr, self.selector.draft_ids.ptr());
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn anchor(model_type: &str, config_sha256: &str) -> TargetAnchor {
+		TargetAnchor { model_type: model_type.into(), config_sha256: config_sha256.into() }
+	}
+
+	fn meta(target: serde_json::Value) -> serde_json::Value {
+		serde_json::json!({ "drafter": { "target": target } })
+	}
+
+	fn target_pair() -> (serde_json::Value, TargetAnchor) {
+		(
+			meta(serde_json::json!({
+				"model_type": "qwen4_moe",
+				"config_sha256": "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
+			})),
+			anchor("qwen4_moe", "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba"),
+		)
+	}
+
+	#[test]
+	fn accepts_a_drafter_anchored_to_the_loaded_target() {
+		let (m, target) = target_pair();
+		let declared = declared_target_anchor(&m, "drafter.fitq").unwrap();
+		assert_eq!(declared.model_type, target.model_type);
+		require_matching_anchor(&declared, &target).unwrap();
+	}
+
+	#[test]
+	fn anchor_hex_is_case_insensitive() {
+		let (m, _) = target_pair();
+		let declared = declared_target_anchor(&m, "drafter.fitq").unwrap();
+		let target = anchor("qwen4_moe", &declared.config_sha256.to_uppercase());
+		require_matching_anchor(&declared, &target).unwrap();
+	}
+
+	#[test]
+	fn rejects_a_drafter_built_for_another_model_family() {
+		let (m, _) = target_pair();
+		let declared = declared_target_anchor(&m, "drafter.fitq").unwrap();
+		let err =
+			require_matching_anchor(&declared, &anchor("qwen4_exp", &declared.config_sha256)).unwrap_err();
+		assert!(err.contains("qwen4_moe") && err.contains("qwen4_exp"), "{err}");
+	}
+
+	#[test]
+	fn rejects_a_drafter_built_for_another_checkpoint_of_the_same_family() {
+		let (m, _) = target_pair();
+		let declared = declared_target_anchor(&m, "drafter.fitq").unwrap();
+		let err = require_matching_anchor(&declared, &anchor("qwen4_moe", &"0".repeat(64))).unwrap_err();
+		assert!(err.contains(&declared.config_sha256) && err.contains(&"0".repeat(64)), "{err}");
+	}
+
+	#[test]
+	fn rejects_malformed_or_missing_anchors() {
+		let missing_everything = serde_json::json!({});
+		for (meta, field) in [
+			(missing_everything, "model_type"),
+			(serde_json::json!({ "drafter": {} }), "model_type"),
+			(meta(serde_json::json!({ "model_type": "qwen4_moe" })), "config_sha256"),
+			(meta(serde_json::json!({ "model_type": 7, "config_sha256": "aa" })), "model_type"),
+		] {
+			let err = declared_target_anchor(&meta, "/p/drafter.fitq").unwrap_err();
+			assert!(err.contains(field) && err.contains("/p/drafter.fitq"), "{field}: {err}");
+		}
+	}
+
+	#[test]
+	#[ignore = "requires local Qwen4-35B-A3B-FITQ target and DFlash2 drafter on disk"]
+	fn served_drafter_is_anchored_to_the_served_target() {
+		let target_dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
+		let config = std::fs::read(target_dir.join("config.json")).unwrap();
+		let cfg: serde_json::Value = serde_json::from_slice(&config).unwrap();
+		let model_type = cfg["model_type"].as_str().unwrap();
+		let target = anchor(model_type, &crate::fitq::codec::sha256_hex(&config));
+
+		let drafter_path = "/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-DFlash2-FITQ-t6/drafter.fitq";
+		let drafter = Fitq::open(drafter_path).unwrap();
+		let declared = declared_target_anchor(&drafter.meta, drafter_path).unwrap();
+		require_matching_anchor(&declared, &target).unwrap();
 	}
 }

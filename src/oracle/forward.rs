@@ -850,6 +850,7 @@ mod tests {
 			placement: PlePlacement::Vram,
 		};
 		let geom = QwenGeom {
+			target_anchor: None,
 			model_type: "qwen4_exp".into(),
 			tensor_prefix: prefix.into(),
 			n_layers: 40,
@@ -1003,6 +1004,7 @@ mod tests {
 		let _ = std::fs::remove_file(&tmp);
 
 		let geom = QwenGeom {
+			target_anchor: None,
 			model_type: "qwen3_5".into(),
 			tensor_prefix: prefix.into(),
 			n_layers: 2,

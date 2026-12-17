@@ -7,6 +7,8 @@ pub mod geom;
 #[cfg(test)]
 mod geom_tests;
 pub mod profile;
+#[cfg(test)]
+mod shard_tests;
 mod spec;
 #[cfg(test)]
 mod tests;

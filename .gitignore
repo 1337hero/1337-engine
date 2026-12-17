@@ -24,3 +24,9 @@ __pycache__/
 PROMPT.md
 PLAN.md
 ledger.jsonl
+
+# reference docs from other engines (local copies, not ours to version)
+docs/
+
+# local experiment harness — machine-local, never versioned
+.auto/
