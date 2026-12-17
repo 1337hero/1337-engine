@@ -60,7 +60,6 @@ pub struct DFlash2Drafter {
     // 2048-row sliding context KV rings per layer (fp16)
     kr: Vec<DevBuf<u16>>,
     vr: Vec<DevBuf<u16>>,
-    ctx_pos: usize,
     // Scratch buffers (all on GPU 0)
     cat5: DevBuf<f32>,        // [MAX_CTX_STORE, 10240]
     ax: DevBuf<f32>,          // [MAX_CTX_STORE, 2048]
@@ -94,7 +93,7 @@ pub struct DFlash2Drafter {
     host_draft_meta: Box<[i32; 2]>,
 }
 
-const DF2_XS: usize = 256;
+pub const DF2_XS: usize = 256;
 
 fn bytes_to_u16(raw: &[u8]) -> Vec<u16> {
     raw.as_chunks::<2>()
@@ -251,7 +250,6 @@ impl DFlash2Drafter {
             sel_succ_cb,
             kr,
             vr,
-            ctx_pos: 0,
             cat5: DevBuf::new(DF2_XS * 10240),
             ax: DevBuf::new(DF2_XS * HIDDEN),
             axn: DevBuf::new(DF2_XS * HIDDEN),
@@ -282,10 +280,6 @@ impl DFlash2Drafter {
             host_ctx_pos: Box::new([0]),
             host_draft_meta: Box::new([0, 0]),
         })
-    }
-
-    pub fn reset(&mut self) {
-        self.ctx_pos = 0;
     }
 
     fn run_packed(&self, w: &PackedDev, x: *const f32, y: *mut f32, b: usize) {
@@ -329,17 +323,27 @@ impl DFlash2Drafter {
     }
 
     /// Store `m` newly accepted target tap rows from `taps` (`[5, tap_stride_rows, 2048]` on GPU 0)
-    /// into the 5 layers' 2048-row sliding context KV rings.
-    pub fn store_context(&mut self, taps: *const f32, tap_stride_rows: usize, m: usize) {
+    /// into the 5 layers' 2048-row sliding context KV rings, starting at absolute sequence
+    /// position `pos0`.
+    pub fn store_context(
+        &mut self,
+        taps: *const f32,
+        tap_stride_rows: usize,
+        m: usize,
+        pos0: usize,
+    ) {
         if m == 0 {
             return;
         }
         assert!(m <= DF2_XS);
         hip::set_device(self.dev);
-        let pos0 = self.ctx_pos;
+        // The position upload below is async and reads `host_ctx_pos` at execution time, so
+        // drain the stream first: a previous `store_context` call's copy must finish before
+        // this one overwrites the value.
+        hip::sync(self.s);
         self.host_ctx_pos[0] = i32::try_from(pos0).expect("drafter ctx_pos overflow");
-        // SAFETY: `self.host_ctx_pos` is heap-pinned on `self`; callers synchronize `self.s`
-        // before the next `store_context` call or drop.
+        // SAFETY: `self.host_ctx_pos` is heap-pinned on `self`; the `hip::sync` above
+        // guarantees the prior copy completed, and this buffer outlives the engine.
         unsafe {
             self.ctx_pos_buf
                 .upload(self.host_ctx_pos.as_slice(), self.s)
@@ -396,7 +400,6 @@ impl DFlash2Drafter {
                 );
             }
         }
-        self.ctx_pos += m;
     }
 
     fn launch_draft_hidden_kernels(&self, embed_u8: *const u8, embed_scale: *const u16) {

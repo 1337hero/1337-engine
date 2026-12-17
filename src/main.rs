@@ -1364,7 +1364,7 @@ fn serve_cmd(dir: &Path, args: &[String]) -> ExitCode {
         sched::Config {
             draft_n: effective_draft,
             ctx,
-            chunk: 64,
+            chunk: 512,
         },
     )
     .run(rx);

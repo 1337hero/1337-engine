@@ -667,5 +667,6 @@ unsafe extern "C" {
         out_i: *mut i32,
         out_v: *mut f32,
         out_stats: *mut f32,
+        rows: i32,
     );
 }

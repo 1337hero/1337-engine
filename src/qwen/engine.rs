@@ -8,7 +8,7 @@ use std::time::Instant;
 use crate::fitq::Fitq;
 use crate::hip::{self, CapturedGraph, DevBuf, Event, FinegrainedBuf, Stream};
 use crate::qwen::PleHasher;
-use crate::qwen::dflash::{DF2_DRAFT_K, DFlash2Drafter};
+use crate::qwen::dflash::{DF2_DRAFT_K, DF2_WINDOW, DF2_XS, DFlash2Drafter};
 use crate::qwen::forward::{GraphKey, HeadMode};
 use crate::qwen::geom::{
     AttnKind, FfnKind, IDX_SEL_STRIDE, MoeShardMode, PlePlacement, QwenGeom, ResidualKind,
@@ -19,12 +19,21 @@ use crate::qwen::weights::{
     load_ple_hash_meta_at,
 };
 use crate::sampler::{Rng, SampleParams, sample_from_top_candidates};
-use crate::sched::{RowOut, ServeBackend, StepMode};
+use crate::sched::{RowOut, SampleTopK, ServeBackend, StepMode};
 
-pub(crate) const MAX_BATCH: usize = 256;
+pub(crate) const MAX_BATCH: usize = 512;
 pub(crate) const VERIFY_MAX_BATCH: usize = 16;
 const SAMPLE_PARTS: usize = 64;
-const SAMPLE_K_MAX: usize = 256;
+pub(super) const SAMPLE_K_MAX: usize = 256;
+pub(super) const SAMPLE_ROWS_MAX: usize = VERIFY_MAX_BATCH;
+
+/// Per-rank top-K candidates downloaded alongside `best` after each scored forward.
+pub(super) struct RankTopK {
+    pub(super) ids: Vec<i32>,
+    pub(super) vals: Vec<f32>,
+    pub(super) stats: Vec<f32>,
+    pub(super) k_shard: usize,
+}
 
 pub(super) struct P2pRank {
     pub(super) scratch: FinegrainedBuf<f32>,
@@ -153,6 +162,9 @@ pub struct QwenEngine {
     pub(super) last_scored_rows: usize,
     pub(super) pos: usize,
     pub(super) max_ctx: usize,
+    pub(super) prompt_len: Option<usize>,
+    pub(super) pending_taps: Option<(usize, usize, usize)>,
+    pub(super) sample_cache: Vec<RankTopK>,
 }
 
 impl QwenEngine {
@@ -403,12 +415,12 @@ impl QwenEngine {
                 top16_part_v: DevBuf::new(DF2_DRAFT_K * 256),
                 top16_cand: DevBuf::new(DF2_DRAFT_K * 16),
                 top16_unary: DevBuf::new(DF2_DRAFT_K * 16),
-                sample_part_i: DevBuf::new(SAMPLE_PARTS * SAMPLE_K_MAX),
-                sample_part_v: DevBuf::new(SAMPLE_PARTS * SAMPLE_K_MAX),
-                sample_part_stats: DevBuf::new(SAMPLE_PARTS * 2),
-                sample_out_i: DevBuf::new(SAMPLE_K_MAX),
-                sample_out_v: DevBuf::new(SAMPLE_K_MAX),
-                sample_out_stats: DevBuf::new(2),
+                sample_part_i: DevBuf::new(SAMPLE_ROWS_MAX * SAMPLE_PARTS * SAMPLE_K_MAX),
+                sample_part_v: DevBuf::new(SAMPLE_ROWS_MAX * SAMPLE_PARTS * SAMPLE_K_MAX),
+                sample_part_stats: DevBuf::new(SAMPLE_ROWS_MAX * SAMPLE_PARTS * 2),
+                sample_out_i: DevBuf::new(SAMPLE_ROWS_MAX * SAMPLE_K_MAX),
+                sample_out_v: DevBuf::new(SAMPLE_ROWS_MAX * SAMPLE_K_MAX),
+                sample_out_stats: DevBuf::new(SAMPLE_ROWS_MAX * 2),
                 sdma_send_f16: DevBuf::new(if tp > 1 { MAX_BATCH * hidden } else { 0 }),
                 sdma_recv_f16: [
                     DevBuf::new(if tp > 1 { MAX_BATCH * hidden } else { 0 }),
@@ -495,6 +507,9 @@ impl QwenEngine {
             last_scored_rows: 0,
             pos: 0,
             max_ctx,
+            prompt_len: None,
+            pending_taps: None,
+            sample_cache: Vec::new(),
         })
     }
 
@@ -539,9 +554,9 @@ impl QwenEngine {
         if let Some(h) = &mut self.ple_hasher {
             h.reset();
         }
-        if let Some(dr) = &mut self.drafter {
-            dr.reset();
-        }
+        self.pending_taps = None;
+        self.prompt_len = None;
+        self.sample_cache.clear();
         self.last_scored_rows = 0;
         self.pos = 0;
     }
@@ -1180,7 +1195,51 @@ impl QwenEngine {
         v
     }
 
-    fn prefill_chunks(&mut self, tokens: &[u32], score_last: bool) -> Result<Vec<u32>, String> {
+    /// Rows of a `b`-token chunk whose taps belong in the drafter's sliding context window,
+    /// as `(row_offset, row_count)` relative to the chunk. `None` when the chunk lies entirely
+    /// before the window (or no prompt is in flight, in which case every row counts).
+    pub(super) fn tap_window(&self, b: usize) -> Option<(usize, usize)> {
+        let Some(p) = self.prompt_len else {
+            return Some((0, b));
+        };
+        let end = self.pos + b;
+        let start = p.saturating_sub(DF2_WINDOW);
+        if end <= start {
+            return None;
+        }
+        let row_off = start.saturating_sub(self.pos);
+        Some((row_off, end - start.max(self.pos)))
+    }
+
+    /// Store the taps captured by the previous committed forward into the drafter's context
+    /// rings, in `DF2_XS`-row slices. Called at the start of the next forward so the store
+    /// lands after the caller has had its chance to stream tokens.
+    pub(super) fn flush_pending_taps(&mut self) {
+        let Some((row_off, rows, pos0)) = self.pending_taps.take() else {
+            return;
+        };
+        let Some(dr) = self.drafter.as_mut() else {
+            return;
+        };
+        let hidden = self.geom.hidden;
+        let mut done = 0;
+        while done < rows {
+            let n = (rows - done).min(DF2_XS);
+            // SAFETY: `tap_buf` holds `5 * MAX_BATCH * hidden` floats on rank 0; the window
+            // rows were captured by the previous forward on rank 0's stream, which is
+            // ordered before this enqueue.
+            let base = unsafe { self.ranks[0].tap_buf.ptr().add((row_off + done) * hidden) };
+            dr.store_context(base, MAX_BATCH, n, pos0 + done);
+            done += n;
+        }
+    }
+
+    fn prefill_chunks(
+        &mut self,
+        tokens: &[u32],
+        score_last: bool,
+        sample_k: SampleTopK,
+    ) -> Result<Vec<u32>, String> {
         if tokens.is_empty() {
             return Err("prefill requires at least 1 token".into());
         }
@@ -1188,7 +1247,7 @@ impl QwenEngine {
         let mut last_am = Vec::new();
         for (ci, chunk) in tokens.chunks(MAX_BATCH).enumerate() {
             let head = if score_last && ci + 1 == n_chunks {
-                HeadMode::LastRow
+                HeadMode::LastRow { sample_k }
             } else {
                 HeadMode::None
             };
@@ -1197,11 +1256,15 @@ impl QwenEngine {
                 last_am = am;
             }
         }
+        if score_last {
+            self.prompt_len = None;
+        }
         Ok(last_am)
     }
 
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<u32, String> {
-        let am = self.prefill_chunks(tokens, true)?;
+        self.prompt_len = Some(tokens.len());
+        let am = self.prefill_chunks(tokens, true, SampleTopK::None)?;
         am.last()
             .copied()
             .ok_or_else(|| "empty argmax from final prefill chunk".into())
@@ -1212,6 +1275,7 @@ impl QwenEngine {
             return Err("score requires at least 2 tokens".into());
         }
         self.reset();
+        self.prompt_len = Some(tokens.len());
         let vocab = self.geom.vocab;
         let mut total_nll = 0.0f64;
         let mut count = 0usize;
@@ -1237,9 +1301,19 @@ impl QwenEngine {
         Ok((total_nll / count as f64, count))
     }
 
-    /// Sample one token for `row` using GPU per-rank top-K + softmax stats reduction, avoiding
-    /// the full `1 MB/row` FP32 logit DtoH transfer. Returns `None` without advancing `rng`
-    /// when `top_k > 256` or when `top_k == 0` with neither `top_p` nor `min_p` bounded by top-256.
+    /// B=1 decode step with in-kernel state commit: no verify snapshots, no rollback pass.
+    fn decode_one(&mut self, token: u32, sample_k: SampleTopK) -> Result<u32, String> {
+        let (am, _) =
+            self.forward_chunk_with_head(&[token], HeadMode::LastRow { sample_k }, None)?;
+        am.first()
+            .copied()
+            .ok_or_else(|| "decode step scored no rows".to_string())
+    }
+
+    /// Sample one token for `row` from the per-rank top-K candidates downloaded with the last
+    /// scored forward (or a single-row GPU reduction when the last forward ran without
+    /// pre-batched sampling). Returns `None` without advancing `rng` when `top_k > 256` or when
+    /// `top_k == 0` with neither `top_p` nor `min_p` bounded by top-256.
     pub fn sample_row_gpu(&self, row: usize, params: &SampleParams, rng: &mut Rng) -> Option<u32> {
         assert!(
             row < self.last_scored_rows,
@@ -1258,48 +1332,69 @@ impl QwenEngine {
             return None;
         }
 
-        for r in &self.ranks {
-            let k_shard = k_req.min(r.w.vocab_n);
-            hip::set_device(r.dev);
-            // SAFETY: `row < self.last_scored_rows <= MAX_BATCH` and `r.logits` holds
-            // `MAX_BATCH * r.w.vocab_n` floats; all `sample_*` buffers live on `r.dev`.
-            unsafe {
-                let row_ptr = r.logits.ptr().add(row * r.w.vocab_n);
-                hip::fk_sample_topk_shard(
-                    r.s,
-                    row_ptr,
-                    r.w.vocab_n as i32,
-                    r.w.vocab0 as i32,
-                    k_shard as i32,
-                    r.sample_part_i.ptr(),
-                    r.sample_part_v.ptr(),
-                    r.sample_part_stats.ptr(),
-                    r.sample_out_i.ptr(),
-                    r.sample_out_v.ptr(),
-                    r.sample_out_stats.ptr(),
-                );
-            }
-        }
-
         let mut merged: Vec<(u32, f32)> = Vec::with_capacity(self.ranks.len() * k_req);
         let mut shard_stats: Vec<(f64, f64)> = Vec::with_capacity(self.ranks.len());
-        for r in &self.ranks {
-            let k_shard = k_req.min(r.w.vocab_n);
-            hip::set_device(r.dev);
-            let mut ids = vec![0i32; k_shard];
-            let mut vals = vec![0.0f32; k_shard];
-            let mut stats = [0.0f32; 2];
-            // SAFETY: host buffers remain live and unaccessed until `hip::sync(r.s)` below.
-            unsafe {
-                r.sample_out_i.download(&mut ids, r.s);
-                r.sample_out_v.download(&mut vals, r.s);
-                r.sample_out_stats.download(&mut stats, r.s);
+
+        let cache_ready = self.sample_cache.len() == self.ranks.len()
+            && self.sample_cache.iter().zip(&self.ranks).all(|(c, r)| {
+                c.k_shard >= k_req.min(r.w.vocab_n)
+                    && (row + 1) * c.k_shard <= c.ids.len()
+                    && (row + 1) * 2 <= c.stats.len()
+            });
+
+        if cache_ready {
+            for c in &self.sample_cache {
+                let k = c.k_shard;
+                for j in 0..k {
+                    let id = c.ids[row * k + j];
+                    if id >= 0 && (id as usize) < self.geom.vocab {
+                        merged.push((id as u32, c.vals[row * k + j]));
+                    }
+                }
+                shard_stats.push((c.stats[2 * row] as f64, c.stats[2 * row + 1] as f64));
             }
-            hip::sync(r.s);
-            shard_stats.push((stats[0] as f64, stats[1] as f64));
-            for (&id, &v) in ids.iter().zip(&vals) {
-                if id >= 0 && (id as usize) < self.geom.vocab {
-                    merged.push((id as u32, v));
+        } else {
+            for r in &self.ranks {
+                let k_shard = k_req.min(r.w.vocab_n);
+                hip::set_device(r.dev);
+                // SAFETY: `row < self.last_scored_rows <= MAX_BATCH` and `r.logits` holds
+                // `MAX_BATCH * r.w.vocab_n` floats; all `sample_*` buffers live on `r.dev`.
+                unsafe {
+                    let row_ptr = r.logits.ptr().add(row * r.w.vocab_n);
+                    hip::fk_sample_topk_shard(
+                        r.s,
+                        row_ptr,
+                        r.w.vocab_n as i32,
+                        r.w.vocab0 as i32,
+                        k_shard as i32,
+                        r.sample_part_i.ptr(),
+                        r.sample_part_v.ptr(),
+                        r.sample_part_stats.ptr(),
+                        r.sample_out_i.ptr(),
+                        r.sample_out_v.ptr(),
+                        r.sample_out_stats.ptr(),
+                        1,
+                    );
+                }
+            }
+            for r in &self.ranks {
+                let k_shard = k_req.min(r.w.vocab_n);
+                hip::set_device(r.dev);
+                let mut ids = vec![0i32; k_shard];
+                let mut vals = vec![0.0f32; k_shard];
+                let mut stats = [0.0f32; 2];
+                // SAFETY: host buffers remain live and unaccessed until `hip::sync(r.s)` below.
+                unsafe {
+                    r.sample_out_i.download(&mut ids, r.s);
+                    r.sample_out_v.download(&mut vals, r.s);
+                    r.sample_out_stats.download(&mut stats, r.s);
+                }
+                hip::sync(r.s);
+                shard_stats.push((stats[0] as f64, stats[1] as f64));
+                for (&id, &v) in ids.iter().zip(&vals) {
+                    if id >= 0 && (id as usize) < self.geom.vocab {
+                        merged.push((id as u32, v));
+                    }
                 }
             }
         }
@@ -1331,6 +1426,10 @@ impl ServeBackend for QwenEngine {
         QwenEngine::reset(self);
     }
 
+    fn prefill_len(&mut self, prompt_len: usize) {
+        self.prompt_len = Some(prompt_len);
+    }
+
     fn step(&mut self, groups: &[(usize, &[u32], StepMode)]) -> Vec<RowOut> {
         assert_eq!(
             groups.len(),
@@ -1340,21 +1439,30 @@ impl ServeBackend for QwenEngine {
         let (_, tokens, mode) = groups[0];
         match mode {
             StepMode::PrefillOnly => {
-                self.prefill_chunks(tokens, false)
+                self.prefill_chunks(tokens, false, SampleTopK::None)
                     .expect("qwen prefill chunk");
                 Vec::new()
             }
-            StepMode::PrefillLast => self
-                .prefill_chunks(tokens, true)
+            StepMode::PrefillLast(sample_k) => self
+                .prefill_chunks(tokens, true, sample_k)
                 .expect("qwen prefill final chunk")
                 .into_iter()
                 .map(|token| RowOut { token })
                 .collect(),
-            StepMode::VerifyAll => {
+            StepMode::VerifyAll(sample_k) => {
                 self.last_verify_tokens.clear();
                 self.last_verify_tokens.extend_from_slice(tokens);
-                let am = self.verify_block(tokens).expect("qwen verify block");
+                let am = self
+                    .verify_block_with_sample(tokens, sample_k)
+                    .expect("qwen verify block");
                 am.into_iter().map(|token| RowOut { token }).collect()
+            }
+            StepMode::DecodeOne(sample_k) => {
+                assert_eq!(tokens.len(), 1, "DecodeOne scores exactly one row");
+                let token = self
+                    .decode_one(tokens[0], sample_k)
+                    .expect("qwen decode step");
+                vec![RowOut { token }]
             }
         }
     }
