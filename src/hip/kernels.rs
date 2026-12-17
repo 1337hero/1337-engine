@@ -623,6 +623,23 @@ unsafe extern "C" {
         expert_start: i32,
         expert_end: i32,
     );
+    pub fn fk_moe_route_group(
+        s: Stream,
+        logits: *const f32,
+        tok_idx: *mut i32,
+        exp_ids: *mut i32,
+        exp_weights: *mut f32,
+        n_groups: *mut i32,
+        grp_exp: *mut i32,
+        grp_cnt: *mut i32,
+        grp_pairs: *mut i32,
+        grp_toks: *mut i32,
+        b: i32,
+        top_k: i32,
+        expert_start: i32,
+        expert_end: i32,
+        n_local_experts: i32,
+    );
     pub fn fk_moe_swiglu_had_quant(
         s: Stream,
         gu_y: *const f32,

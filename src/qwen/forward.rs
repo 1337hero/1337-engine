@@ -548,6 +548,7 @@ impl QwenEngine {
                 let n_pairs = (b * top_k) as i32;
                 let gu_rows = (2 * moe.inter_local) as i32;
                 let xs = i32::try_from((b * top_k).max(b)).expect("MoE xs overflow");
+                let merged_route = n_experts == 256 && top_k <= 16 && b > 1;
                 // SAFETY: all MoE weight, routing, and scratch buffers live on `r.dev`.
                 unsafe {
                     hip::fk_bf16_gemm(
@@ -560,18 +561,38 @@ impl QwenEngine {
                         b as i32,
                         n_experts as i32,
                     );
-                    hip::fk_moe_route(
-                        r.s,
-                        r.router_logits.ptr(),
-                        r.moe_tok_idx.ptr(),
-                        r.moe_exp_ids.ptr(),
-                        r.moe_weights.ptr(),
-                        b as i32,
-                        n_experts as i32,
-                        top_k as i32,
-                        moe.expert_offset as i32,
-                        (moe.expert_offset + moe.n_local_experts) as i32,
-                    );
+                    if merged_route {
+                        hip::fk_moe_route_group(
+                            r.s,
+                            r.router_logits.ptr(),
+                            r.moe_tok_idx.ptr(),
+                            r.moe_exp_ids.ptr(),
+                            r.moe_weights.ptr(),
+                            r.moe_n_groups.ptr(),
+                            r.moe_grp_exp.ptr(),
+                            r.moe_grp_cnt.ptr(),
+                            r.moe_grp_pairs.ptr(),
+                            r.moe_grp_toks.ptr(),
+                            b as i32,
+                            top_k as i32,
+                            moe.expert_offset as i32,
+                            (moe.expert_offset + moe.n_local_experts) as i32,
+                            moe.n_local_experts as i32,
+                        );
+                    } else {
+                        hip::fk_moe_route(
+                            r.s,
+                            r.router_logits.ptr(),
+                            r.moe_tok_idx.ptr(),
+                            r.moe_exp_ids.ptr(),
+                            r.moe_weights.ptr(),
+                            b as i32,
+                            n_experts as i32,
+                            top_k as i32,
+                            moe.expert_offset as i32,
+                            (moe.expert_offset + moe.n_local_experts) as i32,
+                        );
+                    }
                     hip::fk_had_quant(
                         r.s,
                         r.mixed.ptr(),
@@ -656,18 +677,20 @@ impl QwenEngine {
                         );
                     } else {
                         let max_g = n_pairs.min(moe.n_local_experts as i32 + (n_pairs / 16));
-                        hip::fk_moe_group(
-                            r.s,
-                            r.moe_tok_idx.ptr(),
-                            r.moe_exp_ids.ptr(),
-                            n_pairs,
-                            moe.n_local_experts as i32,
-                            r.moe_n_groups.ptr(),
-                            r.moe_grp_exp.ptr(),
-                            r.moe_grp_cnt.ptr(),
-                            r.moe_grp_pairs.ptr(),
-                            r.moe_grp_toks.ptr(),
-                        );
+                        if !merged_route {
+                            hip::fk_moe_group(
+                                r.s,
+                                r.moe_tok_idx.ptr(),
+                                r.moe_exp_ids.ptr(),
+                                n_pairs,
+                                moe.n_local_experts as i32,
+                                r.moe_n_groups.ptr(),
+                                r.moe_grp_exp.ptr(),
+                                r.moe_grp_cnt.ptr(),
+                                r.moe_grp_pairs.ptr(),
+                                r.moe_grp_toks.ptr(),
+                            );
+                        }
                         hip::fk_moe_grouped(
                             r.s,
                             moe.gu_streams.ptr(),
