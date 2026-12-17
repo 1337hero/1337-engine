@@ -23,6 +23,4 @@ __pycache__/
 # research notes, not product
 PROMPT.md
 PLAN.md
-THEORY.md
-MODEL_CARD.md
 ledger.jsonl
