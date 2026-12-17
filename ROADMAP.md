@@ -13,11 +13,11 @@ FITQ-native inference server for hybrid Qwen models on AMD Radeon AI PRO R9700 (
 
 All benchmarks target ArchBox (3x R9700, 96 GB total VRAM, 128 GB DDR4) using local BF16 checkpoints converted with `fitq` (`--role-widths`, `rot_in = 128`).
 
-| Tier | Model | Arch (`3 GDN : 1 Attn`) | Target TP | Current `1337` | Radiance R9700 baseline | Goal |
+| Tier | Model | Arch (`3 GDN : 1 Attn`) | Target TP | Current `1337` | Radiance / Saber baseline | Goal |
 |---|---|---|---|---|---|---|
-| Dense | `Qwen3.8-27B` | 64L (`qwen3_5`), 1-stream RMS, dense GQA, SwiGLU | `TP=1, 2, 3` | Parity verified (`0.99998` cos vs CPU oracle); `plain8`: `36.4 tok/s` B=1 (`27.5 ms`), `1,724 tok/s` prefill (`TP=2`, HIP graphs) | `59-74 tok/s` (TP=2) | Match or beat Radiance on TP=2; scale to TP=3 |
-| Mid MoE | `Qwen4-35B-A3B` | 40L (`qwen4_moe`), 4-stream HC, QSA, 256 exp, L1 PLE | `TP=2` | `104.8 tok/s` B=1 (`9.54 ms`), `192.0 tok/s` greedy DFlash2 (3.85 accept), `16.37 ms` B=8 verify, `4,052 tok/s` prefill | `111 tok/s` B=1, `319-381 tok/s` DFlash2, `9.9k tok/s` prefill | `110+ tok/s` B=1, `400+ tok/s` tree spec, `10k+ tok/s` prefill |
-| Big MoE | `Qwen3.8-Flash-Next` | 48L (`qwen4_exp`), 4-stream HC, QSA, 512 exp, L1 PLE | `TP=3` | Engine/planner ready (`qwen4_exp`, `TP=3`, host PLE); no local checkpoint yet | `203.8 tok/s` (TP=2, PCIe-bound) | 100% VRAM experts on TP=3 (`~21 GiB/card`), host-pinned L1 PLE, `250+ tok/s` |
+| Dense | `Qwen3.8-27B` | 64L (`qwen3_5`), 1-stream RMS, dense GQA, SwiGLU | `TP=1, 2, 3` | Parity verified (`0.99998` cos vs CPU oracle); `plain8` `serve`: `36.4 tok/s` B=1 (`28.3 ms`), `1,708 tok/s` prefill (`TP=2`, HIP graphs) | Radiance `59-74 tok/s` (TP=2) | Match or beat Radiance on TP=2; scale to TP=3 |
+| Mid MoE | `Qwen4-35B-A3B` | 40L (`qwen4_moe`), 4-stream HC, QSA, 256 exp, L1 PLE | `TP=2` | `110.8 tok/s` B=1 (`9.02 ms`), `192.5 tok/s` greedy DFlash2, `serve` `T=0.7`: `18.88 ms` update p50 (`53.8 ms` TTFT), `4,061 tok/s` prefill (`<=6k`), `1,625 tok/s` `@47k` | Radiance `319-381 tok/s`; Saber FITQ `440 tok/s` (`9.4 ms` upd, `11.4k-15.1k` prefill) | `110+ tok/s` B=1, `440+ tok/s` tree spec, `11k+ tok/s` prefill |
+| Big MoE | `Qwen3.8-Flash-Next` | 48L (`qwen4_exp`), 4-stream HC, QSA, 512 exp, L1 PLE | `TP=3` | Engine/planner ready (`qwen4_exp`, `TP=3`, host PLE); no local checkpoint yet | Radiance `203.8 tok/s` (TP=2, PCIe-bound) | 100% VRAM experts on TP=3 (`~21 GiB/card`), host-pinned L1 PLE, `250+ tok/s` |
 
 ## Stage 1: unified Qwen geometry, `TP=1/2/3`, and BAR1 P2P
 
@@ -62,10 +62,10 @@ QSA layer, 40 layers, `TP=2`) and stop guessing at the kernel ISA.
 
 ## Stage 2: RDNA4 decode and prefill speed
 
-> **Status:** Complete. All four deliverables landed and passed full CPU/GPU/oracle parity (`qwen4_prefill_vs_decode_state_parity` `cos=1.0000000, max_abs=0.0000000`, `qwen4_dflash2_lossless_greedy_parity`, `qwen38_27b_gpu_vs_oracle_and_tp_parity`):
-> - Server-admitted `B<=8` decode and `B<=16` verify HIP graphs + GPU top-K/softmax-stats sampling (`fk_sample_topk_shard`, `<=2 KB/row` DtoH with exact CPU parity).
-> - Decode/verify kernel optimization: 512-thread `hc_norm_quant_inject` & `had_quant_2048`, zero-barrier wave32 `had_quant_128` & `moe_route_256`, 8-warp `moe_down_unrot_reduce_k8`, 512-thread `float4` `rmsnorm`, 64-block `argmax_fast` -> `Qwen4-35B-A3B` `B=1` `9.54 ms/step` (`104.8 tok/s`), `B=8` `16.37 ms/step` (`488.8 tok/s` ceiling), greedy DFlash2 `192.0 tok/s`; `Qwen3.8-27B` `B=1` `27.48 ms/step` (`36.4 tok/s`).
-> - Dedicated `B>=64` (`MAX_BATCH=256`) prefill path: `NW=8` `M=64` plain8 WMMA, dual-tiled HC, 32×32 BF16 WMMA, 1-pass `moe_group`, FP16 SDMA P2P, chunk=64 BF16-WMMA WY GDN, and FP16-WMMA FlashAttention-2 -> `Qwen4-35B-A3B` prefill `709` -> `4,052 tok/s` (`5.72×`), `Qwen3.8-27B` `668` -> `1,724 tok/s` (`2.58×`).
+> **Status:** Complete. All four deliverables and the `serve` parity fixes landed and passed CPU/GPU/oracle gates (`qwen4_prefill_vs_decode_state_parity` `cos=1.0000000, max_abs=0.0000000`, `qwen4_dflash2_lossless_greedy_parity`, `qwen38_27b_gpu_vs_oracle_and_tp_parity`):
+> - Server-admitted `B<=8` decode and `B<=16` verify HIP graphs + graph-captured batched GPU top-K/softmax-stats sampling (`SampleTopK::{None, Top32, Top256}`, `<=2 KB/rank` DtoH for `top_k<=32`, `0 ms` greedy overhead, exact CPU parity) + `StepMode::DecodeOne` in-kernel commit path when `draft_n == 0`.
+> - Decode/verify kernel optimization: 1024-thread `hc_norm_quant_inject` & `had_quant_2048`, `BT=4` IU8-WMMA `hc_up_combine` with 0-ULP `BT=1` reduction parity, exact-order `KS=4` `plain8_sdot4`, `BT=4` `bf16_gemm` & `shared_gate_up_swiglu`, zero-barrier wave32 `had_quant_128` & `moe_route_256`, 8-warp `moe_down_unrot_reduce_k8`, 512-thread `float4` `rmsnorm`, and 64-block `argmax_fast` -> `Qwen4-35B-A3B` `B=1` `9.02 ms/step` (`110.8 tok/s`), greedy DFlash2 `192.5 tok/s`; `Qwen3.8-27B` `B=1` `serve` `28.3 ms/step` (`36.4 tok/s`).
+> - Dedicated `B>=64` (`MAX_BATCH=512`) prefill path + sliding-window deferred DFlash2 `store_context`: `NW=8` `M=64` plain8 WMMA, dual-tiled HC, 32x32 BF16 WMMA, 1-pass `moe_group`, FP16 SDMA P2P, chunk=64 BF16-WMMA WY GDN, and FP16-WMMA FlashAttention-2 -> `Qwen4-35B-A3B` served TTFT `89.3` -> `53.8 ms`, `T=0.7` update p50 `22.49` -> `18.88 ms`, served prefill `1,675` -> `4,061 tok/s` (`<=6k` depth); `Qwen3.8-27B` served prefill `1,708 tok/s`.
 
 Hit Radiance-class raw step latency and prefill throughput across all three models at once.
 
@@ -76,6 +76,17 @@ Hit Radiance-class raw step latency and prefill throughput across all three mode
   - `M=32/64` tiled INT8 WMMA GEMM and grouped MoE prefill so FITQ tiles decode once per prompt tile instead of once per row.
   - Chunked parallel GDN scan (`chunk = 64`).
   - Dense causal attention fast-path when `pos <= 2051` (exact match to QSA below budget 2048) and selective last-token `lm_head`.
+
+## Stage 2.5: Saber-class step latency and long-context prefill
+
+Close the remaining `18.9 ms` -> `~9.5 ms` DFlash2 update gap and `1.6k` -> `11k+ tok/s` above-budget QSA prefill gap against Saber Engine on the same `Qwen4-35B-A3B-FITQ` checkpoint before adding tree speculation.
+
+- Store GDN recurrent state in FP16 (`31.5 MB` across two cards so it fits inside RDNA4's 64 MB Infinity Cache) and replace the `504 MB/step` 8-row FP32 verify snapshots and 30-layer `hipMemcpyAsync` commit copies with a single multi-layer state-advance or base+replay launch (`~1.3 ms/step`).
+- Shard the 5-layer DFlash2 drafter across `TP=2`, fuse `conv + quant`, `silu + quant`, and `qkv + table RoPE`, and merge the `top16` candidate seam on-card over BAR1 P2P so drafting runs as one `TP=2` graph with a single `28-byte` DtoH readback (`~2.2 ms/step`).
+- Replace non-posted BAR1 pull FP32 allreduces with posted BAR1 push BF16 writes fused into `out_proj` and `o_proj` epilogues, stage `rot_in = 128` Hadamard + `int8` quantization inside the trunk GEMM's LDS prologue, and collapse HyperConnection mixing from 4 launches to 2 (`~2.5 ms/step`).
+- Quantize `exact` BF16 shared experts (`240 MB`) in memory on load or fuse shared + routed back-half reduction, and use LDS-only `s_barrier` slab prefetch in grouped MoE (`~1.2 ms/step`).
+- Build block-union sparse QSA prefill (`pos > 2048`): score and union top-K KV blocks across 64 query rows per tile, run FP16-WMMA FlashAttention over the selected blocks, and raise prefill batch tiling to `1024..2048` (`1.6k` -> `11k-14k tok/s` at `8k-64k` depth).
+- Exit gate: zero-diff greedy parity (`cos = 1.0000000` prefill-vs-decode and lossless DFlash2 chain parity), `<= 10.5 ms` served `B=8` DFlash2 update p50 (`330+ tok/s` chain decode before Stage 3 tree speculation), and `10k+ tok/s` served prefill from `2k` through `64k` depth.
 
 ## Stage 3: tree speculation and native MTP
 
