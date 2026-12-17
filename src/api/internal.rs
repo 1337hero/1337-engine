@@ -1,6 +1,7 @@
 //! Internal request type that all API adapters translate to.
 
 use crate::sampler::{SampleParams, TokenLogprob};
+use crate::sched::Error;
 use crate::tokenizer::Tokenizer;
 use serde_json::{Map, Value};
 
@@ -110,25 +111,37 @@ pub fn merge_kwargs(base: &Map<String, Value>, extra: Option<&Value>) -> Map<Str
     m
 }
 
-pub fn openai_error(message: &str, error_type: &str, code: Option<&str>) -> Value {
-    let mut err = serde_json::json!({
+pub fn openai_error_body(err: &Error) -> Value {
+    let (kind, param) = match err {
+        Error::Invalid { param, .. } => ("invalid_request_error", *param),
+        Error::Unsupported { param, .. } => ("invalid_request_error", Some(*param)),
+        Error::PromptTooLong { .. } => ("invalid_request_error", None),
+        Error::AtCapacity | Error::Stopped => ("server_error", None),
+    };
+    let mut body = serde_json::json!({
         "error": {
-            "message": message,
-            "type": error_type
+            "message": err.to_string(),
+            "type": kind
         }
     });
-    if let Some(c) = code {
-        err["error"]["code"] = Value::String(c.to_string());
+    if let Some(param) = param {
+        body["error"]["param"] = Value::String(param.to_string());
     }
-    err
+    body
 }
 
-pub fn anthropic_error(error_type: &str, message: &str) -> Value {
+pub fn anthropic_error_body(err: &Error) -> Value {
+    let kind = match err {
+        Error::Invalid { .. } | Error::Unsupported { .. } | Error::PromptTooLong { .. } => {
+            "invalid_request_error"
+        }
+        Error::AtCapacity | Error::Stopped => "overloaded_error",
+    };
     serde_json::json!({
         "type": "error",
         "error": {
-            "type": error_type,
-            "message": message
+            "type": kind,
+            "message": err.to_string()
         }
     })
 }
