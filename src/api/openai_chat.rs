@@ -10,12 +10,12 @@ use serde_json::{Map, Value, json};
 
 use crate::chat::ChatTemplate;
 use crate::sampler::SampleParams;
-use crate::sched::{Done, Event};
+use crate::sched::{Done, Error, Event};
 use crate::tokenizer::Tokenizer;
 
 use super::internal::{
-    GenRequest, Thinking, extract_sampling, extract_stop, logprob_json, merge_kwargs, openai_error,
-    parse_top_logprobs,
+    GenRequest, Thinking, extract_sampling, extract_stop, logprob_json, merge_kwargs,
+    openai_error_body, parse_top_logprobs,
 };
 use super::toolcall::{ToolCallParser, tool_calls_to_openai};
 
@@ -80,14 +80,20 @@ pub fn parse_request(
     tok: &Tokenizer,
     default_kwargs: &Map<String, Value>,
     defaults: &SampleParams,
-) -> Result<GenRequest, String> {
+) -> Result<GenRequest, Error> {
     if let Some(n) = req.get("n").and_then(Value::as_u64)
         && n > 1
     {
-        return Err("n > 1 is not supported; this model serves one completion per request".into());
+        return Err(Error::Unsupported {
+            param: "n",
+            message: "n > 1 is not supported; this model serves one completion per request".into(),
+        });
     }
 
-    let messages = req.get("messages").ok_or("missing messages")?;
+    let messages = req.get("messages").ok_or_else(|| Error::Invalid {
+        param: Some("messages"),
+        message: "missing messages".into(),
+    })?;
 
     let tools = match req.get("tool_choice") {
         Some(Value::String(s)) if s == "none" => None,
@@ -127,9 +133,17 @@ pub fn parse_request(
         (Some(Value::Bool(true)), top) => Some(top.unwrap_or(0)),
         (None | Some(Value::Null | Value::Bool(false)), None) => None,
         (None | Some(Value::Null | Value::Bool(false)), Some(_)) => {
-            return Err("top_logprobs requires logprobs to be true".into());
+            return Err(Error::Invalid {
+                param: Some("top_logprobs"),
+                message: "top_logprobs requires logprobs to be true".into(),
+            });
         }
-        (Some(_), _) => return Err("logprobs must be a boolean".into()),
+        (Some(_), _) => {
+            return Err(Error::Invalid {
+                param: Some("logprobs"),
+                message: "logprobs must be a boolean".into(),
+            });
+        }
     };
 
     Ok(GenRequest {
@@ -193,7 +207,7 @@ pub fn handle_sync(
     thinking_enabled: bool,
     has_tools: bool,
     logprobs: Option<&Tokenizer>,
-) -> Value {
+) -> Result<Value, Error> {
     let (id, created) = gen_ids();
     let mut split = ThinkSplit::new(thinking_enabled);
     let mut tool_parser = ToolCallParser::new();
@@ -218,6 +232,7 @@ pub fn handle_sync(
                 }
             }
             Event::Done(d) => done_info = Some(d),
+            Event::Error(e) => return Err(e),
         }
     }
 
@@ -228,7 +243,7 @@ pub fn handle_sync(
     calls.extend(found);
 
     let Some(d) = done_info else {
-        return openai_error("engine stopped", "server_error", None);
+        return Err(Error::Stopped);
     };
 
     let mut msg = json!({"role": "assistant"});
@@ -254,7 +269,7 @@ pub fn handle_sync(
         d.finish_reason
     };
 
-    json!({
+    Ok(json!({
         "id": id,
         "object": "chat.completion",
         "created": created,
@@ -271,7 +286,7 @@ pub fn handle_sync(
         }],
         "usage": usage(&d),
         "timings": timings(&d),
-    })
+    }))
 }
 
 /// Handle streaming chat completion. With `logprobs` (see `handle_sync`), each chunk carries the
@@ -354,6 +369,24 @@ pub fn handle_stream(
                 if let Some(tok) = logprobs {
                     scored.extend(l.iter().map(|lp| logprob_json(lp, tok)));
                 }
+            }
+            Event::Error(e) => {
+                let (r, c) = split.push("", true);
+                if !r.is_empty() {
+                    send(
+                        &mut conn,
+                        &chunk(json!({"reasoning_content": r}), Value::Null, &mut scored),
+                    )?;
+                }
+                let (safe_text, _) = tool_parser.push(&c, true);
+                if !safe_text.is_empty() {
+                    send(
+                        &mut conn,
+                        &chunk(json!({"content": safe_text}), Value::Null, &mut scored),
+                    )?;
+                }
+                send(&mut conn, &openai_error_body(&e))?;
+                break;
             }
             Event::Done(d) => {
                 let (r, c) = split.push("", true);

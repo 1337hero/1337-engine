@@ -10,16 +10,16 @@ use serde_json::{Map, Value, json};
 
 use crate::chat::ChatTemplate;
 use crate::sampler::SampleParams;
-use crate::sched::{Done, Event};
+use crate::sched::{Done, Error, Event};
 use crate::tokenizer::Tokenizer;
 
-use super::internal::{GenRequest, Thinking, logprob_json, openai_error, parse_top_logprobs};
+use super::internal::{GenRequest, Thinking, logprob_json, openai_error_body, parse_top_logprobs};
 
 pub fn parse_completion_request(
     req: &Value,
     tok: &Tokenizer,
     defaults: &SampleParams,
-) -> Result<GenRequest, String> {
+) -> Result<GenRequest, Error> {
     let (prompt_text, prompt_ids) = match req.get("prompt") {
         Some(Value::String(s)) => (s.clone(), None),
         Some(Value::Array(arr)) => {
@@ -39,13 +39,23 @@ pub fn parse_completion_request(
                             let id = super::internal::parse_token_id(item, tok)?;
                             text.push_str(&tok.decode(&[id]));
                         }
-                        _ => return Err("prompt entries must be strings or token IDs".into()),
+                        _ => {
+                            return Err(Error::Invalid {
+                                param: Some("prompt"),
+                                message: "prompt entries must be strings or token IDs".into(),
+                            });
+                        }
                     }
                 }
                 (text, None)
             }
         }
-        _ => return Err("missing prompt".into()),
+        _ => {
+            return Err(Error::Invalid {
+                param: Some("prompt"),
+                message: "missing prompt".into(),
+            });
+        }
     };
 
     let f = |k: &str| req.get(k).and_then(Value::as_f64);
@@ -127,7 +137,7 @@ pub fn handle_completion_sync(
     return_tokens: bool,
     n_probs: bool,
     tok: &Tokenizer,
-) -> Value {
+) -> Result<Value, Error> {
     let mut content = String::new();
     let mut tokens: Vec<u32> = Vec::new();
     let mut scored: Vec<Value> = Vec::new();
@@ -140,11 +150,12 @@ pub fn handle_completion_sync(
             }
             Event::Logprobs(l) => scored.extend(l.iter().map(|lp| logprob_json(lp, tok))),
             Event::Done(d) => done_info = Some(d),
+            Event::Error(e) => return Err(e),
         }
     }
 
     let Some(d) = done_info else {
-        return openai_error("engine stopped", "server_error", None);
+        return Err(Error::Stopped);
     };
 
     // TODO: exact return_tokens needs per-token ids from the driver; re-encoding
@@ -173,7 +184,7 @@ pub fn handle_completion_sync(
     if n_probs {
         resp["completion_probabilities"] = Value::Array(scored);
     }
-    resp
+    Ok(resp)
 }
 
 pub fn handle_completion_stream(
@@ -213,6 +224,10 @@ pub fn handle_completion_stream(
                     chunk["tokens"] = Value::Array(vec![]);
                 }
                 send(&mut conn, &chunk)?;
+            }
+            Event::Error(e) => {
+                send(&mut conn, &openai_error_body(&e))?;
+                return Ok(());
             }
             Event::Done(d) => {
                 let stop_type = match d.finish_reason {

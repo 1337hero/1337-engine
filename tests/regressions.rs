@@ -137,6 +137,7 @@ fn oversized_token_ids_are_rejected() {
 }
 fn run_driver(max_tokens: usize, stop: Vec<String>, ctx: usize) -> (String, usize) {
     let run = run_job(max_tokens, stop, ctx, None);
+    assert!(run.error.is_none(), "unexpected rejection: {:?}", run.error);
     assert!(run.logprobs.is_empty());
     assert_eq!(run.logit_reads, 0, "greedy decode downloaded logits");
     (run.text, run.completion_tokens)
@@ -146,6 +147,7 @@ struct Run {
     completion_tokens: usize,
     logprobs: Vec<sampler::TokenLogprob>,
     logit_reads: usize,
+    error: Option<sched::Error>,
 }
 fn run_job(max_tokens: usize, stop: Vec<String>, ctx: usize, logprobs: Option<usize>) -> Run {
     let tok = byte_tok();
@@ -174,7 +176,8 @@ fn run_job(max_tokens: usize, stop: Vec<String>, ctx: usize, logprobs: Option<us
     let thread = std::thread::spawn(move || driver.run(rx));
     let mut text = String::new();
     let mut scored = Vec::new();
-    let completion_tokens;
+    let mut completion_tokens = 0;
+    let mut error = None;
     loop {
         match out.recv_timeout(std::time::Duration::from_secs(2)).unwrap() {
             sched::Event::Text(t) => {
@@ -187,6 +190,10 @@ fn run_job(max_tokens: usize, stop: Vec<String>, ctx: usize, logprobs: Option<us
                 completion_tokens = d.completion_tokens;
                 break;
             }
+            sched::Event::Error(e) => {
+                error = Some(e);
+                break;
+            }
         }
     }
     drop(tx);
@@ -196,6 +203,7 @@ fn run_job(max_tokens: usize, stop: Vec<String>, ctx: usize, logprobs: Option<us
         completion_tokens,
         logprobs: scored,
         logit_reads: logit_reads.load(std::sync::atomic::Ordering::Relaxed),
+        error,
     }
 }
 #[test]
@@ -459,12 +467,12 @@ fn chat_logprobs_serialize_in_sync_and_stream_shapes() {
         })
     };
 
-    let sync = api::openai_chat::handle_sync(events(), "test", false, false, Some(&tok));
+    let sync = api::openai_chat::handle_sync(events(), "test", false, false, Some(&tok)).unwrap();
     assert_eq!(
         sync.pointer("/choices/0/logprobs"),
         Some(&json!({"content": [entry(65), entry(66)], "refusal": null}))
     );
-    let off = api::openai_chat::handle_sync(events(), "test", false, false, None);
+    let off = api::openai_chat::handle_sync(events(), "test", false, false, None).unwrap();
     assert_eq!(off.pointer("/choices/0/logprobs"), Some(&json!(null)));
 
     let stream = |rx: std::sync::mpsc::Receiver<sched::Event>| -> Vec<serde_json::Value> {
@@ -525,7 +533,7 @@ fn completion_and_native_logprobs_serialize() {
         tx.send(sched::Event::Done(done())).unwrap();
         rx
     };
-    let legacy = api::openai_completions::handle_sync(events(), "test", "é:", Some(&tok));
+    let legacy = api::openai_completions::handle_sync(events(), "test", "é:", Some(&tok)).unwrap();
     assert_eq!(
         legacy.pointer("/choices/0/logprobs"),
         Some(&json!({
@@ -536,15 +544,17 @@ fn completion_and_native_logprobs_serialize() {
             "text_offset": [2, 3],
         }))
     );
-    let off = api::openai_completions::handle_sync(events(), "test", "", None);
+    let off = api::openai_completions::handle_sync(events(), "test", "", None).unwrap();
     assert_eq!(off.pointer("/choices/0/logprobs"), Some(&json!(null)));
 
-    let native = api::llama_native::handle_completion_sync(events(), "test", false, true, &tok);
+    let native =
+        api::llama_native::handle_completion_sync(events(), "test", false, true, &tok).unwrap();
     let probs = native["completion_probabilities"].as_array().unwrap();
     assert_eq!(probs.len(), 2);
     assert_eq!(probs[1]["id"], json!(66));
     assert_eq!(probs[1]["top_logprobs"][0]["token"], json!("B"));
-    let off = api::llama_native::handle_completion_sync(events(), "test", false, false, &tok);
+    let off =
+        api::llama_native::handle_completion_sync(events(), "test", false, false, &tok).unwrap();
     assert!(off.get("completion_probabilities").is_none());
 }
 
@@ -779,6 +789,7 @@ fn multi_chunk_prefill_skips_intermediate_lm_head_and_reads_row_zero() {
         match out.recv_timeout(std::time::Duration::from_secs(2)).unwrap() {
             sched::Event::Done(d) => break d.completion_tokens,
             sched::Event::Text(_) | sched::Event::Logprobs(_) => {}
+            sched::Event::Error(e) => panic!("unexpected rejection: {e:?}"),
         }
     };
     drop(tx);
@@ -796,4 +807,327 @@ fn multi_chunk_prefill_skips_intermediate_lm_head_and_reads_row_zero() {
     );
     assert_eq!(*recorded_logit_rows.lock().unwrap(), vec![0, 0]);
     assert_eq!(logit_reads.load(std::sync::atomic::Ordering::Relaxed), 2);
+}
+
+#[test]
+fn boundary_error_maps_status_and_display() {
+    fn assert_std_error<E: std::error::Error + Send + Sync + 'static>() {}
+    assert_std_error::<sched::Error>();
+
+    let err = sched::Error::Invalid {
+        param: None,
+        message: "missing messages".into(),
+    };
+    assert_eq!(err.status(), 400);
+    assert_eq!(err.to_string(), "missing messages");
+    assert_eq!(sched::Error::Stopped.status(), 503);
+    assert_eq!(sched::Error::Stopped.to_string(), "engine stopped");
+    assert_eq!(sched::Error::AtCapacity.status(), 503);
+    assert_eq!(
+        sched::Error::AtCapacity.to_string(),
+        "engine is at capacity"
+    );
+    let too_long = sched::Error::PromptTooLong { got: 5, max: 3 };
+    assert_eq!(too_long.status(), 400);
+    assert_eq!(
+        too_long.to_string(),
+        "prompt is 5 tokens, longer than the model's 3"
+    );
+    let unsupported = sched::Error::Unsupported {
+        param: "n",
+        message: "n > 1 is not supported".into(),
+    };
+    assert_eq!(unsupported.status(), 400);
+    assert_eq!(unsupported.to_string(), "n > 1 is not supported");
+
+    let wrapped: sched::Error = "logprobs must be a boolean".to_string().into();
+    assert_eq!(
+        wrapped,
+        sched::Error::Invalid {
+            param: None,
+            message: "logprobs must be a boolean".into()
+        }
+    );
+}
+
+#[test]
+fn openai_error_bodies_keep_wire_shape() {
+    use serde_json::json;
+    assert_eq!(
+        api::internal::openai_error_body(&sched::Error::Invalid {
+            param: None,
+            message: "missing messages".into()
+        }),
+        json!({"error": {"message": "missing messages", "type": "invalid_request_error"}})
+    );
+    assert_eq!(
+        api::internal::openai_error_body(&sched::Error::Stopped),
+        json!({"error": {"message": "engine stopped", "type": "server_error"}})
+    );
+    assert_eq!(
+        api::internal::openai_error_body(&sched::Error::AtCapacity),
+        json!({"error": {"message": "engine is at capacity", "type": "server_error"}})
+    );
+    assert_eq!(
+        api::internal::openai_error_body(&sched::Error::Unsupported {
+            param: "n",
+            message: "n > 1 is not supported".into()
+        }),
+        json!({"error": {"message": "n > 1 is not supported", "type": "invalid_request_error", "param": "n"}})
+    );
+}
+
+#[test]
+fn anthropic_error_bodies_keep_wire_shape() {
+    use serde_json::json;
+    assert_eq!(
+        api::internal::anthropic_error_body(&sched::Error::Invalid {
+            param: None,
+            message: "missing messages".into()
+        }),
+        json!({"type": "error", "error": {"type": "invalid_request_error", "message": "missing messages"}})
+    );
+    assert_eq!(
+        api::internal::anthropic_error_body(&sched::Error::Stopped),
+        json!({"type": "error", "error": {"type": "overloaded_error", "message": "engine stopped"}})
+    );
+    assert_eq!(
+        api::internal::anthropic_error_body(&sched::Error::PromptTooLong { got: 5, max: 3 }),
+        json!({"type": "error", "error": {"type": "invalid_request_error", "message": "prompt is 5 tokens, longer than the model's 3"}})
+    );
+}
+
+fn first_event(prompt: Vec<u32>, max_tokens: usize, ctx: usize) -> sched::Event {
+    let tok = byte_tok();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (events, out) = std::sync::mpsc::channel();
+    tx.send(sched::Job {
+        prompt,
+        max_tokens,
+        sampling: defaults(),
+        stop: vec![],
+        logprobs: None,
+        tx: events,
+    })
+    .unwrap();
+    let logit_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let driver = sched::Driver::new(
+        engine::Engine::new(logit_reads),
+        tok,
+        1,
+        sched::Config {
+            draft_n: 0,
+            ctx,
+            chunk: 16,
+        },
+    );
+    let thread = std::thread::spawn(move || driver.run(rx));
+    let ev = out.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+    drop(tx);
+    thread.join().unwrap();
+    ev
+}
+
+#[test]
+fn admission_rejects_prompt_that_cannot_fit() {
+    let ev = first_event(vec![1, 2, 3, 4, 5], 10, 3);
+    assert!(matches!(
+        ev,
+        sched::Event::Error(sched::Error::PromptTooLong { got: 5, max: 2 })
+    ));
+}
+
+#[test]
+fn admission_rejects_empty_prompt() {
+    let ev = first_event(vec![], 10, 16);
+    assert!(matches!(
+        ev,
+        sched::Event::Error(sched::Error::Invalid { message, .. }) if message == "prompt is empty"
+    ));
+}
+
+#[test]
+fn admission_capacity_contention_is_retryable() {
+    use crate::sched::{RowOut, ServeBackend, StepMode};
+    struct GatedEngine {
+        inner: engine::Engine,
+        entered: std::sync::mpsc::Sender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+    impl ServeBackend for GatedEngine {
+        fn reset(&mut self, slot: usize) {
+            self.inner.reset(slot);
+        }
+        fn step(&mut self, groups: &[(usize, &[u32], StepMode)]) -> Vec<RowOut> {
+            let _ = self.entered.send(());
+            let _ = self.release.recv();
+            self.inner.step(groups)
+        }
+        fn draft(&mut self, lasts: &[(usize, u32)], n: usize) -> Vec<Vec<u32>> {
+            self.inner.draft(lasts, n)
+        }
+        fn accept(&mut self, slot: usize, n: usize) {
+            self.inner.accept(slot, n);
+        }
+        fn logits(&self, row: usize) -> Vec<f32> {
+            self.inner.logits(row)
+        }
+    }
+
+    let tok = byte_tok();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (events1, out1) = std::sync::mpsc::channel();
+    let (events2, out2) = std::sync::mpsc::channel();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let logit_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let driver = sched::Driver::new(
+        GatedEngine {
+            inner: engine::Engine::new(logit_reads),
+            entered: entered_tx,
+            release: release_rx,
+        },
+        tok,
+        2,
+        sched::Config {
+            draft_n: 0,
+            ctx: 4,
+            chunk: 16,
+        },
+    );
+    let thread = std::thread::spawn(move || driver.run(rx));
+    tx.send(sched::Job {
+        prompt: vec![1],
+        max_tokens: 100,
+        sampling: defaults(),
+        stop: vec![],
+        logprobs: None,
+        tx: events1,
+    })
+    .unwrap();
+    let wait = || {
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap()
+    };
+    wait();
+    release_tx.send(()).unwrap();
+    wait();
+    assert!(matches!(
+        out1.recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap(),
+        sched::Event::Text(_)
+    ));
+    tx.send(sched::Job {
+        prompt: vec![1, 2, 3],
+        max_tokens: 10,
+        sampling: defaults(),
+        stop: vec![],
+        logprobs: None,
+        tx: events2,
+    })
+    .unwrap();
+    drop(release_tx);
+    assert!(matches!(
+        out2.recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap(),
+        sched::Event::Error(sched::Error::AtCapacity)
+    ));
+    drop(tx);
+    thread.join().unwrap();
+}
+
+#[test]
+fn sync_engine_stopped_is_an_error_not_a_body() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    drop(tx);
+    assert_eq!(
+        api::openai_chat::handle_sync(rx, "test", false, false, None),
+        Err(sched::Error::Stopped)
+    );
+}
+
+fn stream_wire(
+    spawn: impl FnOnce(std::net::TcpStream, std::sync::mpsc::Receiver<sched::Event>) + Send + 'static,
+    events: Vec<sched::Event>,
+) -> String {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    let (server, _) = listener.accept().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    for ev in events {
+        tx.send(ev).unwrap();
+    }
+    drop(tx);
+    let t = std::thread::spawn(move || spawn(server, rx));
+    let mut wire = String::new();
+    client.read_to_string(&mut wire).unwrap();
+    t.join().unwrap();
+    wire
+}
+
+#[test]
+fn stream_error_frame_terminates_openai_chat() {
+    use serde_json::json;
+    let wire = stream_wire(
+        |conn, rx| {
+            api::openai_chat::handle_stream(conn, rx, "test", false, false, false, None).unwrap()
+        },
+        vec![sched::Event::Error(sched::Error::PromptTooLong {
+            got: 5,
+            max: 3,
+        })],
+    );
+    let chunks: Vec<serde_json::Value> = wire
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let last = chunks.last().unwrap();
+    assert_eq!(
+        last["error"],
+        json!({"message": "prompt is 5 tokens, longer than the model's 3", "type": "invalid_request_error"})
+    );
+    assert!(wire.ends_with("data: [DONE]\n\n"));
+}
+
+#[test]
+fn stream_error_event_terminates_anthropic() {
+    let wire = stream_wire(
+        |conn, rx| api::anthropic::handle_stream(conn, rx, "test", false, false).unwrap(),
+        vec![sched::Event::Error(sched::Error::Stopped)],
+    );
+    assert!(wire.contains("event: error\n"));
+    let data = wire
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v["type"] == "error")
+        .unwrap();
+    assert_eq!(data["error"]["type"], "overloaded_error");
+    assert_eq!(data["error"]["message"], "engine stopped");
+}
+
+#[test]
+fn stream_error_frame_terminates_llama_native() {
+    let tok = byte_tok();
+    let wire = stream_wire(
+        move |conn, rx| {
+            api::llama_native::handle_completion_stream(conn, rx, "test", false, false, &tok)
+                .unwrap()
+        },
+        vec![sched::Event::Error(sched::Error::AtCapacity)],
+    );
+    let last: serde_json::Value = wire
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .next_back()
+        .unwrap();
+    assert_eq!(last["error"]["type"], "server_error");
+    assert_eq!(last["error"]["message"], "engine is at capacity");
 }

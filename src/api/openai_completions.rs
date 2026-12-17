@@ -9,11 +9,11 @@ use std::sync::mpsc::Receiver;
 use serde_json::{Value, json};
 
 use crate::sampler::SampleParams;
-use crate::sched::{Done, Event};
+use crate::sched::{Done, Error, Event};
 use crate::tokenizer::Tokenizer;
 
 use super::internal::{
-    GenRequest, Thinking, extract_sampling, extract_stop, finite_logprob, openai_error,
+    GenRequest, Thinking, extract_sampling, extract_stop, finite_logprob, openai_error_body,
     parse_top_logprobs,
 };
 use crate::sampler::TokenLogprob;
@@ -23,11 +23,14 @@ pub fn parse_request(
     req: &Value,
     tok: &Tokenizer,
     defaults: &SampleParams,
-) -> Result<GenRequest, String> {
+) -> Result<GenRequest, Error> {
     if let Some(n) = req.get("n").and_then(Value::as_u64)
         && n > 1
     {
-        return Err("n > 1 is not supported; this model serves one completion per request".into());
+        return Err(Error::Unsupported {
+            param: "n",
+            message: "n > 1 is not supported; this model serves one completion per request".into(),
+        });
     }
 
     let (prompt_text, prompt_ids) = match req.get("prompt") {
@@ -44,16 +47,22 @@ pub fn parse_request(
                 let text = arr
                     .iter()
                     .map(|value| {
-                        value
-                            .as_str()
-                            .ok_or("prompt must contain only strings or only token IDs")
+                        value.as_str().ok_or_else(|| Error::Invalid {
+                            param: Some("prompt"),
+                            message: "prompt must contain only strings or only token IDs".into(),
+                        })
                     })
                     .collect::<Result<Vec<_>, _>>()?
                     .join("");
                 (text, None)
             }
         }
-        _ => return Err("missing or invalid prompt".into()),
+        _ => {
+            return Err(Error::Invalid {
+                param: Some("prompt"),
+                message: "missing or invalid prompt".into(),
+            });
+        }
     };
 
     let sampling = extract_sampling(req, defaults);
@@ -140,7 +149,7 @@ pub fn handle_sync(
     model: &str,
     echo_prefix: &str, // The prompt text to echo if echo=true
     logprobs: Option<&Tokenizer>,
-) -> Value {
+) -> Result<Value, Error> {
     let (id, created) = gen_ids();
     let mut text = String::new();
 
@@ -156,14 +165,15 @@ pub fn handle_sync(
             Event::Text(t) => text.push_str(&t),
             Event::Logprobs(l) => scored.extend(l),
             Event::Done(d) => done_info = Some(d),
+            Event::Error(e) => return Err(e),
         }
     }
 
     let Some(d) = done_info else {
-        return openai_error("engine stopped", "server_error", None);
+        return Err(Error::Stopped);
     };
 
-    json!({
+    Ok(json!({
         "id": id,
         "object": "text_completion",
         "created": created,
@@ -178,7 +188,7 @@ pub fn handle_sync(
             })
         }],
         "usage": usage(&d)
-    })
+    }))
 }
 
 /// Handle streaming completion. With `logprobs` (see `handle_sync`), each chunk carries the
@@ -231,6 +241,10 @@ pub fn handle_stream(
                 send(&mut conn, &chunk(&t, Value::Null, &mut scored))?;
             }
             Event::Logprobs(l) => scored.extend(l),
+            Event::Error(e) => {
+                send(&mut conn, &openai_error_body(&e))?;
+                break;
+            }
             Event::Done(d) => {
                 send(&mut conn, &chunk("", json!(d.finish_reason), &mut scored))?;
             }

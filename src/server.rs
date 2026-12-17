@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use crate::api;
 use crate::chat::ChatTemplate;
 use crate::sampler::SampleParams;
-use crate::sched::Job;
+use crate::sched::{Error, Job};
 use crate::tokenizer::Tokenizer;
 
 pub struct Shared {
@@ -37,11 +37,12 @@ pub fn serve(listener: TcpListener, shared: Arc<Shared>) {
     }
 }
 
-fn respond_cors(conn: &mut TcpStream, status: &str, body: &Value) -> std::io::Result<()> {
+fn respond_cors(conn: &mut TcpStream, status: u16, body: &Value) -> std::io::Result<()> {
     let body = body.to_string();
+    let phrase = reason(status);
     write!(
         conn,
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\n{body}"
+        "HTTP/1.1 {status} {phrase}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\n{body}"
     )
 }
 
@@ -96,12 +97,12 @@ fn handle(mut conn: TcpStream, sh: &Shared) -> std::io::Result<()> {
 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health" | "/v1/health") => {
-            respond_cors(&mut conn, "200 OK", &api::llama_native::health())
+            respond_cors(&mut conn, 200, &api::llama_native::health())
         }
 
         ("GET", "/v1/models" | "/models") => respond_cors(
             &mut conn,
-            "200 OK",
+            200,
             &json!({
                 "object": "list",
                 "data": [{
@@ -129,58 +130,36 @@ fn handle(mut conn: TcpStream, sh: &Shared) -> std::io::Result<()> {
         ("POST", "/completion") => handle_llama_completion(conn, sh, &req.body),
 
         ("POST", "/tokenize") => match serde_json::from_slice::<Value>(&req.body) {
-            Ok(r) => respond_cors(
-                &mut conn,
-                "200 OK",
-                &api::llama_native::tokenize(&r, &sh.tok),
-            ),
-            Err(e) => respond_cors(
-                &mut conn,
-                "400 Bad Request",
-                &openai_err(&format!("invalid JSON: {e}")),
-            ),
+            Ok(r) => respond_cors(&mut conn, 200, &api::llama_native::tokenize(&r, &sh.tok)),
+            Err(e) => respond_error(&mut conn, format!("invalid JSON: {e}").into()),
         },
 
         ("POST", "/detokenize") => match serde_json::from_slice::<Value>(&req.body) {
-            Ok(r) => respond_cors(
-                &mut conn,
-                "200 OK",
-                &api::llama_native::detokenize(&r, &sh.tok),
-            ),
-            Err(e) => respond_cors(
-                &mut conn,
-                "400 Bad Request",
-                &openai_err(&format!("invalid JSON: {e}")),
-            ),
+            Ok(r) => respond_cors(&mut conn, 200, &api::llama_native::detokenize(&r, &sh.tok)),
+            Err(e) => respond_error(&mut conn, format!("invalid JSON: {e}").into()),
         },
 
         ("POST", "/apply-template") => match serde_json::from_slice::<Value>(&req.body) {
             Ok(r) => {
                 match api::llama_native::apply_template(&r, &sh.template, &sh.default_kwargs) {
-                    Ok(v) => respond_cors(&mut conn, "200 OK", &v),
-                    Err(e) => respond_cors(&mut conn, "400 Bad Request", &openai_err(&e)),
+                    Ok(v) => respond_cors(&mut conn, 200, &v),
+                    Err(e) => respond_error(&mut conn, e.into()),
                 }
             }
-            Err(e) => respond_cors(
-                &mut conn,
-                "400 Bad Request",
-                &openai_err(&format!("invalid JSON: {e}")),
-            ),
+            Err(e) => respond_error(&mut conn, format!("invalid JSON: {e}").into()),
         },
 
         ("GET", "/props") => respond_cors(
             &mut conn,
-            "200 OK",
+            200,
             &api::llama_native::props(&sh.model, &sh.defaults, sh.n_slots, sh.ctx_size),
         ),
 
-        ("GET", "/slots") => {
-            respond_cors(&mut conn, "200 OK", &api::llama_native::slots(sh.n_slots))
-        }
+        ("GET", "/slots") => respond_cors(&mut conn, 200, &api::llama_native::slots(sh.n_slots)),
 
         ("POST", p) if p.starts_with("/v1/images") => respond_cors(
             &mut conn,
-            "501 Not Implemented",
+            501,
             &json!({
                 "error": {
                     "message": "Image generation is not supported by this model",
@@ -190,35 +169,55 @@ fn handle(mut conn: TcpStream, sh: &Shared) -> std::io::Result<()> {
             }),
         ),
 
-        _ => respond_cors(&mut conn, "404 Not Found", &openai_err("not found")),
+        _ => respond_cors(
+            &mut conn,
+            404,
+            &api::internal::openai_error_body(&Error::Invalid {
+                param: None,
+                message: "not found".into(),
+            }),
+        ),
     }
 }
 
-fn openai_err(msg: &str) -> Value {
-    json!({"error": {"message": msg, "type": "invalid_request_error"}})
+fn reason(code: u16) -> &'static str {
+    match code {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        501 => "Not Implemented",
+        503 => "Service Unavailable",
+        _ => unreachable!("no reason phrase for status {code}"),
+    }
 }
 
-fn anthropic_err(msg: &str) -> Value {
-    json!({"type": "error", "error": {"type": "invalid_request_error", "message": msg}})
+fn respond_error(conn: &mut TcpStream, err: Error) -> std::io::Result<()> {
+    respond_cors(conn, err.status(), &api::internal::openai_error_body(&err))
+}
+
+fn respond_anthropic_error(conn: &mut TcpStream, err: Error) -> std::io::Result<()> {
+    respond_cors(
+        conn,
+        err.status(),
+        &api::internal::anthropic_error_body(&err),
+    )
 }
 
 fn handle_chat_completions(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std::io::Result<()> {
     let req: Value = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(e) => {
-            return respond_cors(
-                &mut conn,
-                "400 Bad Request",
-                &openai_err(&format!("invalid JSON: {e}")),
-            );
+            return respond_error(&mut conn, format!("invalid JSON: {e}").into());
         }
     };
 
     if has_image_content(&req, "messages") {
-        return respond_cors(
+        return respond_error(
             &mut conn,
-            "400 Bad Request",
-            &openai_err("image input is not supported; this model is text-only"),
+            Error::Unsupported {
+                param: "messages",
+                message: "image input is not supported; this model is text-only".into(),
+            },
         );
     }
 
@@ -230,12 +229,12 @@ fn handle_chat_completions(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std
         &sh.defaults,
     ) {
         Ok(r) => r,
-        Err(e) => return respond_cors(&mut conn, "400 Bad Request", &openai_err(&e)),
+        Err(e) => return respond_error(&mut conn, e),
     };
 
     let prompt = sh.tok.encode(&gen_req.prompt_text, true);
     if let Err(error) = sh.tok.validate_ids(&prompt) {
-        return respond_cors(&mut conn, "400 Bad Request", &openai_err(&error));
+        return respond_error(&mut conn, error.into());
     }
 
     let (tx, rx) = channel();
@@ -252,11 +251,7 @@ fn handle_chat_completions(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std
         })
         .is_err()
     {
-        return respond_cors(
-            &mut conn,
-            "503 Service Unavailable",
-            &openai_err("engine stopped"),
-        );
+        return respond_error(&mut conn, Error::Stopped);
     }
 
     if gen_req.stream {
@@ -270,14 +265,16 @@ fn handle_chat_completions(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std
             gen_req.logprobs.map(|_| &sh.tok),
         )
     } else {
-        let resp = api::openai_chat::handle_sync(
+        match api::openai_chat::handle_sync(
             rx,
             &sh.model,
             gen_req.thinking.is_enabled(),
             gen_req.has_tools,
             gen_req.logprobs.map(|_| &sh.tok),
-        );
-        respond_cors(&mut conn, "200 OK", &resp)
+        ) {
+            Ok(resp) => respond_cors(&mut conn, 200, &resp),
+            Err(e) => respond_error(&mut conn, e),
+        }
     }
 }
 
@@ -285,17 +282,13 @@ fn handle_completions(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std::io:
     let req: Value = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(e) => {
-            return respond_cors(
-                &mut conn,
-                "400 Bad Request",
-                &openai_err(&format!("invalid JSON: {e}")),
-            );
+            return respond_error(&mut conn, format!("invalid JSON: {e}").into());
         }
     };
 
     let gen_req = match api::openai_completions::parse_request(&req, &sh.tok, &sh.defaults) {
         Ok(r) => r,
-        Err(e) => return respond_cors(&mut conn, "400 Bad Request", &openai_err(&e)),
+        Err(e) => return respond_error(&mut conn, e),
     };
 
     let prompt = if let Some(ids) = &gen_req.prompt_ids {
@@ -315,7 +308,7 @@ fn handle_completions(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std::io:
     };
 
     if let Err(error) = sh.tok.validate_ids(&prompt) {
-        return respond_cors(&mut conn, "400 Bad Request", &openai_err(&error));
+        return respond_error(&mut conn, error.into());
     }
 
     let (tx, rx) = channel();
@@ -332,19 +325,17 @@ fn handle_completions(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std::io:
         })
         .is_err()
     {
-        return respond_cors(
-            &mut conn,
-            "503 Service Unavailable",
-            &openai_err("engine stopped"),
-        );
+        return respond_error(&mut conn, Error::Stopped);
     }
 
     let logprobs = gen_req.logprobs.map(|_| &sh.tok);
     if gen_req.stream {
         api::openai_completions::handle_stream(conn, rx, &sh.model, &echo_prefix, logprobs)
     } else {
-        let resp = api::openai_completions::handle_sync(rx, &sh.model, &echo_prefix, logprobs);
-        respond_cors(&mut conn, "200 OK", &resp)
+        match api::openai_completions::handle_sync(rx, &sh.model, &echo_prefix, logprobs) {
+            Ok(resp) => respond_cors(&mut conn, 200, &resp),
+            Err(e) => respond_error(&mut conn, e),
+        }
     }
 }
 
@@ -352,19 +343,17 @@ fn handle_responses(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std::io::R
     let req: Value = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(e) => {
-            return respond_cors(
-                &mut conn,
-                "400 Bad Request",
-                &openai_err(&format!("invalid JSON: {e}")),
-            );
+            return respond_error(&mut conn, format!("invalid JSON: {e}").into());
         }
     };
 
     if has_image_in_responses_input(&req) {
-        return respond_cors(
+        return respond_error(
             &mut conn,
-            "400 Bad Request",
-            &openai_err("image input is not supported; this model is text-only"),
+            Error::Unsupported {
+                param: "input",
+                message: "image input is not supported; this model is text-only".into(),
+            },
         );
     }
 
@@ -376,12 +365,12 @@ fn handle_responses(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std::io::R
         &sh.defaults,
     ) {
         Ok(r) => r,
-        Err(e) => return respond_cors(&mut conn, "400 Bad Request", &openai_err(&e)),
+        Err(e) => return respond_error(&mut conn, e),
     };
 
     let prompt = sh.tok.encode(&gen_req.prompt_text, true);
     if let Err(error) = sh.tok.validate_ids(&prompt) {
-        return respond_cors(&mut conn, "400 Bad Request", &openai_err(&error));
+        return respond_error(&mut conn, error.into());
     }
 
     let (tx, rx) = channel();
@@ -398,11 +387,7 @@ fn handle_responses(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std::io::R
         })
         .is_err()
     {
-        return respond_cors(
-            &mut conn,
-            "503 Service Unavailable",
-            &openai_err("engine stopped"),
-        );
+        return respond_error(&mut conn, Error::Stopped);
     }
 
     if gen_req.stream {
@@ -414,13 +399,15 @@ fn handle_responses(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std::io::R
             gen_req.has_tools,
         )
     } else {
-        let resp = api::openai_responses::handle_sync(
+        match api::openai_responses::handle_sync(
             rx,
             &sh.model,
             gen_req.thinking.is_enabled(),
             gen_req.has_tools,
-        );
-        respond_cors(&mut conn, "200 OK", &resp)
+        ) {
+            Ok(resp) => respond_cors(&mut conn, 200, &resp),
+            Err(e) => respond_error(&mut conn, e),
+        }
     }
 }
 
@@ -428,19 +415,17 @@ fn handle_anthropic_messages(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> s
     let req: Value = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(e) => {
-            return respond_cors(
-                &mut conn,
-                "400 Bad Request",
-                &anthropic_err(&format!("invalid JSON: {e}")),
-            );
+            return respond_anthropic_error(&mut conn, format!("invalid JSON: {e}").into());
         }
     };
 
     if has_anthropic_image_content(&req) {
-        return respond_cors(
+        return respond_anthropic_error(
             &mut conn,
-            "400 Bad Request",
-            &anthropic_err("image input is not supported; this model is text-only"),
+            Error::Unsupported {
+                param: "messages",
+                message: "image input is not supported; this model is text-only".into(),
+            },
         );
     }
 
@@ -452,12 +437,12 @@ fn handle_anthropic_messages(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> s
         &sh.defaults,
     ) {
         Ok(r) => r,
-        Err(e) => return respond_cors(&mut conn, "400 Bad Request", &anthropic_err(&e)),
+        Err(e) => return respond_anthropic_error(&mut conn, e),
     };
 
     let prompt = sh.tok.encode(&gen_req.prompt_text, true);
     if let Err(error) = sh.tok.validate_ids(&prompt) {
-        return respond_cors(&mut conn, "400 Bad Request", &openai_err(&error));
+        return respond_anthropic_error(&mut conn, error.into());
     }
 
     let (tx, rx) = channel();
@@ -474,11 +459,7 @@ fn handle_anthropic_messages(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> s
         })
         .is_err()
     {
-        return respond_cors(
-            &mut conn,
-            "503 Service Unavailable",
-            &anthropic_err("engine stopped"),
-        );
+        return respond_anthropic_error(&mut conn, Error::Stopped);
     }
 
     if gen_req.stream {
@@ -490,13 +471,15 @@ fn handle_anthropic_messages(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> s
             gen_req.has_tools,
         )
     } else {
-        let resp = api::anthropic::handle_sync(
+        match api::anthropic::handle_sync(
             rx,
             &sh.model,
             gen_req.thinking.is_enabled(),
             gen_req.has_tools,
-        );
-        respond_cors(&mut conn, "200 OK", &resp)
+        ) {
+            Ok(resp) => respond_cors(&mut conn, 200, &resp),
+            Err(e) => respond_anthropic_error(&mut conn, e),
+        }
     }
 }
 
@@ -508,17 +491,13 @@ fn handle_anthropic_count_tokens(
     let req: Value = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(e) => {
-            return respond_cors(
-                conn,
-                "400 Bad Request",
-                &anthropic_err(&format!("invalid JSON: {e}")),
-            );
+            return respond_anthropic_error(conn, format!("invalid JSON: {e}").into());
         }
     };
 
     match api::anthropic::count_tokens(&req, &sh.template, &sh.tok, &sh.default_kwargs) {
-        Ok(v) => respond_cors(conn, "200 OK", &v),
-        Err(e) => respond_cors(conn, "400 Bad Request", &anthropic_err(&e)),
+        Ok(v) => respond_cors(conn, 200, &v),
+        Err(e) => respond_anthropic_error(conn, e),
     }
 }
 
@@ -526,17 +505,13 @@ fn handle_llama_completion(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std
     let req: Value = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(e) => {
-            return respond_cors(
-                &mut conn,
-                "400 Bad Request",
-                &openai_err(&format!("invalid JSON: {e}")),
-            );
+            return respond_error(&mut conn, format!("invalid JSON: {e}").into());
         }
     };
 
     let gen_req = match api::llama_native::parse_completion_request(&req, &sh.tok, &sh.defaults) {
         Ok(r) => r,
-        Err(e) => return respond_cors(&mut conn, "400 Bad Request", &openai_err(&e)),
+        Err(e) => return respond_error(&mut conn, e),
     };
 
     let prompt = if let Some(ids) = &gen_req.prompt_ids {
@@ -546,7 +521,7 @@ fn handle_llama_completion(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std
     };
 
     if let Err(error) = sh.tok.validate_ids(&prompt) {
-        return respond_cors(&mut conn, "400 Bad Request", &openai_err(&error));
+        return respond_error(&mut conn, error.into());
     }
 
     let (tx, rx) = channel();
@@ -563,11 +538,7 @@ fn handle_llama_completion(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std
         })
         .is_err()
     {
-        return respond_cors(
-            &mut conn,
-            "503 Service Unavailable",
-            &openai_err("engine stopped"),
-        );
+        return respond_error(&mut conn, Error::Stopped);
     }
 
     if gen_req.stream {
@@ -580,14 +551,16 @@ fn handle_llama_completion(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std
             &sh.tok,
         )
     } else {
-        let resp = api::llama_native::handle_completion_sync(
+        match api::llama_native::handle_completion_sync(
             rx,
             &sh.model,
             gen_req.return_tokens,
             gen_req.logprobs.is_some(),
             &sh.tok,
-        );
-        respond_cors(&mut conn, "200 OK", &resp)
+        ) {
+            Ok(resp) => respond_cors(&mut conn, 200, &resp),
+            Err(e) => respond_error(&mut conn, e),
+        }
     }
 }
 

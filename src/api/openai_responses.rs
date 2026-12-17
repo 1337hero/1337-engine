@@ -10,10 +10,10 @@ use serde_json::{Map, Value, json};
 
 use crate::chat::ChatTemplate;
 use crate::sampler::SampleParams;
-use crate::sched::{Done, Event};
+use crate::sched::{Done, Error, Event};
 use crate::tokenizer::Tokenizer;
 
-use super::internal::{GenRequest, Thinking, extract_sampling, merge_kwargs, openai_error};
+use super::internal::{GenRequest, Thinking, extract_sampling, merge_kwargs, openai_error_body};
 use super::openai_chat::ThinkSplit;
 use super::toolcall::{ToolCall, ToolCallParser};
 
@@ -24,12 +24,18 @@ pub fn parse_request(
     tok: &Tokenizer,
     default_kwargs: &Map<String, Value>,
     defaults: &SampleParams,
-) -> Result<GenRequest, String> {
+) -> Result<GenRequest, Error> {
     if req.get("previous_response_id").is_some() {
-        return Err("previous_response_id is not supported; this is a stateless endpoint".into());
+        return Err(Error::Unsupported {
+            param: "previous_response_id",
+            message: "previous_response_id is not supported; this is a stateless endpoint".into(),
+        });
     }
     if let Some(Value::Bool(true)) = req.get("store") {
-        return Err("store: true is not supported; responses are not persisted".into());
+        return Err(Error::Unsupported {
+            param: "store",
+            message: "store: true is not supported; responses are not persisted".into(),
+        });
     }
 
     let messages = convert_input_to_messages(req)?;
@@ -78,7 +84,7 @@ pub fn parse_request(
 }
 
 /// Responses API `input` (string or item list) as an OpenAI messages array.
-fn convert_input_to_messages(req: &Value) -> Result<Value, String> {
+fn convert_input_to_messages(req: &Value) -> Result<Value, Error> {
     let mut messages = Vec::new();
 
     if let Some(instr) = req.get("instructions").and_then(Value::as_str) {
@@ -123,21 +129,34 @@ fn convert_input_to_messages(req: &Value) -> Result<Value, String> {
                         }));
                     }
                     Some("input_image") => {
-                        return Err("image input is not supported; this model is text-only".into());
+                        return Err(Error::Unsupported {
+                            param: "input",
+                            message: "image input is not supported; this model is text-only".into(),
+                        });
                     }
                     _ => {}
                 }
             }
         }
-        None => return Err("missing input".into()),
-        _ => return Err("invalid input format".into()),
+        None => {
+            return Err(Error::Invalid {
+                param: Some("input"),
+                message: "missing input".into(),
+            });
+        }
+        _ => {
+            return Err(Error::Invalid {
+                param: Some("input"),
+                message: "invalid input format".into(),
+            });
+        }
     }
 
     Ok(Value::Array(messages))
 }
 
 /// Convert message content (may have parts).
-fn convert_message_content(item: &Value) -> Result<Value, String> {
+fn convert_message_content(item: &Value) -> Result<Value, Error> {
     if let Some(content) = item.get("content") {
         match content {
             Value::String(s) => return Ok(Value::String(s.clone())),
@@ -151,9 +170,11 @@ fn convert_message_content(item: &Value) -> Result<Value, String> {
                             }
                         }
                         Some("input_image") => {
-                            return Err(
-                                "image input is not supported; this model is text-only".into()
-                            );
+                            return Err(Error::Unsupported {
+                                param: "input",
+                                message: "image input is not supported; this model is text-only"
+                                    .into(),
+                            });
                         }
                         _ => {}
                     }
@@ -248,13 +269,22 @@ fn created_at() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
+fn error_event_data(err: &Error) -> Value {
+    let body = openai_error_body(err);
+    json!({
+        "code": body["error"]["type"],
+        "message": body["error"]["message"],
+        "param": body["error"]["param"],
+    })
+}
+
 /// Handle non-streaming response.
 pub fn handle_sync(
     rx: Receiver<Event>,
     model: &str,
     thinking_enabled: bool,
     _has_tools: bool,
-) -> Value {
+) -> Result<Value, Error> {
     let id = gen_id();
     let mut split = ThinkSplit::new(thinking_enabled);
     let mut tool_parser = ToolCallParser::new();
@@ -271,6 +301,7 @@ pub fn handle_sync(
             }
             Event::Logprobs(_) => {}
             Event::Done(d) => done_info = Some(d),
+            Event::Error(e) => return Err(e),
         }
     }
     let (r, c) = split.push("", true);
@@ -279,15 +310,15 @@ pub fn handle_sync(
     content.push_str(&safe);
     calls.extend(found);
     let Some(d) = done_info else {
-        return openai_error("engine stopped", "server_error", None);
+        return Err(Error::Stopped);
     };
-    response_object(
+    Ok(response_object(
         &id,
         model,
         "completed",
         output_items(&reasoning, &content, &calls),
         usage(&d),
-    )
+    ))
 }
 
 /// Handle streaming response with semantic events. Text streams as it arrives; reasoning and
@@ -378,6 +409,10 @@ pub fn handle_stream(
             }
             Event::Logprobs(_) => {}
             Event::Done(d) => done_info = Some(d),
+            Event::Error(e) => {
+                send(&mut conn, "error", error_event_data(&e))?;
+                return Ok(());
+            }
         }
     }
     let (r, c) = split.push("", true);
@@ -387,7 +422,10 @@ pub fn handle_stream(
     text_delta!(safe);
     flush_reasoning!();
 
-    let Some(d) = done_info else { return Ok(()) };
+    let Some(d) = done_info else {
+        send(&mut conn, "error", error_event_data(&Error::Stopped))?;
+        return Ok(());
+    };
     // A response with no text and no tool calls still carries an (empty) message.
     if message_at.is_none() && calls.is_empty() {
         let at = next_index;

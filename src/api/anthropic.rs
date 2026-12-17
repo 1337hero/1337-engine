@@ -10,10 +10,10 @@ use serde_json::{Map, Value, json};
 
 use crate::chat::ChatTemplate;
 use crate::sampler::SampleParams;
-use crate::sched::{Done, Event};
+use crate::sched::{Done, Error, Event};
 use crate::tokenizer::Tokenizer;
 
-use super::internal::{GenRequest, Thinking, anthropic_error};
+use super::internal::{GenRequest, Thinking, anthropic_error_body};
 use super::openai_chat::ThinkSplit;
 use super::toolcall::{ToolCall, ToolCallParser, tool_calls_to_anthropic};
 
@@ -24,7 +24,7 @@ pub fn parse_request(
     tok: &Tokenizer,
     default_kwargs: &Map<String, Value>,
     defaults: &SampleParams,
-) -> Result<GenRequest, String> {
+) -> Result<GenRequest, Error> {
     let messages = convert_messages_to_openai(req)?;
     let tools = convert_tools(req.get("tools"));
     let tools = match req.get("tool_choice") {
@@ -87,7 +87,7 @@ pub fn parse_request(
 }
 
 /// Convert Anthropic messages format to OpenAI format.
-fn convert_messages_to_openai(req: &Value) -> Result<Value, String> {
+fn convert_messages_to_openai(req: &Value) -> Result<Value, Error> {
     let mut messages = Vec::new();
 
     match req.get("system") {
@@ -116,7 +116,10 @@ fn convert_messages_to_openai(req: &Value) -> Result<Value, String> {
     let msgs = req
         .get("messages")
         .and_then(Value::as_array)
-        .ok_or("missing messages")?;
+        .ok_or_else(|| Error::Invalid {
+            param: Some("messages"),
+            message: "missing messages".into(),
+        })?;
     for msg in msgs {
         let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
 
@@ -184,7 +187,7 @@ struct ContentBlocks {
     tool_results: Vec<(String, String)>,
 }
 
-fn parse_content_blocks(blocks: &[Value]) -> Result<ContentBlocks, String> {
+fn parse_content_blocks(blocks: &[Value]) -> Result<ContentBlocks, Error> {
     let mut text_parts = Vec::new();
     let mut tool_calls = Vec::new();
     let mut tool_results = Vec::new();
@@ -237,7 +240,10 @@ fn parse_content_blocks(blocks: &[Value]) -> Result<ContentBlocks, String> {
                 tool_results.push((id, content));
             }
             Some("image") => {
-                return Err("image input is not supported; this model is text-only".into());
+                return Err(Error::Unsupported {
+                    param: "messages",
+                    message: "image input is not supported; this model is text-only".into(),
+                });
             }
             _ => {}
         }
@@ -312,7 +318,7 @@ pub fn handle_sync(
     model: &str,
     thinking_enabled: bool,
     _has_tools: bool,
-) -> Value {
+) -> Result<Value, Error> {
     let id = gen_id();
     let mut split = ThinkSplit::new(thinking_enabled);
     let mut tool_parser = ToolCallParser::new();
@@ -332,6 +338,7 @@ pub fn handle_sync(
             }
             Event::Logprobs(_) => {}
             Event::Done(d) => done_info = Some(d),
+            Event::Error(e) => return Err(e),
         }
     }
 
@@ -342,7 +349,7 @@ pub fn handle_sync(
     calls.extend(found);
 
     let Some(d) = done_info else {
-        return anthropic_error("api_error", "engine stopped");
+        return Err(Error::Stopped);
     };
 
     let mut blocks = Vec::new();
@@ -366,7 +373,7 @@ pub fn handle_sync(
         blocks.push(block);
     }
 
-    json!({
+    Ok(json!({
         "id": id,
         "type": "message",
         "role": "assistant",
@@ -375,7 +382,7 @@ pub fn handle_sync(
         "stop_reason": stop_reason(&d, !calls.is_empty()),
         "stop_sequence": Value::Null,
         "usage": usage(&d)
-    })
+    }))
 }
 
 /// Handle streaming message with SSE events.
@@ -493,6 +500,10 @@ pub fn handle_stream(
                 all_calls.extend(calls);
             }
             Event::Logprobs(_) => {}
+            Event::Error(e) => {
+                send(&mut conn, "error", &anthropic_error_body(&e))?;
+                return Ok(());
+            }
             Event::Done(d) => {
                 let (r, c) = split.push("", true);
                 if !r.is_empty() && thinking_enabled && !thinking_started {
@@ -640,7 +651,7 @@ pub fn count_tokens(
     template: &ChatTemplate,
     tok: &Tokenizer,
     default_kwargs: &Map<String, Value>,
-) -> Result<Value, String> {
+) -> Result<Value, Error> {
     let messages = convert_messages_to_openai(req)?;
     let tools = convert_tools(req.get("tools"));
 

@@ -131,6 +131,7 @@ pub enum Event {
     /// for log-probabilities, always before the `Text` that carries those tokens' first bytes.
     Logprobs(Vec<TokenLogprob>),
     Done(Done),
+    Error(Error),
 }
 
 pub struct Done {
@@ -142,6 +143,59 @@ pub struct Done {
     pub decode_s: f64,
     pub drafted: usize,
     pub accepted: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error {
+    Invalid {
+        param: Option<&'static str>,
+        message: String,
+    },
+    Unsupported {
+        param: &'static str,
+        message: String,
+    },
+    PromptTooLong {
+        got: usize,
+        max: usize,
+    },
+    AtCapacity,
+    Stopped,
+}
+
+impl Error {
+    pub fn status(&self) -> u16 {
+        match self {
+            Error::Invalid { .. } | Error::Unsupported { .. } | Error::PromptTooLong { .. } => 400,
+            Error::AtCapacity | Error::Stopped => 503,
+        }
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::Invalid { message, .. } | Error::Unsupported { message, .. } => {
+                f.write_str(message)
+            }
+            Error::PromptTooLong { got, max } => {
+                write!(f, "prompt is {got} tokens, longer than the model's {max}")
+            }
+            Error::AtCapacity => f.write_str("engine is at capacity"),
+            Error::Stopped => f.write_str("engine stopped"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<String> for Error {
+    fn from(message: String) -> Self {
+        Error::Invalid {
+            param: None,
+            message,
+        }
+    }
 }
 
 struct Active {
@@ -247,6 +301,20 @@ impl<E: ServeBackend> Driver<E> {
             }));
             return;
         }
+        if job.prompt.is_empty() {
+            let _ = job.tx.send(Event::Error(Error::Invalid {
+                param: None,
+                message: "prompt is empty".into(),
+            }));
+            return;
+        }
+        if job.prompt.len() + 1 > self.cfg.ctx {
+            let _ = job.tx.send(Event::Error(Error::PromptTooLong {
+                got: job.prompt.len(),
+                max: self.cfg.ctx.saturating_sub(1),
+            }));
+            return;
+        }
         let reusable =
             |s: &Slot| s.cached.len() < job.prompt.len() && job.prompt.starts_with(&s.cached);
         let idle = || {
@@ -268,17 +336,8 @@ impl<E: ServeBackend> Driver<E> {
         }
         // The prompt (beyond what the slot already holds) and one generated row must fit.
         let need = job.prompt.len() - keep + 1;
-        if job.prompt.is_empty() || self.make_room(need, Some(i)) < need {
-            let _ = job.tx.send(Event::Done(Done {
-                finish_reason: "length",
-                prompt_tokens: job.prompt.len(),
-                cached_tokens: 0,
-                completion_tokens: 0,
-                prefill_s: 0.0,
-                decode_s: 0.0,
-                drafted: 0,
-                accepted: 0,
-            }));
+        if self.make_room(need, Some(i)) < need {
+            let _ = job.tx.send(Event::Error(Error::AtCapacity));
             return;
         }
         let rng = Rng::new(job.sampling.seed);
