@@ -1,4 +1,4 @@
-//! 1337 Engine — FITQ-native inference engine for Qwen models on ROCm/gfx1201.
+//! 1337 Engine — FITQ-native inference engine for AMD AI Pro 9700 ROCm/gfx1201 cards.
 
 mod api;
 mod chat;
@@ -21,7 +21,7 @@ use std::time::Instant;
 
 fn usage() -> ExitCode {
 	eprintln!(
-		"1337 Engine — FITQ-native Qwen inference engine (ROCm/gfx1201)
+		"1337 Engine — FITQ-native inference engine (ROCm/gfx1201)
 
 usage: 1337-engine <command> <model-dir|model.fitq> [args]
 
@@ -960,26 +960,26 @@ fn bench_cmd(dir: &Path, args: &[String]) -> ExitCode {
 		}
 	};
 	let prompt: Vec<u32> = vec![248045, 846, 198, 3710, 369, 279, 6511, 314, 9338, 30];
-	eng.prefill(&prompt).unwrap();
+	eng.prefill(&prompt).expect("profile prefill");
 	for _ in 0..5 {
-		eng.forward_chunk(&[57590], false, None).unwrap();
+		eng.forward_chunk(&[57590], false, None).expect("profile forward step");
 	}
 	let t0 = Instant::now();
 	let n1 = 30;
 	for _ in 0..n1 {
-		eng.forward_chunk(&[57590], false, None).unwrap();
+		eng.forward_chunk(&[57590], false, None).expect("profile forward step");
 	}
 	let b1_ms = t0.elapsed().as_secs_f64() * 1000.0 / n1 as f64;
 	println!("Unprofiled B=1: {:.2} ms/step ({:.1} tok/s)", b1_ms, 1000.0 / b1_ms);
 
 	let batch8 = [57590u32; 8];
 	for _ in 0..3 {
-		eng.forward_chunk(&batch8, false, None).unwrap();
+		eng.forward_chunk(&batch8, false, None).expect("profile batch forward");
 	}
 	let t1 = Instant::now();
 	let n8 = 15;
 	for _ in 0..n8 {
-		eng.forward_chunk(&batch8, false, None).unwrap();
+		eng.forward_chunk(&batch8, false, None).expect("profile batch forward");
 	}
 	let b8_ms = t1.elapsed().as_secs_f64() * 1000.0 / n8 as f64;
 	println!("Unprofiled B=8: {:.2} ms/step ({:.1} tok/s if 8 accepted)", b8_ms, 8000.0 / b8_ms);
@@ -1020,7 +1020,7 @@ fn dump_oracle_cmd(dir: &Path, args: &[String]) -> ExitCode {
 	let msgs = serde_json::json!([{"role": "user", "content": "What is the capital of France? Answer in one word."}]);
 	let mut kw = serde_json::Map::new();
 	kw.insert("enable_thinking".into(), serde_json::Value::Bool(false));
-	let ids = tmpl.encode(&tok, &msgs, None, &kw).unwrap();
+	let ids = tmpl.encode(&tok, &msgs, None, &kw).expect("dump prompt encodes");
 	let mut eng = match load_engine(dir, 4096, args) {
 		Ok(e) => e,
 		Err(e) => {
@@ -1037,15 +1037,17 @@ fn dump_oracle_cmd(dir: &Path, args: &[String]) -> ExitCode {
 		}
 	};
 	let out_p = Path::new(out_dir);
-	std::fs::create_dir_all(out_p).unwrap();
+	std::fs::create_dir_all(out_p).unwrap_or_else(|e| panic!("mkdir {}: {e}", out_p.display()));
 	for (name, vec) in &dumps {
 		let bytes: Vec<u8> = vec.iter().flat_map(|f| f.to_le_bytes()).collect();
-		std::fs::write(out_p.join(format!("{name}.f32")), bytes).unwrap();
+		std::fs::write(out_p.join(format!("{name}.f32")), bytes)
+			.unwrap_or_else(|e| panic!("write {name}.f32: {e}"));
 	}
 	let vocab = eng.geom().vocab;
 	let last_logits = &logits[(ids.len() - 1) * vocab..];
 	let lbytes: Vec<u8> = last_logits.iter().flat_map(|f| f.to_le_bytes()).collect();
-	std::fs::write(out_p.join("logits_last.f32"), lbytes).unwrap();
+	std::fs::write(out_p.join("logits_last.f32"), lbytes)
+		.unwrap_or_else(|e| panic!("write logits_last.f32: {e}"));
 
 	let mut total_nll = 0.0f64;
 	for t in 0..ids.len() - 1 {
@@ -1056,7 +1058,7 @@ fn dump_oracle_cmd(dir: &Path, args: &[String]) -> ExitCode {
 		total_nll -= lp;
 	}
 	let nll = total_nll / (ids.len() - 1) as f64;
-	let last_id = *am.last().unwrap();
+	let last_id = *am.last().expect("dump produced at least one token");
 	println!(
 		"dumped {} tensors, prompt_nll={nll:.6}, top1={last_id} ({:?})",
 		dumps.len(),

@@ -759,8 +759,7 @@ pub fn forward(
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use crate::qwen::geom::PlePlacement;
-	use crate::qwen::{PLE_LAYER, PleHasher};
+	use crate::qwen::{PLE_LAYER, PleHasher, geom::PlePlacement};
 
 	fn topk_token_row(groups: &[u32], t: usize, group: usize, budget: usize) -> Vec<i32> {
 		let mut row = Vec::new();

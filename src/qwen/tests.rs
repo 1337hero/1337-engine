@@ -558,8 +558,10 @@ fn qwen4_owned_experts_matches_intra_expert_exact() {
 #[test]
 #[ignore = "requires local Qwen3.8-27B-FITQ checkpoint on disk"]
 fn qwen38_27b_validate_tp_plans() {
-	use crate::fitq::Fitq;
-	use crate::qwen::geom::{PlePlacement, QwenGeom, ShardPlan};
+	use crate::{
+		fitq::Fitq,
+		qwen::geom::{PlePlacement, QwenGeom, ShardPlan},
+	};
 
 	let dir = Path::new("/home/mikekey/models/fitq-qwen38/Qwen3.8-27B-FITQ");
 	let fq = Fitq::open(dir).expect("open Qwen3.8-27B-FITQ");
@@ -584,11 +586,7 @@ fn qwen38_27b_validate_tp_plans() {
 #[test]
 #[ignore = "requires ROCm GPUs and local Qwen3.8-27B-FITQ checkpoint on disk"]
 fn qwen38_27b_gpu_vs_oracle_and_tp_parity() {
-	use crate::chat::ChatTemplate;
-	use crate::hip;
-	use crate::oracle;
-	use crate::qwen::geom::PlePlacement;
-	use crate::tokenizer::Tokenizer;
+	use crate::{chat::ChatTemplate, hip, oracle, qwen::geom::PlePlacement, tokenizer::Tokenizer};
 
 	let dir = Path::new("/home/mikekey/models/fitq-qwen38/Qwen3.8-27B-FITQ");
 	let tok = Tokenizer::from_model_dir(dir).expect("load Qwen3.8 tokenizer");
