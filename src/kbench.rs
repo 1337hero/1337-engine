@@ -345,6 +345,96 @@ fn report_check(name: &str, (snr, max_abs): (f64, f64)) -> Result<(), String> {
 	Ok(())
 }
 
+/// Assert a deliberate fault cleared the oracle gate. A control that still passes means the
+/// comparison stopped reading that input, which would let the checks above it pass on broken
+/// weights.
+fn report_control(name: &str, (snr, max_abs): (f64, f64)) -> Result<(), String> {
+	let broke = !(snr >= MIN_SNR_DB && max_abs.is_finite());
+	println!("CONTROL {name} snr_db={snr:.2} max_abs={max_abs:.6} broke_gate={}", u8::from(broke));
+	if !broke {
+		return Err(format!(
+			"{name} control cleared the oracle gate (snr_db={snr:.2} >= {MIN_SNR_DB}): \
+			 the check no longer reads that input"
+		));
+	}
+	Ok(())
+}
+
+/// A deliberate corruption of one kernel input. The fault is applied to the copy uploaded to the
+/// card while the CPU oracle keeps the clean bytes, so the kernel is graded against the answer to
+/// the question it was actually asked. A fault the chosen path does not carry (a grouped-route
+/// fault on the pairs path, say) leaves the output clean, and the control fails.
+#[derive(Clone, Copy)]
+enum Fault {
+	Clean,
+	/// Flip the sign bit of every `plain8` int8 weight.
+	WeightSignFlipped,
+	/// Flip every bit of every packed trellis stream word.
+	TrellisWordsFlipped,
+	/// Zero the first row's output scale and leave the other rows alone.
+	SrowZeroed,
+	/// Route every group to the next group's expert.
+	GroupExpertRotated,
+	/// Point every pair at the next expert's weights.
+	ExpertIdsShifted,
+}
+
+impl Fault {
+	/// The `plain8` weights as the card sees them.
+	fn weights(self, w: &[u8]) -> Vec<u8> {
+		let mut out = w.to_vec();
+		if matches!(self, Self::WeightSignFlipped) {
+			for byte in &mut out {
+				*byte ^= 0x80;
+			}
+		}
+		out
+	}
+
+	/// The packed trellis streams as the card sees them.
+	fn trellis(self, words: &[u32]) -> Vec<u32> {
+		let mut out = words.to_vec();
+		if matches!(self, Self::TrellisWordsFlipped) {
+			for word in &mut out {
+				*word = !*word;
+			}
+		}
+		out
+	}
+
+	/// The per-row output scales as the card sees them.
+	fn srow(self, s_row: &[u16]) -> Vec<u16> {
+		let mut out = s_row.to_vec();
+		if matches!(self, Self::SrowZeroed)
+			&& let Some(first) = out.first_mut()
+		{
+			*first = 0;
+		}
+		out
+	}
+
+	/// The grouped `grp_exp` table as the card sees it.
+	fn group_experts(self, grp_exp: &[i32]) -> Vec<i32> {
+		let mut out = grp_exp.to_vec();
+		if matches!(self, Self::GroupExpertRotated) && out.len() > 1 {
+			out.rotate_left(1);
+		}
+		out
+	}
+
+	/// The per-pair `exp_ids` table as the card sees it.
+	fn expert_ids(self, exp_ids: &[i32], n_experts: usize) -> Vec<i32> {
+		let mut out = exp_ids.to_vec();
+		if matches!(self, Self::ExpertIdsShifted) && n_experts > 1 {
+			let n = n_experts as i32;
+			for id in &mut out {
+				*id = (*id + 1) % n;
+			}
+		}
+		out
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Correctness gates
 // ---------------------------------------------------------------------------
@@ -358,55 +448,111 @@ const ALL16: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
 fn verify_all(s: hip::Stream, only: Option<&str>) -> Result<(), String> {
 	if wanted(only, "plain8_tiled") {
 		for n in [1usize, 8, 16] {
-			report_check(&format!("plain8_tiled_n{n}"), verify_plain8(s, n)?)?;
+			report_check(&format!("plain8_tiled_n{n}"), verify_plain8(s, n, Fault::Clean)?)?;
 		}
+		report_control("plain8_weight_sign_flipped", verify_plain8(s, 16, Fault::WeightSignFlipped)?)?;
+		report_control("plain8_srow_zeroed", verify_plain8(s, 16, Fault::SrowZeroed)?)?;
 	}
 	if wanted(only, "moe_grouped_gu") {
 		report_check(
 			"moe_grouped_gu",
-			verify_moe_case(s, 32, 512, true, &[false, true], &[(0, &TWO), (1, &TWO_B)], 4)?,
+			verify_moe_case(s, 32, 512, &MoeCase::grouped(&[false, true], &[(0, &TWO), (1, &TWO_B)], 4))?,
 		)?;
 		report_check(
 			"moe_grouped_gu_cnt1",
-			verify_moe_case(s, 32, 512, true, &[false, true], &[(0, &ONE), (1, &ONE_B)], 2)?,
+			verify_moe_case(s, 32, 512, &MoeCase::grouped(&[false, true], &[(0, &ONE), (1, &ONE_B)], 2))?,
 		)?;
 		report_check(
 			"moe_grouped_gu_cnt16",
-			verify_moe_case(s, 32, 512, true, &[true], &[(0, &ALL16)], 1)?,
+			verify_moe_case(s, 32, 512, &MoeCase::grouped(&[true], &[(0, &ALL16)], 1))?,
 		)?;
-		report_check("moe_grouped_gu_t4", verify_moe_case(s, 32, 512, true, &[false], &[(0, &TWO)], 1)?)?;
-		report_check("moe_grouped_gu_t6", verify_moe_case(s, 32, 512, true, &[true], &[(0, &TWO)], 1)?)?;
+		report_check(
+			"moe_grouped_gu_t4",
+			verify_moe_case(s, 32, 512, &MoeCase::grouped(&[false], &[(0, &ALL16)], 1))?,
+		)?;
+		report_check(
+			"moe_grouped_gu_t6",
+			verify_moe_case(s, 32, 512, &MoeCase::grouped(&[true], &[(0, &ALL16)], 1))?,
+		)?;
 		report_check(
 			"moe_grouped_gu_real",
-			verify_moe_case(s, GU_ROWS, HIDDEN, true, &[false, true], &[(0, &TWO), (1, &TWO_B)], 4)?,
+			verify_moe_case(
+				s,
+				GU_ROWS,
+				HIDDEN,
+				&MoeCase::grouped(&[false, true], &[(0, &TWO), (1, &TWO_B)], 4),
+			)?,
+		)?;
+		report_control(
+			"moe_trellis_words_flipped",
+			verify_moe_case(
+				s,
+				32,
+				512,
+				&MoeCase::grouped(&[false, true], &[(0, &TWO), (1, &TWO_B)], 4)
+					.with_fault(Fault::TrellisWordsFlipped),
+			)?,
+		)?;
+		report_control(
+			"moe_group_expert_rotated",
+			verify_moe_case(
+				s,
+				32,
+				512,
+				&MoeCase::grouped(&[false, true], &[(0, &TWO), (1, &TWO_B)], 4)
+					.with_fault(Fault::GroupExpertRotated),
+			)?,
+		)?;
+		report_control(
+			"moe_srow_zeroed",
+			verify_moe_case(
+				s,
+				32,
+				512,
+				&MoeCase::grouped(&[false, true], &[(0, &TWO), (1, &TWO_B)], 4).with_fault(Fault::SrowZeroed),
+			)?,
 		)?;
 	}
 	if wanted(only, "moe_grouped_down") {
 		report_check(
 			"moe_grouped_down",
-			verify_moe_case(s, 128, 256, true, &[false, true], &[(0, &TWO), (1, &TWO_B)], 4)?,
+			verify_moe_case(s, 128, 256, &MoeCase::grouped(&[false, true], &[(0, &TWO), (1, &TWO_B)], 4))?,
 		)?;
 		report_check(
 			"moe_grouped_down_cnt1",
-			verify_moe_case(s, 128, 256, true, &[false, true], &[(0, &ONE), (1, &ONE_B)], 2)?,
+			verify_moe_case(s, 128, 256, &MoeCase::grouped(&[false, true], &[(0, &ONE), (1, &ONE_B)], 2))?,
 		)?;
 		report_check(
 			"moe_grouped_down_cnt16",
-			verify_moe_case(s, 128, 256, true, &[true], &[(0, &ALL16)], 1)?,
+			verify_moe_case(s, 128, 256, &MoeCase::grouped(&[true], &[(0, &ALL16)], 1))?,
 		)?;
 		report_check(
 			"moe_grouped_down_real",
-			verify_moe_case(s, HIDDEN, INTER_LOCAL, true, &[false, true], &[(0, &TWO), (1, &TWO_B)], 4)?,
+			verify_moe_case(
+				s,
+				HIDDEN,
+				INTER_LOCAL,
+				&MoeCase::grouped(&[false, true], &[(0, &TWO), (1, &TWO_B)], 4),
+			)?,
 		)?;
 	}
 	if wanted(only, "moe_pairs_gu") {
 		report_check(
 			"moe_pairs_gu",
-			verify_moe_case(s, 32, 512, false, &[false, true], &[(0, &TWO), (1, &TWO_B)], 0)?,
+			verify_moe_case(s, 32, 512, &MoeCase::pairs(&[false, true], &[(0, &TWO), (1, &TWO_B)]))?,
 		)?;
 		report_check(
 			"moe_pairs_gu_real",
-			verify_moe_case(s, GU_ROWS, HIDDEN, false, &[false, true], &[(0, &TWO), (1, &TWO_B)], 0)?,
+			verify_moe_case(s, GU_ROWS, HIDDEN, &MoeCase::pairs(&[false, true], &[(0, &TWO), (1, &TWO_B)]))?,
+		)?;
+		report_control(
+			"moe_pairs_expert_shifted",
+			verify_moe_case(
+				s,
+				32,
+				512,
+				&MoeCase::pairs(&[false, true], &[(0, &TWO), (1, &TWO_B)]).with_fault(Fault::ExpertIdsShifted),
+			)?,
 		)?;
 	}
 	if wanted(only, "hc_norm") {
@@ -447,11 +593,16 @@ fn verify_all(s: hip::Stream, only: Option<&str>) -> Result<(), String> {
 	if wanted(only, "moe_pairs_down") {
 		report_check(
 			"moe_pairs_down",
-			verify_moe_case(s, 128, 256, false, &[false, true], &[(0, &TWO), (1, &TWO_B)], 0)?,
+			verify_moe_case(s, 128, 256, &MoeCase::pairs(&[false, true], &[(0, &TWO), (1, &TWO_B)]))?,
 		)?;
 		report_check(
 			"moe_pairs_down_real",
-			verify_moe_case(s, HIDDEN, INTER_LOCAL, false, &[false, true], &[(0, &TWO), (1, &TWO_B)], 0)?,
+			verify_moe_case(
+				s,
+				HIDDEN,
+				INTER_LOCAL,
+				&MoeCase::pairs(&[false, true], &[(0, &TWO), (1, &TWO_B)]),
+			)?,
 		)?;
 	}
 	Ok(())
@@ -920,7 +1071,7 @@ fn verify_shared_down_add(s: hip::Stream, batch: usize) -> Result<(f64, f64), St
 	Ok(snr_db(&out, &reference))
 }
 
-fn verify_plain8(s: hip::Stream, n: usize) -> Result<(f64, f64), String> {
+fn verify_plain8(s: hip::Stream, n: usize, fault: Fault) -> Result<(f64, f64), String> {
 	let rows = 64usize;
 	let cols = 128usize;
 	let ntr = rows / 16;
@@ -936,8 +1087,10 @@ fn verify_plain8(s: hip::Stream, n: usize) -> Result<(f64, f64), String> {
 	}
 	let (xq, xd, _xtot) = make_activations(cols, n, 0xA11CE);
 
-	let d_u8 = hip::DevBuf::from_slice(&u8_tiled, s);
-	let d_srow = hip::DevBuf::from_slice(&srow_bits, s);
+	let uploaded_u8 = fault.weights(&u8_tiled);
+	let uploaded_srow = fault.srow(&srow_bits);
+	let d_u8 = hip::DevBuf::from_slice(&uploaded_u8, s);
+	let d_srow = hip::DevBuf::from_slice(&uploaded_srow, s);
 	let d_xq = hip::DevBuf::from_slice(&xq, s);
 	let d_xd = hip::DevBuf::from_slice(&xd, s);
 	let d_y = hip::DevBuf::<f32>::new(n * rows);
@@ -999,15 +1152,42 @@ fn verify_plain8(s: hip::Stream, n: usize) -> Result<(f64, f64), String> {
 	Ok(snr_db(&y, &ref_y))
 }
 
+/// One MoE verify case: the per-expert codec mix, the routed batch, and the fault to inject.
+struct MoeCase<'a> {
+	grouped: bool,
+	is_t6: &'a [bool],
+	/// `(expert, pairs)`; pair index equals token index, so both the grouped `grp_toks` path and
+	/// the k256 `p`-as-token path are exercised.
+	groups: &'a [(usize, &'a [usize])],
+	/// May exceed `groups.len()` to exercise the empty-group early return.
+	max_groups: usize,
+	/// Corrupts one uploaded input while the oracle keeps the clean bytes.
+	fault: Fault,
+}
+
+impl<'a> MoeCase<'a> {
+	/// The grouped GEMM path over `groups`, in `max_groups` slots (`max_groups` may exceed
+	/// `groups.len()` to exercise the empty-group early return).
+	fn grouped(is_t6: &'a [bool], groups: &'a [(usize, &'a [usize])], max_groups: usize) -> Self {
+		Self { grouped: true, is_t6, groups, max_groups, fault: Fault::Clean }
+	}
+
+	/// The pairs path: pair index is the token index.
+	fn pairs(is_t6: &'a [bool], groups: &'a [(usize, &'a [usize])]) -> Self {
+		Self { grouped: false, is_t6, groups, max_groups: 0, fault: Fault::Clean }
+	}
+
+	fn with_fault(mut self, fault: Fault) -> Self {
+		self.fault = fault;
+		self
+	}
+}
+
 /// Run one MoE case (grouped or pairs) and compare against the CPU oracle.
-///
-/// `groups` lists `(expert, pairs)`; pair index equals token index so both the
-/// grouped `grp_toks` path and the k256 `p`-as-token path are exercised.
-/// `max_groups` may exceed `groups.len()` to exercise the empty-group early return.
 fn verify_moe_case(
-	s: hip::Stream, rows: usize, cols: usize, grouped: bool, is_t6: &[bool],
-	groups: &[(usize, &[usize])], max_groups: usize,
+	s: hip::Stream, rows: usize, cols: usize, case: &MoeCase<'_>,
 ) -> Result<(f64, f64), String> {
+	let MoeCase { grouped, is_t6, groups, max_groups, fault } = *case;
 	let n_experts = is_t6.len();
 	let n_pairs: usize = groups.iter().map(|(_, ps)| ps.len()).sum();
 	let nb = cols / 32;
@@ -1048,11 +1228,13 @@ fn verify_moe_case(
 
 	let (xq, xd, xtot) = make_activations(cols, n_pairs, 0xBEEF);
 
-	let d_streams = hip::DevBuf::from_slice(&streams, s);
+	let uploaded_streams = fault.trellis(&streams);
+	let uploaded_srow = fault.srow(&srow_bits);
+	let d_streams = hip::DevBuf::from_slice(&uploaded_streams, s);
 	let d_word_off = hip::DevBuf::from_slice(&word_off, s);
 	let is_t6_u8: Vec<u8> = is_t6.iter().map(|&b| u8::from(b)).collect();
 	let d_is_t6 = hip::DevBuf::from_slice(&is_t6_u8, s);
-	let d_srow = hip::DevBuf::from_slice(&srow_bits, s);
+	let d_srow = hip::DevBuf::from_slice(&uploaded_srow, s);
 	let d_units = hip::DevBuf::from_slice(&units, s);
 	let d_xq = hip::DevBuf::from_slice(&xq, s);
 	let d_xd = hip::DevBuf::from_slice(&xd, s);
@@ -1074,7 +1256,8 @@ fn verify_moe_case(
 			}
 		}
 		let d_n_groups = hip::DevBuf::from_slice(&[n_groups as i32], s);
-		let d_grp_exp = hip::DevBuf::from_slice(&grp_exp, s);
+		let uploaded_grp_exp = fault.group_experts(&grp_exp);
+		let d_grp_exp = hip::DevBuf::from_slice(&uploaded_grp_exp, s);
 		let d_grp_cnt = hip::DevBuf::from_slice(&grp_cnt, s);
 		let d_grp_pairs = hip::DevBuf::from_slice(&grp_pairs, s);
 		let d_grp_toks = hip::DevBuf::from_slice(&grp_toks, s);
@@ -1105,8 +1288,9 @@ fn verify_moe_case(
 	} else {
 		let tok_idx: Vec<i32> = (0..n_pairs as i32).collect();
 		let exp_ids: Vec<i32> = exp_of_pair.iter().map(|&e| e as i32).collect();
+		let uploaded_exp_ids = fault.expert_ids(&exp_ids, n_experts);
 		let d_tok_idx = hip::DevBuf::from_slice(&tok_idx, s);
-		let d_exp_ids = hip::DevBuf::from_slice(&exp_ids, s);
+		let d_exp_ids = hip::DevBuf::from_slice(&uploaded_exp_ids, s);
 		// SAFETY: every device buffer is live and sized for the requested shape.
 		unsafe {
 			hip::fk_moe_pairs(
@@ -1836,4 +2020,16 @@ fn bench_all(
 	println!("METRIC step16_us={step16:.2}");
 	println!("METRIC step1_us={step1:.2}");
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::report_control;
+
+	#[test]
+	fn a_control_that_clears_the_gate_is_a_failure() {
+		assert!(report_control("clean_weights", (60.0, 0.0)).is_err());
+		assert!(report_control("broken_weights", (12.0, 1.0)).is_ok());
+		assert!(report_control("exploded", (f64::NAN, f64::NAN)).is_ok());
+	}
 }
