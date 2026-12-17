@@ -2645,6 +2645,164 @@ __global__ void k_fitq_moe_route_256(const float * __restrict__ logits, int32_t 
     }
 }
 
+// Fused route + group for n_experts == 256: 16 routing warps stride over tokens,
+// then the block groups exp_ids exactly like k_fitq_moe_group. Grid: (1), Block: 512.
+__global__ void k_fitq_moe_route_group_256(
+    const float * __restrict__ logits, int32_t * __restrict__ tok_idx,
+    int32_t * __restrict__ exp_ids, float * __restrict__ exp_weights,
+    int32_t * __restrict__ n_groups, int32_t * __restrict__ grp_exp,
+    int32_t * __restrict__ grp_cnt, int32_t * __restrict__ grp_pairs,
+    int32_t * __restrict__ grp_toks,
+    int B, int top_k, int expert_start, int expert_end, int n_local_experts) {
+    const int lane = threadIdx.x & 31;
+    for (int tok = (int) (threadIdx.x >> 5); tok < B; tok += 16) {
+        const float * row = logits + (int64_t) tok * 256;
+        float x[8];
+        float mx = -1e30f;
+        #pragma unroll
+        for (int s = 0; s < 8; s++) {
+            x[s] = row[s * 32 + lane];
+            mx = fmaxf(mx, x[s]);
+        }
+        mx = fmax_wave(mx);
+        float p[8];
+        float sm = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < 8; s++) {
+            p[s] = expf(x[s] - mx);
+            sm += p[s];
+        }
+        const float inv_sm = 1.0f / fsum_wave(sm);
+        #pragma unroll
+        for (int s = 0; s < 8; s++) p[s] *= inv_sm;
+
+        int sel_i[16];
+        float sel_w[16];
+        float wsum = 0.0f;
+        for (int k = 0; k < top_k; k++) {
+            float lv = -1e30f;
+            int li = 256;
+            #pragma unroll
+            for (int s = 0; s < 8; s++) {
+                const int idx = s * 32 + lane;
+                if (p[s] > lv || (p[s] == lv && idx < li)) {
+                    lv = p[s];
+                    li = idx;
+                }
+            }
+            float bv = lv;
+            int bi = li;
+            #pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor(bv, o, 32);
+                const int oi = __shfl_xor(bi, o, 32);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            sel_i[k] = bi;
+            sel_w[k] = bv;
+            wsum += bv;
+            #pragma unroll
+            for (int s = 0; s < 8; s++) {
+                if (s * 32 + lane == bi) p[s] = -1e30f;
+            }
+        }
+        if (lane < top_k) {
+            const int global_e = sel_i[lane];
+            const int out_idx = tok * top_k + lane;
+            tok_idx[out_idx] = tok;
+            exp_ids[out_idx] = (global_e >= expert_start && global_e < expert_end)
+                                   ? (global_e - expert_start)
+                                   : -1;
+            exp_weights[out_idx] = sel_w[lane] / wsum;
+        }
+    }
+    __syncthreads();
+
+    const int t = threadIdx.x;
+    const int n_pairs = B * top_k;
+    __shared__ int g_counter;
+    if (t == 0) g_counter = 0;
+
+    if (n_local_experts <= 512) {
+        __shared__ int cnt[512];
+        __shared__ int base_grp[512];
+        __shared__ int fill[512];
+        for (int e = t; e < n_local_experts; e += blockDim.x) cnt[e] = 0;
+        __syncthreads();
+
+        for (int p = t; p < n_pairs; p += blockDim.x) {
+            const int e = exp_ids[p];
+            if (e >= 0 && e < n_local_experts) atomicAdd(&cnt[e], 1);
+        }
+        __syncthreads();
+
+        for (int e = t; e < n_local_experts; e += blockDim.x) {
+            const int c = cnt[e];
+            fill[e] = 0;
+            if (c > 0) {
+                const int ng = (c + 15) >> 4;
+                const int bg = atomicAdd(&g_counter, ng);
+                base_grp[e] = bg;
+                for (int k = 0; k < ng; k++) {
+                    grp_exp[bg + k] = e;
+                    grp_cnt[bg + k] = (k + 1 == ng) ? (c - (k << 4)) : 16;
+                }
+            }
+        }
+        __syncthreads();
+
+        for (int p = t; p < n_pairs; p += blockDim.x) {
+            const int e = exp_ids[p];
+            if (e >= 0 && e < n_local_experts) {
+                const int pos = atomicAdd(&fill[e], 1);
+                const int g = base_grp[e] + (pos >> 4);
+                const int slot = pos & 15;
+                grp_pairs[g * 16 + slot] = p;
+                grp_toks[g * 16 + slot] = tok_idx[p];
+            }
+        }
+        __syncthreads();
+        if (t == 0) *n_groups = g_counter;
+        return;
+    }
+
+    __syncthreads();
+    for (int e = t; e < n_local_experts; e += blockDim.x) {
+        int pairs[16], toks[16], cnt = 0;
+        for (int p = 0; p < n_pairs; p++) {
+            if (exp_ids[p] == e) {
+                pairs[cnt] = p;
+                toks[cnt] = tok_idx[p];
+                cnt++;
+                if (cnt == 16) {
+                    const int g = atomicAdd(&g_counter, 1);
+                    grp_exp[g] = e;
+                    grp_cnt[g] = 16;
+                    for (int j = 0; j < 16; j++) {
+                        grp_pairs[g * 16 + j] = pairs[j];
+                        grp_toks[g * 16 + j] = toks[j];
+                    }
+                    cnt = 0;
+                }
+            }
+        }
+        if (cnt > 0) {
+            const int g = atomicAdd(&g_counter, 1);
+            grp_exp[g] = e;
+            grp_cnt[g] = cnt;
+            for (int j = 0; j < cnt; j++) {
+                grp_pairs[g * 16 + j] = pairs[j];
+                grp_toks[g * 16 + j] = toks[j];
+            }
+        }
+    }
+    __syncthreads();
+    if (t == 0) *n_groups = g_counter;
+}
+
 __global__ void k_fitq_moe_route(const float * __restrict__ logits, int32_t * __restrict__ tok_idx,
                                  int32_t * __restrict__ exp_ids, float * __restrict__ exp_weights,
                                  int n_experts, int top_k, int expert_start, int expert_end) {
@@ -6853,6 +7011,17 @@ void fk_moe_route(hipStream_t s, const float * logits, int32_t * tok_idx, int32_
     const int nthreads = ((n_experts + 31) / 32) * 32;
     hipLaunchKernelGGL(k_fitq_moe_route, dim3((uint32_t) B), dim3((uint32_t) nthreads), 0, s,
                        logits, tok_idx, exp_ids, exp_weights, n_experts, top_k, expert_start, expert_end);
+}
+
+void fk_moe_route_group(hipStream_t s, const float * logits, int32_t * tok_idx,
+                        int32_t * exp_ids, float * exp_weights,
+                        int32_t * n_groups, int32_t * grp_exp, int32_t * grp_cnt,
+                        int32_t * grp_pairs, int32_t * grp_toks,
+                        int B, int top_k, int expert_start, int expert_end, int n_local_experts) {
+    hipLaunchKernelGGL(k_fitq_moe_route_group_256, dim3(1), dim3(512), 0, s,
+                       logits, tok_idx, exp_ids, exp_weights,
+                       n_groups, grp_exp, grp_cnt, grp_pairs, grp_toks,
+                       B, top_k, expert_start, expert_end, n_local_experts);
 }
 
 void fk_moe_swiglu_had_quant(hipStream_t s, const float * gu_y, const uint32_t * gu_out_signs,
