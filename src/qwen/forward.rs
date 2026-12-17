@@ -1003,6 +1003,26 @@ impl QwenEngine {
         }
     }
 
+    /// Snapshot the bf16 P2P seq counters after a sync: one push value per rank plus the
+    /// per-row recv values, so the timeout path and the `LEET_P2P_CHECK` invariant read the
+    /// same state without duplicating the download loop.
+    fn p2p_bf16_counters(&self) -> (Vec<u32>, Vec<Vec<u32>>) {
+        let n = self.ranks.len();
+        let mut pushes = vec![0u32; n];
+        let mut recvs = vec![vec![0u32; VERIFY_MAX_BATCH]; n];
+        for (ri, r) in self.ranks.iter().enumerate() {
+            hip::set_device(r.dev);
+            // SAFETY: `pushes`/`recvs` stay live and unaccessed until `hip::sync(r.s)` below;
+            // the counter buffers outlive `self.ranks`.
+            unsafe {
+                r.p2p.bf16_push_seq.download(&mut pushes[ri..ri + 1], r.s);
+                r.p2p.bf16_recv_seq.download(&mut recvs[ri], r.s);
+            }
+            hip::sync(r.s);
+        }
+        (pushes, recvs)
+    }
+
     /// Run one chunk through every layer, plus optional final mixer and `lm_head` per `head`.
     pub(super) fn forward_inner(
         &mut self,
@@ -1051,6 +1071,18 @@ impl QwenEngine {
             .ple_hasher
             .as_mut()
             .map(|h| h.hash_tokens(tokens, commit));
+
+        // The bf16 push counter is one per rank but the recv counter is per row: a forward
+        // with fewer rows leaves the unused rows' recv counters stale, so a later wider
+        // forward would wait forever on seq values the peer never writes. Rebase both
+        // counters at the start of every bf16 forward so seq runs 1..N within it.
+        if self.can_use_p2p_bf16(b) {
+            for r in &self.ranks {
+                hip::set_device(r.dev);
+                r.p2p.bf16_push_seq.zero(r.s);
+                r.p2p.bf16_recv_seq.zero(r.s);
+            }
+        }
 
         for r in &self.ranks {
             hip::set_device(r.dev);
@@ -1271,9 +1303,25 @@ impl QwenEngine {
         }
 
         if let Some(dev) = timed_out_dev {
+            let (pushes, recvs) = self.p2p_bf16_counters();
             self.last_scored_rows = 0;
             self.reset_p2p_state();
-            return Err(format!("BAR1 P2P allreduce timed out on GPU {dev}"));
+            return Err(format!(
+                "BAR1 P2P allreduce timed out on GPU {dev} (b={b} push={pushes:?} recv={recvs:?})"
+            ));
+        }
+
+        if std::env::var_os("LEET_P2P_CHECK").is_some() && self.can_use_p2p_bf16(b) {
+            let (pushes, recvs) = self.p2p_bf16_counters();
+            for row in 0..b {
+                for (ri, push) in pushes.iter().enumerate() {
+                    if *push != pushes[0] || recvs[ri][row] != pushes[0] {
+                        panic!(
+                            "bf16 p2p counters desynced after b={b} forward: push={pushes:?} recv={recvs:?}"
+                        );
+                    }
+                }
+            }
         }
 
         self.sample_cache = sample_cache;
