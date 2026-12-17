@@ -7,8 +7,11 @@ use crate::qwen::dflash::DF2_TAP_LAYERS;
 use crate::qwen::geom::{AttnKind, FfnKind, GdnGateAct};
 use crate::qwen::is_parity_layer;
 use crate::qwen::weights::{AttnWeights, FfnWeights, FinalNormWeights};
+use crate::sched::SampleTopK;
 
-use super::engine::{MAX_BATCH, QwenEngine, VERIFY_MAX_BATCH};
+use super::engine::{
+    MAX_BATCH, QwenEngine, RankTopK, SAMPLE_K_MAX, SAMPLE_ROWS_MAX, VERIFY_MAX_BATCH,
+};
 
 /// Controls which rows run through final norm, `lm_head`, and `fk_argmax`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,9 +19,12 @@ pub(super) enum HeadMode {
     /// Skip final norm, `lm_head`, and argmax (intermediate prefill chunks).
     None,
     /// Score only row `b - 1`, writing it into row 0 of `r.mixed`, `r.logits`, and `r.best`.
-    LastRow,
+    LastRow { sample_k: SampleTopK },
     /// Score all `b` rows into rows `0..b` of `r.mixed`, `r.logits`, and `r.best`.
-    AllRows { want_logits: bool },
+    AllRows {
+        want_logits: bool,
+        sample_k: SampleTopK,
+    },
 }
 
 /// Fixed-shape key for per-rank captured HIP Graphs.
@@ -27,6 +33,7 @@ pub(super) struct GraphKey {
     b: usize,
     head_b: usize,
     row_off: usize,
+    sample_k: SampleTopK,
     commit: bool,
     capture_taps: bool,
     qsa_sparse: bool,
@@ -41,7 +48,14 @@ impl QwenEngine {
         want_logits: bool,
         dumps: Option<&mut BTreeMap<String, Vec<f32>>>,
     ) -> Result<(Vec<u32>, Vec<f32>), String> {
-        self.forward_chunk_with_head(tokens, HeadMode::AllRows { want_logits }, dumps)
+        self.forward_chunk_with_head(
+            tokens,
+            HeadMode::AllRows {
+                want_logits,
+                sample_k: SampleTopK::None,
+            },
+            dumps,
+        )
     }
 
     pub(super) fn forward_chunk_with_head(
@@ -50,10 +64,11 @@ impl QwenEngine {
         head: HeadMode,
         dumps: Option<&mut BTreeMap<String, Vec<f32>>>,
     ) -> Result<(Vec<u32>, Vec<f32>), String> {
-        let capture_taps = self.drafter.is_some();
+        let window = self.tap_window(tokens.len());
+        let capture_taps = self.drafter.is_some() && window.is_some();
         let res = self.forward_inner(tokens, head, true, capture_taps, dumps)?;
-        if let Some(dr) = &mut self.drafter {
-            dr.store_context(self.ranks[0].tap_buf.ptr(), MAX_BATCH, tokens.len());
+        if let (true, Some((row_off, rows))) = (capture_taps, window) {
+            self.pending_taps = Some((row_off, rows, self.pos + row_off));
         }
         self.pos += tokens.len();
         Ok(res)
@@ -695,7 +710,13 @@ impl QwenEngine {
         }
     }
 
-    fn launch_rank_head(&self, rank_idx: usize, head_b: usize, row_off: usize) {
+    fn launch_rank_head(
+        &self,
+        rank_idx: usize,
+        head_b: usize,
+        row_off: usize,
+        sample_k: SampleTopK,
+    ) {
         let r = &self.ranks[rank_idx];
         let hidden = self.geom.hidden;
         let hc_dim = self.geom.hc_dim();
@@ -764,7 +785,7 @@ impl QwenEngine {
         }
         Self::run_proj(r, &r.w.lm_head, r.mixed.ptr(), r.logits.ptr(), head_b, true);
         // SAFETY: `r.logits` holds `head_b * vocab_n` floats, `r.sample_part_*` hold
-        // `64 * 256 >= 64 * head_b` entries, and `r.best` holds `MAX_BATCH * 2` ints.
+        // `SAMPLE_ROWS_MAX * 64 * SAMPLE_K_MAX` entries, and `r.best` holds `MAX_BATCH * 2` ints.
         unsafe {
             hip::fk_argmax_fast(
                 r.s,
@@ -776,6 +797,23 @@ impl QwenEngine {
                 r.sample_part_i.ptr(),
                 r.best.ptr(),
             );
+            let k_req = sample_k.k_req().min(SAMPLE_K_MAX);
+            if k_req > 0 && head_b <= SAMPLE_ROWS_MAX {
+                hip::fk_sample_topk_shard(
+                    r.s,
+                    r.logits.ptr(),
+                    r.w.vocab_n as i32,
+                    r.w.vocab0 as i32,
+                    k_req.min(r.w.vocab_n) as i32,
+                    r.sample_part_i.ptr(),
+                    r.sample_part_v.ptr(),
+                    r.sample_part_stats.ptr(),
+                    r.sample_out_i.ptr(),
+                    r.sample_out_v.ptr(),
+                    r.sample_out_stats.ptr(),
+                    head_b as i32,
+                );
+            }
         }
     }
 
@@ -814,7 +852,7 @@ impl QwenEngine {
             self.exchange_residual_rank(rank_idx, key.b);
         }
         if key.head_b > 0 {
-            self.launch_rank_head(rank_idx, key.head_b, key.row_off);
+            self.launch_rank_head(rank_idx, key.head_b, key.row_off, key.sample_k);
         }
     }
 
@@ -827,6 +865,7 @@ impl QwenEngine {
         capture_taps: bool,
         mut dumps: Option<&mut BTreeMap<String, Vec<f32>>>,
     ) -> Result<(Vec<u32>, Vec<f32>), String> {
+        self.flush_pending_taps();
         let b = tokens.len();
         if b == 0 || b > MAX_BATCH {
             return Err(format!("chunk size {b} out of range 1..={MAX_BATCH}"));
@@ -847,10 +886,13 @@ impl QwenEngine {
         let pos_i32 = [i32::try_from(pos0).expect("pos0 overflow")];
         let hidden = self.geom.hidden;
         let hc_dim = self.geom.hc_dim();
-        let (head_b, row_off, want_logits) = match head {
-            HeadMode::None => (0, 0, false),
-            HeadMode::LastRow => (1, (b - 1) * hc_dim, false),
-            HeadMode::AllRows { want_logits } => (b, 0, want_logits),
+        let (head_b, row_off, want_logits, sample_k) = match head {
+            HeadMode::None => (0, 0, false, SampleTopK::None),
+            HeadMode::LastRow { sample_k } => (1, (b - 1) * hc_dim, false, sample_k),
+            HeadMode::AllRows {
+                want_logits,
+                sample_k,
+            } => (b, 0, want_logits, sample_k),
         };
         let qsa_sparse = match self.geom.attn {
             AttnKind::Qsa { budget, .. } => pos0 + b > budget,
@@ -886,6 +928,7 @@ impl QwenEngine {
                 b,
                 head_b,
                 row_off,
+                sample_k,
                 commit,
                 capture_taps,
                 qsa_sparse,
@@ -1003,7 +1046,7 @@ impl QwenEngine {
 
             if head_b > 0 {
                 for ri in 0..n_ranks {
-                    self.launch_rank_head(ri, head_b, row_off);
+                    self.launch_rank_head(ri, head_b, row_off, sample_k);
                 }
                 if let Some(d) = dumps {
                     d.insert(
@@ -1015,20 +1058,38 @@ impl QwenEngine {
         }
 
         let mut best_per_rank = Vec::with_capacity(self.ranks.len());
+        let mut sample_cache = Vec::with_capacity(self.ranks.len());
         let mut timed_out_dev = None;
+        let k_req = sample_k.k_req().min(SAMPLE_K_MAX);
+        let want_samples = k_req > 0 && head_b > 0 && head_b <= SAMPLE_ROWS_MAX;
 
         for r in &self.ranks {
             hip::set_device(r.dev);
             let mut host = vec![0i32; head_b * 2];
             let mut err = [0i32; 1];
-            // SAFETY: `host` and `err` remain live and unaccessed until `hip::sync(r.s)` below.
-            // Synchronizing `r.s` here also completes async `tok_buf`/`pos_buf`/`ple_row_ids`
-            // uploads before their host buffers drop at function return.
+            let k_shard = if want_samples {
+                k_req.min(r.w.vocab_n)
+            } else {
+                0
+            };
+            let sample_rows = if want_samples { head_b } else { 0 };
+            let mut ids = vec![0i32; sample_rows * k_shard];
+            let mut vals = vec![0.0f32; sample_rows * k_shard];
+            let mut stats = vec![0.0f32; sample_rows * 2];
+            // SAFETY: `host`, `err`, `ids`, `vals`, and `stats` remain live and unaccessed
+            // until `hip::sync(r.s)` below. Synchronizing `r.s` here also completes async
+            // `tok_buf`/`pos_buf`/`ple_row_ids` uploads before their host buffers drop at
+            // function return.
             unsafe {
                 if head_b > 0 {
                     r.best.download(&mut host, r.s);
                 }
                 r.err.download(&mut err, r.s);
+                if want_samples {
+                    r.sample_out_i.download(&mut ids, r.s);
+                    r.sample_out_v.download(&mut vals, r.s);
+                    r.sample_out_stats.download(&mut stats, r.s);
+                }
             }
             hip::sync(r.s);
             if err[0] != 0 && timed_out_dev.is_none() {
@@ -1036,6 +1097,14 @@ impl QwenEngine {
             }
             if head_b > 0 {
                 best_per_rank.push((r.w.vocab0, host));
+            }
+            if want_samples {
+                sample_cache.push(RankTopK {
+                    ids,
+                    vals,
+                    stats,
+                    k_shard,
+                });
             }
         }
 
@@ -1045,6 +1114,7 @@ impl QwenEngine {
             return Err(format!("BAR1 P2P allreduce timed out on GPU {dev}"));
         }
 
+        self.sample_cache = sample_cache;
         self.last_scored_rows = head_b;
         if head_b == 0 {
             return Ok((Vec::new(), Vec::new()));

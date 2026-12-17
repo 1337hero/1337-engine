@@ -73,13 +73,13 @@ mod engine {
                     self.last_scored_rows = 0;
                     Vec::new()
                 }
-                StepMode::PrefillLast => {
+                StepMode::PrefillLast(_) => {
                     let token = 65 + self.calls;
                     self.calls += 1;
                     self.last_scored_rows = 1;
                     vec![RowOut { token }]
                 }
-                StepMode::VerifyAll => {
+                StepMode::VerifyAll(_) => {
                     self.last_scored_rows = tokens.len();
                     (0..tokens.len())
                         .map(|_| {
@@ -88,6 +88,13 @@ mod engine {
                             RowOut { token }
                         })
                         .collect()
+                }
+                StepMode::DecodeOne(_) => {
+                    assert_eq!(tokens.len(), 1);
+                    let token = 65 + self.calls;
+                    self.calls += 1;
+                    self.last_scored_rows = 1;
+                    vec![RowOut { token }]
                 }
             }
         }
@@ -783,8 +790,8 @@ fn multi_chunk_prefill_skips_intermediate_lm_head_and_reads_row_zero() {
         vec![
             (16, sched::StepMode::PrefillOnly),
             (16, sched::StepMode::PrefillOnly),
-            (8, sched::StepMode::PrefillLast),
-            (1, sched::StepMode::VerifyAll),
+            (8, sched::StepMode::PrefillLast(sched::SampleTopK::None)),
+            (1, sched::StepMode::DecodeOne(sched::SampleTopK::None)),
         ]
     );
     assert_eq!(*recorded_logit_rows.lock().unwrap(), vec![0, 0]);

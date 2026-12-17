@@ -519,10 +519,8 @@ static __device__ __forceinline__ void moe_pairs_body(
             false, decode_fitq_tile_lane<IS_T6>(trow + (2 * blk) * W, lo, hi), true, b0, c, false);
         c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
             false, decode_fitq_tile_lane<IS_T6>(trow + (2 * blk + 1) * W, lo, hi), true, b1, c, false);
-        if (lo == 0) {
-            #pragma unroll
-            for (int k = 0; k < 8; k++) acc[k] += (float) c[k] * dx;
-        }
+        #pragma unroll
+        for (int k = 0; k < 8; k++) acc[k] += (float) c[k] * dx;
     }
     if (lo == 0) {
         #pragma unroll
@@ -2727,6 +2725,46 @@ __global__ void k_fitq_plain8_sdot4(const uint8_t * __restrict__ u8_w, const _Fl
     // blk = iter * 16 + (lane >> 1), half_off = (lane & 1) * 16.
     const uint4 * wv = (const uint4 *) (u8_w + (int64_t) m * K);
     const int nvec = K >> 4; // K / 16
+
+    if (KS == 4 && BT == 1 && nvec == 512) {
+        __shared__ float sh[16][32];
+        #pragma unroll
+        for (int p = 0; p < 4; p++) {
+            const int iter = wid * 4 + p;
+            const int iv = iter * 32 + lane;
+            const uint4 wq = wv[iv];
+            const int w0 = (int) (wq.x ^ 0x80808080u);
+            const int w1 = (int) (wq.y ^ 0x80808080u);
+            const int w2 = (int) (wq.z ^ 0x80808080u);
+            const int w3 = (int) (wq.w ^ 0x80808080u);
+            const int blk = iv >> 1;
+            const int hoff = (iv & 1) << 4;
+            const int64_t cell = (int64_t) blk * xs + b0;
+            const uint4 x4 = *(const uint4 *) (xq + cell * 32 + hoff);
+            int s = 0;
+            s = sdot4_i8(w0, (int) x4.x, s);
+            s = sdot4_i8(w1, (int) x4.y, s);
+            s = sdot4_i8(w2, (int) x4.z, s);
+            s = sdot4_i8(w3, (int) x4.w, s);
+            {
+                #pragma clang fp contract(off)
+                sh[iter][lane] = (float) s * xd[cell];
+            }
+        }
+        __syncthreads();
+        if (wid == 0) {
+            float acc = 0.0f;
+            #pragma unroll
+            for (int iter = 0; iter < 16; iter++) {
+                #pragma clang fp contract(off)
+                acc = acc + sh[iter][lane];
+            }
+            const float sum = fsum_wave(acc);
+            if (lane == 0) y[(int64_t) b0 * y_stride + m] = sum * (float) s_row[m];
+        }
+        return;
+    }
+
     float acc[BT];
     #pragma unroll
     for (int t = 0; t < BT; t++) acc[t] = 0.0f;
@@ -2750,7 +2788,11 @@ __global__ void k_fitq_plain8_sdot4(const uint8_t * __restrict__ u8_w, const _Fl
                 s = sdot4_i8(w1, (int) x4.y, s);
                 s = sdot4_i8(w2, (int) x4.z, s);
                 s = sdot4_i8(w3, (int) x4.w, s);
-                acc[t] += (float) s * xd[cell];
+                {
+                    #pragma clang fp contract(off)
+                    const float prod = (float) s * xd[cell];
+                    acc[t] = acc[t] + prod;
+                }
             }
         }
     }
@@ -3058,7 +3100,7 @@ __global__ void k_fitq_hc_up_combine(const uint8_t * __restrict__ u8_w, const _F
                     c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
                 }
                 #pragma unroll
-                for (int e = 0; e < 8; e++) acc[tl][e] += (float) c[e] * dxv;
+                for (int e = 0; e < 8; e++) acc[tl][e] = __builtin_fmaf((float) c[e], dxv, acc[tl][e]);
             }
         }
         if (lo < nb) {
@@ -3073,13 +3115,11 @@ __global__ void k_fitq_hc_up_combine(const uint8_t * __restrict__ u8_w, const _F
         }
     } else if (hc_rank == 256) {
         int x0[BT], x1[BT];
-        float dx[BT];
         #pragma unroll
         for (int t = 0; t < BT; t++) {
             if (t < nb) {
                 x0[t] = xq_sh[t][2 * lane + 0];
                 x1[t] = xq_sh[t][2 * lane + 1];
-                dx[t] = xd_sh[t][lane >> 2];
             }
         }
         const uint2 * wbase = (const uint2 *) w_row_base;
@@ -3094,22 +3134,31 @@ __global__ void k_fitq_hc_up_combine(const uint8_t * __restrict__ u8_w, const _F
             const int w10 = (int) (a1.x ^ 0x80808080u), w11 = (int) (a1.y ^ 0x80808080u);
             const int w20 = (int) (a2.x ^ 0x80808080u), w21 = (int) (a2.y ^ 0x80808080u);
             const int w30 = (int) (a3.x ^ 0x80808080u), w31 = (int) (a3.y ^ 0x80808080u);
-            const float sr0 = (float) s_row[r0 + r + 0];
-            const float sr1 = (float) s_row[r0 + r + 1];
-            const float sr2 = (float) s_row[r0 + r + 2];
-            const float sr3 = (float) s_row[r0 + r + 3];
+            const float sr_lane = (lane < 4) ? (float) s_row[r0 + r + lane] : 0.0f;
             #pragma unroll
             for (int t = 0; t < BT; t++) {
                 if (t < nb) {
-                    const float s0 = fsum_wave((float) sdot4_i8(w01, x1[t], sdot4_i8(w00, x0[t], 0)) * dx[t]);
-                    const float s1 = fsum_wave((float) sdot4_i8(w11, x1[t], sdot4_i8(w10, x0[t], 0)) * dx[t]);
-                    const float s2 = fsum_wave((float) sdot4_i8(w21, x1[t], sdot4_i8(w20, x0[t], 0)) * dx[t]);
-                    const float s3 = fsum_wave((float) sdot4_i8(w31, x1[t], sdot4_i8(w30, x0[t], 0)) * dx[t]);
-                    if (lane == 0) {
-                        y_sh[t][s][r + 0] = s0 * sr0;
-                        y_sh[t][s][r + 1] = s1 * sr1;
-                        y_sh[t][s][r + 2] = s2 * sr2;
-                        y_sh[t][s][r + 3] = s3 * sr3;
+                    int i0 = sdot4_i8(w01, x1[t], sdot4_i8(w00, x0[t], 0));
+                    int i1 = sdot4_i8(w11, x1[t], sdot4_i8(w10, x0[t], 0));
+                    int i2 = sdot4_i8(w21, x1[t], sdot4_i8(w20, x0[t], 0));
+                    int i3 = sdot4_i8(w31, x1[t], sdot4_i8(w30, x0[t], 0));
+                    #pragma unroll
+                    for (int m = 1; m <= 2; m <<= 1) {
+                        i0 += __shfl_xor(i0, m, 32);
+                        i1 += __shfl_xor(i1, m, 32);
+                        i2 += __shfl_xor(i2, m, 32);
+                        i3 += __shfl_xor(i3, m, 32);
+                    }
+                    const int sub = lane & 3;
+                    const int c_self = (sub == 0) ? i0 : (sub == 1) ? i1 : (sub == 2) ? i2 : i3;
+                    float acc = 0.0f;
+                    #pragma unroll
+                    for (int blk = 0; blk < 8; blk++) {
+                        const int c_blk = __shfl(c_self, blk * 4 + sub, 32);
+                        acc = __builtin_fmaf((float) c_blk, xd_sh[t][blk], acc);
+                    }
+                    if (lane < 4) {
+                        y_sh[t][s][r + lane] = acc * sr_lane;
                     }
                 }
             }
@@ -4536,11 +4585,12 @@ __device__ __forceinline__ void bitonic_merge_top256(float * av, int32_t * ai,
 __global__ void k_sample_topk_part(const float * __restrict__ logits, int n, int vocab0, int k_req,
                                    int32_t * __restrict__ part_i, float * __restrict__ part_v,
                                    float * __restrict__ part_stats) {
-    const int chunk = blockIdx.x, t = threadIdx.x;
+    const int chunk = blockIdx.x, row = blockIdx.y, t = threadIdx.x;
     const int n_parts = gridDim.x;
     const int csize = (n + n_parts - 1) / n_parts;
     const int i0 = chunk * csize;
     const int i1 = (i0 + csize) < n ? (i0 + csize) : n;
+    const float * x = logits + (int64_t) row * n;
 
     __shared__ float av[256], tv[512], mv[512], wm[8], wl[8];
     __shared__ int32_t ai[256], ti[512], mi[512];
@@ -4557,7 +4607,7 @@ __global__ void k_sample_topk_part(const float * __restrict__ logits, int n, int
             const int idx = t + pass * 256;
             const int pos = base + idx;
             if (pos < i1) {
-                const float v = logits[pos];
+                const float v = x[pos];
                 tv[idx] = v;
                 ti[idx] = pos + vocab0;
                 if (v > -INFINITY) {
@@ -4576,8 +4626,8 @@ __global__ void k_sample_topk_part(const float * __restrict__ logits, int n, int
     }
 
     if (t < k_req) {
-        part_i[chunk * k_req + t] = ai[t];
-        part_v[chunk * k_req + t] = av[t];
+        part_i[(row * n_parts + chunk) * k_req + t] = ai[t];
+        part_v[(row * n_parts + chunk) * k_req + t] = av[t];
     }
 
     // Reduce (m, l) across wave32, then across 8 warps.
@@ -4615,8 +4665,8 @@ __global__ void k_sample_topk_part(const float * __restrict__ logits, int n, int
                 }
             }
         }
-        part_stats[2 * chunk + 0] = (float) gm;
-        part_stats[2 * chunk + 1] = (float) gl;
+        part_stats[2 * (row * n_parts + chunk) + 0] = (float) gm;
+        part_stats[2 * (row * n_parts + chunk) + 1] = (float) gl;
     }
 }
 
@@ -4625,42 +4675,58 @@ __global__ void k_sample_topk_merge(const int32_t * __restrict__ part_i, const f
                                     int32_t * __restrict__ out_i, float * __restrict__ out_v,
                                     float * __restrict__ out_stats) {
     const int t = threadIdx.x;
+    const int row = blockIdx.x;
     const int total = n_parts * k_req;
+    const int row_base = row * total;
+    const int stats_base = row * n_parts * 2;
 
     __shared__ float av[256], tv[512], mv[512];
     __shared__ int32_t ai[256], ti[512], mi[512];
-    av[t] = -INFINITY;
-    ai[t] = 0x7fffffff;
-    __syncthreads();
 
-    for (int base = 0; base < total; base += 512) {
-        #pragma unroll
-        for (int pass = 0; pass < 2; pass++) {
-            const int idx = t + pass * 256;
-            const int pos = base + idx;
-            if (pos < total) {
-                tv[idx] = part_v[pos];
-                ti[idx] = part_i[pos];
-            } else {
-                tv[idx] = -INFINITY;
-                ti[idx] = 0x7fffffff;
-            }
-        }
+    if (k_req == 256 && n_parts > 0) {
+        av[t] = part_v[row_base + t];
+        ai[t] = part_i[row_base + t];
         __syncthreads();
-        bitonic_sort_512_desc(tv, ti, t);
-        bitonic_merge_top256(av, ai, tv, ti, mv, mi, t);
+        for (int c = 1; c < n_parts; c++) {
+            tv[t] = part_v[row_base + c * 256 + t];
+            ti[t] = part_i[row_base + c * 256 + t];
+            __syncthreads();
+            bitonic_merge_top256(av, ai, tv, ti, mv, mi, t);
+        }
+    } else {
+        av[t] = -INFINITY;
+        ai[t] = 0x7fffffff;
+        __syncthreads();
+
+        for (int base = 0; base < total; base += 512) {
+            #pragma unroll
+            for (int pass = 0; pass < 2; pass++) {
+                const int idx = t + pass * 256;
+                const int pos = base + idx;
+                if (pos < total) {
+                    tv[idx] = part_v[row_base + pos];
+                    ti[idx] = part_i[row_base + pos];
+                } else {
+                    tv[idx] = -INFINITY;
+                    ti[idx] = 0x7fffffff;
+                }
+            }
+            __syncthreads();
+            bitonic_sort_512_desc(tv, ti, t);
+            bitonic_merge_top256(av, ai, tv, ti, mv, mi, t);
+        }
     }
 
     if (t < k_req) {
-        out_i[t] = ai[t];
-        out_v[t] = av[t];
+        out_i[row * k_req + t] = ai[t];
+        out_v[row * k_req + t] = av[t];
     }
     if (t == 0) {
         double gm = -INFINITY;
         double gl = 0.0;
         for (int c = 0; c < n_parts; c++) {
-            const double cm = (double) part_stats[2 * c + 0];
-            const double cl = (double) part_stats[2 * c + 1];
+            const double cm = (double) part_stats[stats_base + 2 * c + 0];
+            const double cl = (double) part_stats[stats_base + 2 * c + 1];
             if (cm > -INFINITY) {
                 if (gm == -INFINITY) {
                     gm = cm;
@@ -4672,8 +4738,8 @@ __global__ void k_sample_topk_merge(const int32_t * __restrict__ part_i, const f
                 }
             }
         }
-        out_stats[0] = (float) gm;
-        out_stats[1] = (float) gl;
+        out_stats[2 * row + 0] = (float) gm;
+        out_stats[2 * row + 1] = (float) gl;
     }
 }
 
@@ -5445,11 +5511,11 @@ void fk_sdma_reduce_add_f16(hipStream_t s, const float * own_in, const void * pe
 
 void fk_sample_topk_shard(hipStream_t s, const float * logits, int n, int vocab0, int k_req,
                           int32_t * part_i, float * part_v, float * part_stats,
-                          int32_t * out_i, float * out_v, float * out_stats) {
+                          int32_t * out_i, float * out_v, float * out_stats, int rows) {
     const int n_parts = 64;
-    hipLaunchKernelGGL(k_sample_topk_part, dim3((uint32_t) n_parts), dim3(256), 0, s,
+    hipLaunchKernelGGL(k_sample_topk_part, dim3((uint32_t) n_parts, (uint32_t) rows), dim3(256), 0, s,
                        logits, n, vocab0, k_req, part_i, part_v, part_stats);
-    hipLaunchKernelGGL(k_sample_topk_merge, dim3(1), dim3(256), 0, s,
+    hipLaunchKernelGGL(k_sample_topk_merge, dim3((uint32_t) rows), dim3(256), 0, s,
                        part_i, part_v, part_stats, n_parts, k_req, out_i, out_v, out_stats);
 }
 

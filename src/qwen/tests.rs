@@ -876,7 +876,7 @@ fn qwen38_27b_gpu_vs_oracle_and_tp_parity() {
 fn qwen4_prefill_selective_lm_head_parity() {
     let model_dir = std::env::var("QWEN4_MODEL_DIR")
         .unwrap_or_else(|_| "/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ".into());
-    let mut eng = QwenEngine::load(Path::new(&model_dir), 512, 2, PlePlacement::Vram)
+    let mut eng = QwenEngine::load(Path::new(&model_dir), MAX_BATCH + 64, 2, PlePlacement::Vram)
         .expect("load QwenEngine");
     let prompt = synthetic_ids(MAX_BATCH + 6);
     assert!(prompt.len() > MAX_BATCH);

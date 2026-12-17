@@ -685,6 +685,7 @@ fn gpu_sample_topk_shard_matches_cpu_exact() {
                     out_i.ptr(),
                     out_v.ptr(),
                     out_stats.ptr(),
+                    1,
                 );
             }
             let mut hi = vec![0i32; k];
@@ -754,6 +755,103 @@ fn gpu_sample_topk_shard_matches_cpu_exact() {
                     got, exp,
                     "GPU vs CPU sample mismatch for {params:?} seed={seed}"
                 );
+            }
+        }
+
+        // Verify multi-row batched reduction (`rows = 4`, both `Top32` and `Top256` paths).
+        let rows = 4usize;
+        let mut multi0 = Vec::with_capacity(rows * shard0_n);
+        let mut multi1 = Vec::with_capacity(rows * shard1_n);
+        let mut row_refs = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let mut rl = logits.clone();
+            rl[42 + r * 7] = 11.5 + r as f32 * 0.25;
+            rl[shard0_n + 9 + r * 3] = 11.2 + r as f32 * 0.25;
+            multi0.extend_from_slice(&rl[..shard0_n]);
+            multi1.extend_from_slice(&rl[shard0_n..]);
+            row_refs.push(rl);
+        }
+        let dm0 = DevBuf::from_slice(&multi0, s);
+        let dm1 = DevBuf::from_slice(&multi1, s);
+        let m_pi = DevBuf::<i32>::new(rows * 64 * 256);
+        let m_pv = DevBuf::<f32>::new(rows * 64 * 256);
+        let m_ps = DevBuf::<f32>::new(rows * 64 * 2);
+        let m_oi = DevBuf::<i32>::new(rows * 256);
+        let m_ov = DevBuf::<f32>::new(rows * 256);
+        let m_os = DevBuf::<f32>::new(rows * 2);
+
+        for (k, params) in [
+            (
+                32usize,
+                SampleParams {
+                    temperature: 0.7,
+                    top_p: 0.95,
+                    top_k: 20,
+                    min_p: 0.0,
+                    seed: 0,
+                },
+            ),
+            (
+                256usize,
+                SampleParams {
+                    temperature: 0.8,
+                    top_p: 0.95,
+                    top_k: 0,
+                    min_p: 0.0,
+                    seed: 0,
+                },
+            ),
+        ] {
+            let run_multi = |buf: &DevBuf<f32>, n: usize, vocab0: usize| {
+                // SAFETY: all device buffers hold `rows` shards on device 0 until `sync(s)`.
+                unsafe {
+                    fk_sample_topk_shard(
+                        s,
+                        buf.ptr(),
+                        n as i32,
+                        vocab0 as i32,
+                        k as i32,
+                        m_pi.ptr(),
+                        m_pv.ptr(),
+                        m_ps.ptr(),
+                        m_oi.ptr(),
+                        m_ov.ptr(),
+                        m_os.ptr(),
+                        rows as i32,
+                    );
+                }
+                let mut hi = vec![0i32; rows * k];
+                let mut hv = vec![0.0f32; rows * k];
+                let mut hs = vec![0.0f32; rows * 2];
+                // SAFETY: host buffers remain live until `sync(s)`.
+                unsafe {
+                    m_oi.download(&mut hi, s);
+                    m_ov.download(&mut hv, s);
+                    m_os.download(&mut hs, s);
+                }
+                sync(s);
+                (hi, hv, hs)
+            };
+            let (i0, v0, s0) = run_multi(&dm0, shard0_n, 0);
+            let (i1, v1, s1) = run_multi(&dm1, shard1_n, shard0_n);
+            for (r, rl) in row_refs.iter().enumerate() {
+                let mut merged: Vec<(u32, f32)> = (0..k)
+                    .map(|j| (i0[r * k + j] as u32, v0[r * k + j]))
+                    .chain((0..k).map(|j| (i1[r * k + j] as u32, v1[r * k + j])))
+                    .collect();
+                merged.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                merged.truncate(k);
+                let gmax = (s0[2 * r] as f64).max(s1[2 * r] as f64);
+                let gsum = (s0[2 * r + 1] as f64) * (s0[2 * r] as f64 - gmax).exp()
+                    + (s1[2 * r + 1] as f64) * (s1[2 * r] as f64 - gmax).exp();
+                for seed in 1..=10u64 {
+                    let mut r_cpu = Rng::new(seed);
+                    let mut r_gpu = Rng::new(seed);
+                    let exp = sample(rl, &params, &mut r_cpu);
+                    let got = sample_from_top_candidates(&merged, gmax, gsum, &params, &mut r_gpu)
+                        .expect("bounded multi-row sampling should not fall back");
+                    assert_eq!(got, exp, "multi-row mismatch r={r} k={k} seed={seed}");
+                }
             }
         }
     }
