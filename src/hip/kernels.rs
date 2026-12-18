@@ -189,12 +189,15 @@ unsafe extern "C" {
 		wy_u: *mut f32, wy_q: *mut u16, wy_k: *mut u16, wy_qk: *mut u16, wy_g_end: *mut f32, hk: i32,
 		hv: i32, z_stride: i32, ab_stride: i32, b: i32, eps: f32, gate_is_silu: i32,
 	);
+	/// Returns 1 when the out_proj's rotated quant rode the norm/gate launch, 0 otherwise.
 	pub fn fk_gdn_step(
 		s: Stream, state: *mut u16, verify_k: *mut f32, verify_v: *mut f32, verify_db: *mut f32,
 		qkv: *const f32, z: *const f32, a_in: *const f32, b_in: *const f32, a_log: *const u16,
 		dt_bias: *const u16, norm_w: *const u16, out: *mut f32, hk: i32, hv: i32, z_stride: i32,
-		ab_stride: i32, b: i32, eps: f32, commit: i32, gate_is_silu: i32,
-	);
+		ab_stride: i32, b: i32, eps: f32, commit: i32, gate_is_silu: i32, q_sign: *const u32,
+		q_xq: *mut i8, q_xd: *mut f32, q_xtot: *mut f32, q_xs: i32, q_done: *mut u32, spin_limit: i32,
+		err: *mut i32,
+	) -> i32;
 	#[allow(clippy::too_many_arguments)]
 	pub fn fk_commit_verify(
 		s: Stream, gdn_states: *mut u16, gdn_conv_states: *mut f32, verify_gdn_conv_in: *const f32,
