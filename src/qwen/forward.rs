@@ -414,7 +414,10 @@ impl QwenEngine {
 						}
 					}
 					if !ran_sparse {
-						hip::fk_qsa_attn(
+						// Below 64 rows is the decode path: four warps a kernel split the KV loop.
+						// `fk_qsa_attn` keeps the serial kernel and flips to flash at 64 and up.
+						let launch = if b < 64 { hip::fk_qsa_attn_split4 } else { hip::fk_qsa_attn };
+						launch(
 							r.s,
 							r.q_rot.ptr(),
 							r.qkv_in.ptr(),

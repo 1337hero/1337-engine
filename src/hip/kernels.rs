@@ -193,6 +193,11 @@ unsafe extern "C" {
 		hq: i32, hkv: i32, q_head_start: i32, kv_head_start: i32, kv_group_size: i32,
 		pos0_ptr: *const i32, b: i32,
 	);
+	pub fn fk_qsa_attn_split4(
+		s: Stream, q_in: *const f32, qg_in: *const f32, kc: *const u16, vc: *const u16, out: *mut f32,
+		hq: i32, hkv: i32, q_head_start: i32, kv_head_start: i32, kv_group_size: i32,
+		pos0_ptr: *const i32, b: i32,
+	);
 	pub fn fk_qsa_idx_qk(
 		s: Stream, qk_in: *const f32, q_nw: *const u16, q_out: *mut f32, k_out: *mut f32,
 		pos0_ptr: *const i32, b: i32,
