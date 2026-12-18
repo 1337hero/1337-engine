@@ -165,7 +165,11 @@ impl QwenEngine {
 		let lw = &r.w.layers[l];
 
 		let p2p_recv = if pending_p2p_bf16 { Some((rank_idx, self.ranks.len())) } else { None };
-		Self::run_residual_norm(r, &lw.attn_res, b, &self.geom, p2p_recv);
+		let q_next = match &lw.attn {
+			AttnWeights::Gdn(gdn) => Self::next_quant_for(&gdn.in_proj_qkvz, b),
+			AttnWeights::Full(attn) => Self::next_quant_for(&attn.q_proj, b),
+		};
+		let q_done = Self::run_residual_norm(r, &lw.attn_res, b, &self.geom, p2p_recv, q_next);
 		if let Some(tp_slot) = tap_plane {
 			// SAFETY: `tap_buf` holds `5 * MAX_BATCH * hidden` floats on every rank.
 			unsafe {
@@ -184,7 +188,7 @@ impl QwenEngine {
 				let qkvz_stride = gdn.in_proj_qkvz.rows();
 				let ab_stride = 2 * gdn.hv_local;
 
-				Self::run_proj(r, &gdn.in_proj_qkvz, r.mixed.ptr(), r.qkv_in.ptr(), b, true);
+				Self::run_proj(r, &gdn.in_proj_qkvz, r.mixed.ptr(), r.qkv_in.ptr(), b, !q_done);
 
 				// SAFETY: all GDN weight, state, and scratch buffers live on `r.dev`.
 				unsafe {
@@ -298,7 +302,7 @@ impl QwenEngine {
 				let kv_half = attn.hkv_local * head_dim;
 				let kv_stride = 2 * kv_half;
 
-				Self::run_proj(r, &attn.q_proj, r.mixed.ptr(), r.qkv_in.ptr(), b, true);
+				Self::run_proj(r, &attn.q_proj, r.mixed.ptr(), r.qkv_in.ptr(), b, !q_done);
 				Self::run_paired_proj(r, &attn.kv_proj, r.mixed.ptr(), r.kv_buf.ptr(), kv_half, b);
 
 				// SAFETY: all KV cache, QSA indexer, and scratch buffers live on `r.dev`,
@@ -460,7 +464,19 @@ impl QwenEngine {
 		let lw = &r.w.layers[l];
 
 		let p2p_recv = if pending_p2p_bf16 { Some((rank_idx, self.ranks.len())) } else { None };
-		Self::run_residual_norm(r, &lw.mlp_res, b, &self.geom, p2p_recv);
+		let q_next = if let FfnWeights::Moe(moe) = &lw.ffn
+			&& moe.gu_rot_in == 2048
+			&& let FfnKind::Moe { top_k, .. } = self.geom.ffn
+		{
+			i32::try_from((b * top_k).max(b)).ok().map(|xs| super::engine::NextQuant {
+				sign_in: moe.gu_sign_in.ptr(),
+				with_xtot: true,
+				xs,
+			})
+		} else {
+			None
+		};
+		let q_done = Self::run_residual_norm(r, &lw.mlp_res, b, &self.geom, p2p_recv, q_next);
 
 		match &lw.ffn {
 			FfnWeights::Moe(moe) => {
@@ -514,18 +530,20 @@ impl QwenEngine {
 							(moe.expert_offset + moe.n_local_experts) as i32,
 						);
 					}
-					hip::fk_had_quant(
-						r.s,
-						r.mixed.ptr(),
-						moe.gu_sign_in.ptr(),
-						hidden as i32,
-						moe.gu_rot_in as i32,
-						b as i32,
-						r.xq.ptr(),
-						r.xd.ptr(),
-						r.xtot.ptr(),
-						xs,
-					);
+					if !q_done {
+						hip::fk_had_quant(
+							r.s,
+							r.mixed.ptr(),
+							moe.gu_sign_in.ptr(),
+							hidden as i32,
+							moe.gu_rot_in as i32,
+							b as i32,
+							r.xq.ptr(),
+							r.xd.ptr(),
+							r.xtot.ptr(),
+							xs,
+						);
+					}
 					if b == 1 {
 						if let Some(sh) = &moe.shared {
 							hip::fk_shared_gate_up_swiglu_plain8(

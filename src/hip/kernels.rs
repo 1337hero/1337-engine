@@ -136,11 +136,15 @@ unsafe extern "C" {
 		xd: *const f32, xs: i32, normed: *const f32, mixed: *mut f32, h: i32, hc_rank: i32, b: i32,
 	);
 	#[allow(clippy::too_many_arguments)]
+	/// Runs the HC mix's up projection, and when the whole grid fits resident also the next
+	/// projection's rotated quant as an epilogue. Returns 1 when that quant ran here, 0 when the
+	/// caller still has to launch it.
 	pub fn fk_hc_lora_up_combine(
 		s: Stream, u8_w: *const u8, s_row: *const u16, out_signs: *const u32, lora_in: *const f32,
 		down_out_signs: *const u32, up_in_signs: *const u32, normed: *const f32, mixed: *mut f32, h: i32,
-		hc_rank: i32, b: i32,
-	);
+		hc_rank: i32, b: i32, q_sign: *const u32, q_xq: *mut i8, q_xd: *mut f32, q_xtot: *mut f32,
+		xs: i32, q_done: *mut u32, spin_limit: i32, err: *mut i32,
+	) -> i32;
 	pub fn fk_p2p_allreduce(
 		s: Stream, own_in: *const f32, residual_in: *const f32, out: *mut f32, my_scratch: *mut f32,
 		my_flags: *mut u64, seq_ctrs: *mut u32, peer0_scratch: *mut f32, peer0_flags: *mut u64,
