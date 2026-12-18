@@ -113,7 +113,10 @@ unsafe extern "C" {
 		own_out: *const f32, my_scratch: *const u64, my_flags: *const u64, recv_seq: *mut u32,
 		my_rank: i32, tp: i32, b: i32, spin_limit: i32, err: *mut i32, u8_w: *const u8,
 		s_row: *const u16, y: *mut f32, m: i32, k: i32, y_stride: i32, ready: *mut u32,
-		produced: *mut u32, consumed: *mut u32,
+		produced: *mut u32, consumed: *mut u32, out_signs: *const u32, do_had_out128: i32,
+		push_own: *mut f32, push_seq: *mut u32, arrival_cnt: *mut u32, local_row_hash: *mut u32,
+		peer0_scratch: *mut u64, peer0_flags: *mut u64, peer1_scratch: *mut u64, peer1_flags: *mut u64,
+		do_push: i32,
 	);
 	#[allow(clippy::too_many_arguments)]
 	pub fn fk_p2p_push_bf16(

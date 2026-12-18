@@ -59,6 +59,13 @@ pub(super) struct P2pRank {
 /// The 2048-point rotated quant the next projection would otherwise launch on its own: the last
 /// block of each token's row in the HC up-combine launch runs it when it is the `had_quant_2048`
 /// form.
+/// The residual bf16 push the attention launch would make on its own, deferred into the next
+/// layer's HC mix launch (which folds it into its producer blocks).
+pub(super) struct PushSide {
+	pub out_signs: *const u32,
+	pub do_had_out128: bool,
+}
+
 pub(super) struct NextQuant {
 	pub sign_in: *const u32,
 	pub with_xtot: bool,
@@ -1160,10 +1167,10 @@ impl QwenEngine {
 	/// (the caller then passes `quantize = false`).
 	pub(super) fn run_residual_norm(
 		r: &RankState, res: &ResidualWeights, b: usize, geom: &QwenGeom,
-		p2p_recv: Option<(usize, usize)>, next_quant: Option<NextQuant>,
+		p2p_recv: Option<(usize, usize)>, next_quant: Option<NextQuant>, push: Option<PushSide>,
 	) -> bool {
 		match res {
-			ResidualWeights::HyperConn(hc) => Self::run_hc_mix(r, hc, b, geom, p2p_recv, next_quant),
+			ResidualWeights::HyperConn(hc) => Self::run_hc_mix(r, hc, b, geom, p2p_recv, next_quant, push),
 			// SAFETY: `r.h4`, `nw`, and `r.mixed` are allocated on `r.dev` for `MAX_BATCH * hidden`.
 			ResidualWeights::RmsNorm(nw) => unsafe {
 				debug_assert!(p2p_recv.is_none());
@@ -1184,7 +1191,7 @@ impl QwenEngine {
 
 	pub(super) fn run_hc_mix(
 		r: &RankState, hc: &HcWeights, b: usize, geom: &QwenGeom, p2p_recv: Option<(usize, usize)>,
-		next_quant: Option<NextQuant>,
+		next_quant: Option<NextQuant>, push: Option<PushSide>,
 	) -> bool {
 		let xs = i32::try_from(b).expect("batch size overflow");
 		let h = geom.hidden as i32;
@@ -1201,6 +1208,11 @@ impl QwenEngine {
 				&& hc_p2p_shape
 			{
 				if fused_down {
+					debug_assert!(push.is_some() || true);
+					let (p_sout, p_had, p_on) = match &push {
+						Some(ps) => (ps.out_signs, i32::from(ps.do_had_out128), 1),
+						None => (std::ptr::null(), 0, 0),
+					};
 					hip::fk_hc_norm_quant_inject_down(
 						r.s,
 						r.h4.ptr(),
@@ -1231,8 +1243,20 @@ impl QwenEngine {
 						r.hc_down_ready.ptr(),
 						r.hc_down_produced.ptr(),
 						r.hc_down_consumed.ptr(),
+						p_sout,
+						p_had,
+						r.own_out.ptr(),
+						r.p2p.bf16_push_seq.ptr(),
+						r.p2p.bf16_arrival.ptr(),
+						r.p2p.bf16_row_hash.ptr(),
+						r.p2p.peer_bf16_scratch[0],
+						r.p2p.peer_bf16_flags[0],
+						r.p2p.peer_bf16_scratch[1],
+						r.p2p.peer_bf16_flags[1],
+						p_on,
 					);
 				} else {
+					debug_assert!(push.is_none(), "deferred push needs the fused HC mix");
 					hip::fk_hc_norm_quant_inject_p2p_bf16(
 						r.s,
 						r.h4.ptr(),
