@@ -45,7 +45,7 @@ unsafe extern "C" {
 	pub fn fk_moe_group(
 		s: Stream, tok_idx: *const i32, exp_ids: *const i32, n_pairs: i32, n_local_experts: i32,
 		n_groups: *mut i32, grp_exp: *mut i32, grp_cnt: *mut i32, grp_pairs: *mut i32,
-		grp_toks: *mut i32,
+		grp_toks: *mut i32, pair_grp: *mut i32,
 	);
 	pub fn fk_moe_grouped(
 		s: Stream, all_streams: *const u32, exp_word_off: *const i64, exp_is_t6: *const u8,
@@ -53,19 +53,22 @@ unsafe extern "C" {
 		n_groups: *const i32, grp_exp: *const i32, grp_cnt: *const i32, grp_pairs: *const i32,
 		grp_toks: *const i32, xq: *const i8, xd: *const f32, xtot: *const f32, xs: i32, y: *mut f32,
 	);
-	/// One launch for the gate_up `moe_grouped` GEMM and the `moe_swiglu_had_quant` epilogue when
-	/// the whole persistent grid fits resident, otherwise the same two launches. The epilogue's
-	/// quantized activations land in `xq_out`/`xd_out`/`xtot_out` on both paths; `pair_done` holds
-	/// one arrival counter per pair (strided by 32 `u32`) and is cleared by the kernel itself.
+	/// The whole routed MoE back half -- gate_up, swiglu, down and the top-8 reduce -- as one
+	/// launch when the batch fits the fused window and the persistent grid fits resident, otherwise
+	/// the same sequence of separate launches.
 	#[allow(clippy::too_many_arguments)]
-	pub fn fk_moe_grouped_gu_swiglu(
-		s: Stream, all_streams: *const u32, exp_word_off: *const i64, exp_is_t6: *const u8,
-		all_srow: *const u16, exp_units: *const f32, rows: i32, cols: i32, max_groups: i32,
+	pub fn fk_moe_back_half(
+		s: Stream, gu_streams: *const u32, gu_word_off: *const i64, gu_is_t6: *const u8,
+		gu_srow: *const u16, gu_units: *const f32, rows: i32, cols: i32, max_groups: i32,
 		n_groups: *const i32, grp_exp: *const i32, grp_cnt: *const i32, grp_pairs: *const i32,
 		grp_toks: *const i32, xq_in: *const i8, xd_in: *const f32, xtot_in: *const f32, xs: i32,
-		y: *mut f32, gu_out_signs: *const u32, down_in_signs: *const u32, exp_ids: *const i32,
-		n_pairs: i32, xq_out: *mut i8, xd_out: *mut f32, xtot_out: *mut f32, inter_local: i32,
-		down_rot_in: i32, pair_done: *mut u32, spin_limit: i32, err: *mut i32,
+		gu_y: *mut f32, gu_out_signs: *const u32, down_in_signs: *const u32, exp_ids: *const i32,
+		n_pairs: i32, xq_act: *mut i8, xd_act: *mut f32, xtot_act: *mut f32, inter_local: i32,
+		down_rot_in: i32, dn_streams: *const u32, dn_word_off: *const i64, dn_is_t6: *const u8,
+		dn_srow: *const u16, dn_units: *const f32, dn_y: *mut f32, down_out_signs: *const u32,
+		exp_weights: *const f32, mlp_out: *mut f32, hidden: i32, b: i32, top_k: i32,
+		pair_gu_done: *mut u32, pair_grp: *const i32, grp_sw_done: *mut u32, grp_sw_ack: *mut u32,
+		pair_dn_done: *mut u32, tok_dn_ack: *mut u32, spin_limit: i32, err: *mut i32,
 	);
 	pub fn fk_embed_int8row(
 		s: Stream, u8_w: *const u8, scale: *const u16, tokens: *const i32, out: *mut f32, d: i32, b: i32,
@@ -244,7 +247,8 @@ unsafe extern "C" {
 	pub fn fk_moe_route_group(
 		s: Stream, logits: *const f32, tok_idx: *mut i32, exp_ids: *mut i32, exp_weights: *mut f32,
 		n_groups: *mut i32, grp_exp: *mut i32, grp_cnt: *mut i32, grp_pairs: *mut i32,
-		grp_toks: *mut i32, b: i32, top_k: i32, expert_start: i32, expert_end: i32, n_local_experts: i32,
+		grp_toks: *mut i32, pair_grp: *mut i32, b: i32, top_k: i32, expert_start: i32, expert_end: i32,
+		n_local_experts: i32,
 	);
 	pub fn fk_moe_swiglu_had_quant(
 		s: Stream, gu_y: *const f32, gu_out_signs: *const u32, down_in_signs: *const u32,
