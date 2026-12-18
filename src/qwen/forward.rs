@@ -526,26 +526,26 @@ impl QwenEngine {
 						r.xtot.ptr(),
 						xs,
 					);
-					if let Some(sh) = &moe.shared {
-						hip::fk_shared_gate_up_swiglu_plain8(
-							r.s,
-							sh.gate_u8.ptr(),
-							sh.gate_srow.ptr(),
-							sh.up_u8.ptr(),
-							sh.up_srow.ptr(),
-							sh.gate_proj.ptr(),
-							r.mixed.ptr(),
-							r.xq.ptr(),
-							r.xd.ptr(),
-							xs,
-							r.sh_act.ptr(),
-							r.sh_gsc.ptr(),
-							sh.inter_local as i32,
-							hidden as i32,
-							b as i32,
-						);
-					}
 					if b == 1 {
+						if let Some(sh) = &moe.shared {
+							hip::fk_shared_gate_up_swiglu_plain8(
+								r.s,
+								sh.gate_u8.ptr(),
+								sh.gate_srow.ptr(),
+								sh.up_u8.ptr(),
+								sh.up_srow.ptr(),
+								sh.gate_proj.ptr(),
+								r.mixed.ptr(),
+								r.xq.ptr(),
+								r.xd.ptr(),
+								xs,
+								r.sh_act.ptr(),
+								r.sh_gsc.ptr(),
+								sh.inter_local as i32,
+								hidden as i32,
+								b as i32,
+							);
+						}
 						hip::fk_moe_pairs(
 							r.s,
 							moe.gu_streams.ptr(),
@@ -671,6 +671,15 @@ impl QwenEngine {
 							r.moe_grp_sw_ack.ptr(),
 							r.moe_pair_dn_done.ptr(),
 							r.moe_tok_dn_ack.ptr(),
+							moe.shared.as_ref().map_or(std::ptr::null(), |sh| sh.gate_u8.ptr() as *const u8),
+							moe.shared.as_ref().map_or(std::ptr::null(), |sh| sh.gate_srow.ptr() as *const u16),
+							moe.shared.as_ref().map_or(std::ptr::null(), |sh| sh.up_u8.ptr() as *const u8),
+							moe.shared.as_ref().map_or(std::ptr::null(), |sh| sh.up_srow.ptr() as *const u16),
+							moe.shared.as_ref().map_or(std::ptr::null(), |sh| sh.gate_proj.ptr() as *const u16),
+							r.mixed.ptr(),
+							r.sh_act.ptr(),
+							r.sh_gsc.ptr(),
+							moe.shared.as_ref().map_or(0, |sh| sh.inter_local as i32),
 							hip::P2P_DEFAULT_SPIN,
 							r.err.ptr(),
 						);
