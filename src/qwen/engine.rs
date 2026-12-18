@@ -56,6 +56,16 @@ pub(super) struct P2pRank {
 	pub(super) peer_bf16_flags: [*mut u64; 2],
 }
 
+/// The 2048-point rotated quant the next projection would otherwise launch on its own: the last
+/// block of each token's row in the HC up-combine launch runs it when it is the `had_quant_2048`
+/// form.
+pub(super) struct NextQuant {
+	pub sign_in: *const u32,
+	pub with_xtot: bool,
+	/// `xs` the consumer's GEMM reads the quantized rows with.
+	pub xs: i32,
+}
+
 pub(super) struct RankState {
 	pub(super) dev: usize,
 	pub(super) s: Stream,
@@ -93,6 +103,9 @@ pub(super) struct RankState {
 	pub(super) hc_down_ready: DevBuf<u32>,
 	pub(super) hc_down_produced: DevBuf<u32>,
 	pub(super) hc_down_consumed: DevBuf<u32>,
+	/// Per-token arrival counters of the rotated quant that rides the HC up-combine epilogue,
+	/// strided by 32 `u32` and cleared by the last block of each token's row.
+	pub(super) hc_quant_done: DevBuf<u32>,
 	pub(super) mixed: DevBuf<f32>,
 	pub(super) ple_emb: DevBuf<f32>,
 	pub(super) ple_key: DevBuf<f32>,
@@ -371,6 +384,7 @@ impl QwenEngine {
 					if has_hc && tp > 1 { MAX_BATCH * HC_DOWN_MAX_TILES } else { 0 },
 					s,
 				),
+				hc_quant_done: DevBuf::zeroed(if has_hc { VERIFY_MAX_BATCH * 32 } else { 0 }, s),
 				mixed: DevBuf::new(MAX_BATCH * hidden),
 				ple_emb: DevBuf::new(MAX_BATCH * ple_embed),
 				ple_key: DevBuf::new(if has_ple { MAX_BATCH * hc_dim } else { 0 }),
@@ -597,6 +611,7 @@ impl QwenEngine {
 			r.hc_down_ready.zero(r.s);
 			r.hc_down_produced.zero(r.s);
 			r.hc_down_consumed.zero(r.s);
+			r.hc_quant_done.zero(r.s);
 			r.moe_pair_gu_done.zero(r.s);
 			r.moe_grp_sw_done.zero(r.s);
 			r.moe_grp_sw_ack.zero(r.s);
@@ -639,6 +654,7 @@ impl QwenEngine {
 			r.hc_down_ready.zero(r.s);
 			r.hc_down_produced.zero(r.s);
 			r.hc_down_consumed.zero(r.s);
+			r.hc_quant_done.zero(r.s);
 			r.moe_pair_gu_done.zero(r.s);
 			r.moe_grp_sw_done.zero(r.s);
 			r.moe_grp_sw_ack.zero(r.s);
@@ -1127,11 +1143,27 @@ impl QwenEngine {
 		}
 	}
 
+	/// `Some` when `run_proj(..., quantize = true)` on `w` would launch `k_fitq_had_quant_2048`
+	/// (a 2048-wide rotated plain8 projection), `None` otherwise.
+	pub(super) fn next_quant_for(w: &ProjDev, b: usize) -> Option<NextQuant> {
+		match w {
+			ProjDev::Plain8(p) if p.rot_in == 2048 && p.cols == 2048 => Some(NextQuant {
+				sign_in: p.sign_in.as_ref().map_or(std::ptr::null(), |s| s.ptr()),
+				with_xtot: false,
+				xs: i32::try_from(b).ok()?,
+			}),
+			_ => None,
+		}
+	}
+
+	/// Returns whether the next projection's quant was already run by the HC up-combine epilogue
+	/// (the caller then passes `quantize = false`).
 	pub(super) fn run_residual_norm(
-		r: &RankState, res: &ResidualWeights, b: usize, geom: &QwenGeom, p2p_recv: Option<(usize, usize)>,
-	) {
+		r: &RankState, res: &ResidualWeights, b: usize, geom: &QwenGeom,
+		p2p_recv: Option<(usize, usize)>, next_quant: Option<NextQuant>,
+	) -> bool {
 		match res {
-			ResidualWeights::HyperConn(hc) => Self::run_hc_mix(r, hc, b, geom, p2p_recv),
+			ResidualWeights::HyperConn(hc) => Self::run_hc_mix(r, hc, b, geom, p2p_recv, next_quant),
 			// SAFETY: `r.h4`, `nw`, and `r.mixed` are allocated on `r.dev` for `MAX_BATCH * hidden`.
 			ResidualWeights::RmsNorm(nw) => unsafe {
 				debug_assert!(p2p_recv.is_none());
@@ -1145,13 +1177,15 @@ impl QwenEngine {
 					geom.rms_norm_eps,
 					1,
 				);
+				false
 			},
 		}
 	}
 
 	pub(super) fn run_hc_mix(
 		r: &RankState, hc: &HcWeights, b: usize, geom: &QwenGeom, p2p_recv: Option<(usize, usize)>,
-	) {
+		next_quant: Option<NextQuant>,
+	) -> bool {
 		let xs = i32::try_from(b).expect("batch size overflow");
 		let h = geom.hidden as i32;
 		let hc_dim = geom.hc_dim() as i32;
@@ -1273,8 +1307,25 @@ impl QwenEngine {
 			}
 			let can_fuse_lora =
 				b <= 16 && hc_rank == 256 && hc.w_down.rot_out == 128 && hc.w_up.rot_in == 256;
+			let mut q_on = false;
 			if can_fuse_lora {
-				hip::fk_hc_lora_up_combine(
+				const NONE: (*const u32, *mut i8, *mut f32, *mut f32) =
+					(std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+				let (q_sign, q_xq, q_xd, q_xtot, q_xs) = match &next_quant {
+					Some(nq) => (
+						nq.sign_in,
+						r.xq.ptr(),
+						r.xd.ptr(),
+						if nq.with_xtot { r.xtot.ptr() } else { std::ptr::null_mut() },
+						nq.xs,
+					),
+					None => {
+						let _ = NONE;
+						(NONE.0, NONE.1, NONE.2, NONE.3, 0)
+					}
+				};
+				let _ = xs;
+				q_on = hip::fk_hc_lora_up_combine(
 					r.s,
 					hc.w_up.u8_w.ptr(),
 					hc.w_up.s_row.ptr(),
@@ -1287,7 +1338,15 @@ impl QwenEngine {
 					h,
 					hc_rank,
 					b as i32,
-				);
+					q_sign,
+					q_xq,
+					q_xd,
+					q_xtot,
+					q_xs,
+					r.hc_quant_done.ptr(),
+					hip::P2P_DEFAULT_SPIN,
+					r.err.ptr(),
+				) != 0;
 			} else {
 				hip::fk_hc_lora_act_quant(
 					r.s,
@@ -1339,6 +1398,7 @@ impl QwenEngine {
 					);
 				}
 			}
+			q_on
 		}
 	}
 

@@ -11,6 +11,10 @@ typedef float    v8f __attribute__((ext_vector_type(8)));
 typedef _Float16 v8h __attribute__((ext_vector_type(8)));
 typedef __bf16   v8bf16 __attribute__((ext_vector_type(8)));
 
+// Release counters that hand work between blocks of one launch sit one per 128 B so a set of them
+// never shares a cache line.
+constexpr int MOE_PAIR_DONE_STRIDE = 32;
+
 static __device__ __forceinline__ float fmax_wave(float x) {
     for (int off = 16; off > 0; off >>= 1) x = fmaxf(x, __shfl_xor(x, off, 32));
     return x;
@@ -251,6 +255,76 @@ __global__ void k_fitq_had_quant_2048(const float * __restrict__ x, const uint32
             else if (tot != 0.0f) atomicAdd(&xtot[b], tot);
         }
     }
+}
+
+// The 2048-point rotated quant of `k_fitq_had_quant_2048` for a 512-thread block: same
+// radix-32 stages, same block/word mapping, same per-32 amax and same `wtot` sum order, so the
+// bytes written match the 1024-thread kernel exactly. Used by the kernels that ride it on an
+// epilogue (`k_fitq_hc_up_combine_impl`).
+static __device__ __forceinline__ void had_quant_2048_body16w(
+    const float * __restrict__ xrow, const uint32_t * __restrict__ sign_bits,
+    int8_t * __restrict__ xq, float * __restrict__ xd, float * __restrict__ xtot, int xs, int b,
+    float * __restrict__ sh, float * __restrict__ wtot) {
+    const int t = threadIdx.x, wid = t >> 5, lane = t & 31;
+    const float sc = 0.02209708691207961f;
+    for (int blk = wid; blk < 64; blk += 16) {
+        const int a = blk >> 5;
+        const int b_i = blk & 31;
+        const int lidx = blk * 32 + lane;
+        float v = xrow[lidx] * sc;
+        if (sign_bits && ((sign_bits[lidx >> 5] >> (lidx & 31)) & 1u)) v = -v;
+        #pragma unroll
+        for (int m = 1; m <= 16; m <<= 1) {
+            const float p = __shfl_xor(v, m, 32);
+            v = (lane & m) ? (p - v) : (v + p);
+        }
+        sh[a * 1024 + b_i * 32 + (lane ^ b_i)] = v;
+    }
+    __syncthreads();
+    for (int pair = wid; pair < 64; pair += 16) {
+        const int a = pair >> 5;
+        const int c = pair & 31;
+        const int sidx = a * 1024 + lane * 32 + (c ^ lane);
+        float v = sh[sidx];
+        #pragma unroll
+        for (int m = 1; m <= 16; m <<= 1) {
+            const float p = __shfl_xor(v, m, 32);
+            v = (lane & m) ? (p - v) : (v + p);
+        }
+        sh[sidx] = v;
+    }
+    __syncthreads();
+    for (int bi = wid; bi < 32; bi += 16) {
+        const int col = lane ^ bi;
+        const float x0 = sh[bi * 32 + col];
+        const float x1 = sh[1024 + bi * 32 + col];
+        const float vs[2] = { x0 + x1, x0 - x1 };
+        float local = 0.0f;
+        #pragma unroll
+        for (int a = 0; a < 2; a++) {
+            const float val = vs[a];
+            const float amax = fmax_wave(fabsf(val));
+            const float d = amax * (1.0f / 127.0f);
+            const int qi = __float2int_rn(d > 0.0f ? val / d : 0.0f);
+            const int8_t qs = (int8_t) (qi < -127 ? -127 : (qi > 127 ? 127 : qi));
+            const int blk = a * 32 + bi;
+            const int64_t cell = (int64_t) blk * xs + b;
+            xq[cell * 32 + lane] = qs;
+            const float qsum = fsum_wave((float) qs);
+            if (lane == 0) {
+                xd[cell] = d;
+                local += d * qsum;
+            }
+        }
+        if (lane == 0) wtot[bi] = local;
+    }
+    __syncthreads();
+    if (t == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < 32; w++) tot += wtot[w];
+        if (xtot) xtot[b] = tot;
+    }
+    __syncthreads();
 }
 
 static __device__ __forceinline__ float wave_had128_quant_store(
@@ -3812,7 +3886,11 @@ __global__ void k_fitq_hc_up_combine_impl(const uint8_t * __restrict__ u8_w, con
                                           const uint32_t * __restrict__ down_out_signs,
                                           const uint32_t * __restrict__ up_in_signs,
                                           const float * __restrict__ normed, float * __restrict__ mixed,
-                                          int H, int hc_rank, int B) {
+                                          int H, int hc_rank, int B,
+                                          const uint32_t * __restrict__ q_sign,
+                                          int8_t * __restrict__ q_xq, float * __restrict__ q_xd,
+                                          float * __restrict__ q_xtot, int q_xs,
+                                          uint32_t * __restrict__ q_done, int spin_limit, int * err) {
     const int g = blockIdx.x;
     const int b0 = blockIdx.y * BT;
     const int nb = (B - b0) < BT ? (B - b0) : BT;
@@ -4044,6 +4122,43 @@ __global__ void k_fitq_hc_up_combine_impl(const uint8_t * __restrict__ u8_w, con
         if (tid < 128) {
             mixed[(int64_t) (b0 + t) * H + d0 + tid] =
                 0.25f * (y_sh[t][0][tid] + y_sh[t][1][tid] + y_sh[t][2][tid] + y_sh[t][3][tid]);
+        }
+    }
+    // The next projection's rotated quant, one designated worker per token of the row: block g = t
+    // waits until all `H / 128` blocks of the row have published their slice of `mixed`, then runs
+    // the quant for token `b0 + t`. The launch is gated on the grid fitting resident, so the wait
+    // is only on already-running peers. The last worker to finish clears both counters.
+    if (q_xq && H == 2048 && BT == 4) {
+        const int g = blockIdx.x;
+        __shared__ float qsh[2048];
+        __shared__ float qwtot[32];
+        __shared__ uint32_t qpub;
+        __syncthreads();
+        if (tid == 0) {
+            __threadfence();
+            atomicAdd(&q_done[b0 * MOE_PAIR_DONE_STRIDE], 1u);
+        }
+        if (g < nb) {
+            if (tid == 0) {
+                int spins = 0;
+                for (;;) {
+                    qpub = __hip_atomic_load(&q_done[b0 * MOE_PAIR_DONE_STRIDE], __ATOMIC_ACQUIRE,
+                                             __HIP_MEMORY_SCOPE_AGENT);
+                    if ((int32_t) (qpub - (uint32_t) (H >> 7)) >= 0) break;
+                    if (++spins >= spin_limit) { atomicExch(err, 1); break; }
+                    __builtin_amdgcn_s_sleep(1);
+                }
+            }
+            __syncthreads();
+            had_quant_2048_body16w(mixed + (int64_t) (b0 + g) * H, q_sign, q_xq, q_xd, q_xtot,
+                                   q_xs, b0 + g, qsh, qwtot);
+            if (tid == 0) {
+                const uint32_t ack = atomicAdd(&q_done[b0 * MOE_PAIR_DONE_STRIDE + 1], 1u) + 1u;
+                if (ack == (uint32_t) nb) {
+                    q_done[b0 * MOE_PAIR_DONE_STRIDE] = 0u;
+                    q_done[b0 * MOE_PAIR_DONE_STRIDE + 1] = 0u;
+                }
+            }
         }
     }
 }
@@ -5570,9 +5685,7 @@ __global__ void k_fitq_moe_grouped(const uint32_t * __restrict__ all_streams,
 // bumps that pair's arrival counter; once a block has finished all its groups it takes one pair
 // (block id = pair id), waits for the pair's counter to reach the tile count, runs the swiglu and
 // clears the counter. No block waits on an undispatched peer, so the residency gate keeps the
-// spin safe, and a group's pairs run in parallel rather than back to back in one block. Counters
-// sit one per 128 B so a group's pair counters never share a cache line.
-constexpr int MOE_PAIR_DONE_STRIDE = 32;
+// spin safe, and a group's pairs run in parallel rather than back to back in one block.
 
 __global__ void k_fitq_moe_grouped_gu_swiglu(
     const uint32_t * __restrict__ all_streams,
@@ -7701,15 +7814,18 @@ void fk_hc_up_combine(hipStream_t s, const uint8_t * u8_w, const void * s_row, c
     if (B == 1) {
         hipLaunchKernelGGL((k_fitq_hc_up_combine_impl<1, 8, false>), dim3(gx, 1), dim3(1024), 0, s,
                            u8_w, (const _Float16 *) s_row, out_signs, xq, xd, xs,
-                           nullptr, nullptr, nullptr, normed, mixed, H, hc_rank, B);
+                           nullptr, nullptr, nullptr, normed, mixed, H, hc_rank, B,
+                           nullptr, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr);
     } else if (B <= 16) {
         hipLaunchKernelGGL((k_fitq_hc_up_combine_impl<4, 4, false>), dim3(gx, (uint32_t) ((B + 3) / 4)), dim3(512), 0, s,
                            u8_w, (const _Float16 *) s_row, out_signs, xq, xd, xs,
-                           nullptr, nullptr, nullptr, normed, mixed, H, hc_rank, B);
+                           nullptr, nullptr, nullptr, normed, mixed, H, hc_rank, B,
+                           nullptr, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr);
     } else {
         hipLaunchKernelGGL((k_fitq_hc_up_combine_impl<16, 4, false>), dim3(gx, (uint32_t) ((B + 15) / 16)), dim3(512), 0, s,
                            u8_w, (const _Float16 *) s_row, out_signs, xq, xd, xs,
-                           nullptr, nullptr, nullptr, normed, mixed, H, hc_rank, B);
+                           nullptr, nullptr, nullptr, normed, mixed, H, hc_rank, B,
+                           nullptr, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr);
     }
 }
 
@@ -7761,19 +7877,50 @@ void fk_hc_norm_quant_inject_down(hipStream_t s, float * x, const uint16_t * hc_
                                      own_out, my_scratch, my_flags, recv_seq, my_rank, tp, B, spin_limit, err);
     fk_plain8_sdot4(s, u8_w, s_row, xq, xd, xs, y, M, K, B, y_stride);
 }
-void fk_hc_lora_up_combine(hipStream_t s, const uint8_t * u8_w, const void * s_row, const uint32_t * out_signs,
-                           const float * lora_in, const uint32_t * down_out_signs, const uint32_t * up_in_signs,
-                           const float * normed, float * mixed, int H, int hc_rank, int B) {
+// Returns 1 when the next projection's rotated quant rode this launch's epilogue, 0 when the
+// caller still has to launch it. The epilogue's worker blocks wait on the peers of their own row,
+// so it is only attached when the whole grid fits resident.
+int fk_hc_lora_up_combine(hipStream_t s, const uint8_t * u8_w, const void * s_row,
+                           const uint32_t * out_signs, const float * lora_in,
+                           const uint32_t * down_out_signs, const uint32_t * up_in_signs,
+                           const float * normed, float * mixed, int H, int hc_rank, int B,
+                           const uint32_t * q_sign, int8_t * q_xq, float * q_xd, float * q_xtot,
+                           int xs, uint32_t * q_done, int spin_limit, int * err) {
     const uint32_t gx = (uint32_t) (H / 128);
     if (B == 1) {
         hipLaunchKernelGGL((k_fitq_hc_up_combine_impl<1, 8, true>), dim3(gx, 1), dim3(1024), 0, s,
                            u8_w, (const _Float16 *) s_row, out_signs, nullptr, nullptr, 0,
-                           lora_in, down_out_signs, up_in_signs, normed, mixed, H, hc_rank, B);
-    } else {
-        hipLaunchKernelGGL((k_fitq_hc_up_combine_impl<4, 4, true>), dim3(gx, (uint32_t) ((B + 3) / 4)), dim3(512), 0, s,
-                           u8_w, (const _Float16 *) s_row, out_signs, nullptr, nullptr, 0,
-                           lora_in, down_out_signs, up_in_signs, normed, mixed, H, hc_rank, B);
+                           lora_in, down_out_signs, up_in_signs, normed, mixed, H, hc_rank, B,
+                           nullptr, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr);
+        return 0;
     }
+    const dim3 grid(gx, (uint32_t) ((B + 3) / 4));
+    bool fuse_q = q_xq != nullptr && H == 2048 && B >= 2 && B <= 16;
+    if (fuse_q) {
+        static int capacity[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+        int dev = 0;
+        if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 8) dev = 0;
+        if (capacity[dev] < 0) {
+            int per_sm = 0, nsm = 0;
+            hipDeviceGetAttribute(&nsm, hipDeviceAttributeMultiprocessorCount, dev);
+            const hipError_t occ = hipOccupancyMaxActiveBlocksPerMultiprocessor(
+                &per_sm, k_fitq_hc_up_combine_impl<4, 4, true>, 512, 0);
+            capacity[dev] = (occ == hipSuccess) ? per_sm * nsm : 0;
+        }
+        fuse_q = (int) (grid.x * grid.y) <= capacity[dev];
+    }
+    if (!fuse_q) {
+        hipLaunchKernelGGL((k_fitq_hc_up_combine_impl<4, 4, true>), grid, dim3(512), 0, s,
+                           u8_w, (const _Float16 *) s_row, out_signs, nullptr, nullptr, 0,
+                           lora_in, down_out_signs, up_in_signs, normed, mixed, H, hc_rank, B,
+                           nullptr, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr);
+        return 0;
+    }
+    hipLaunchKernelGGL((k_fitq_hc_up_combine_impl<4, 4, true>), grid, dim3(512), 0, s,
+                       u8_w, (const _Float16 *) s_row, out_signs, nullptr, nullptr, 0,
+                       lora_in, down_out_signs, up_in_signs, normed, mixed, H, hc_rank, B,
+                       q_sign, q_xq, q_xd, q_xtot, xs, q_done, spin_limit, err);
+    return 1;
 }
 
 void fk_shared_gate_up_swiglu_plain8(hipStream_t s, const uint8_t * gate_u8, const void * gate_srow,
