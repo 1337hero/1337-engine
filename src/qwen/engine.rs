@@ -130,11 +130,17 @@ pub(super) struct RankState {
 	pub(super) moe_grp_cnt: DevBuf<i32>,
 	pub(super) moe_grp_pairs: DevBuf<i32>,
 	pub(super) moe_grp_toks: DevBuf<i32>,
-	/// Arrival counters of the fused gate_up + swiglu launch: one per pair, strided by 32 `u32`
-	/// (must match `MOE_PAIR_DONE_STRIDE` in `kernels/fitq.cpp`), cleared by the pair's own
-	/// epilogue block; and the epilogue's quantized activations, which must not alias the gate_up's
-	/// input rows while other blocks still read them.
-	pub(super) moe_pair_done: DevBuf<u32>,
+	/// Handoff counters of the fused MoE back half, one per pair / group / token, strided by 32
+	/// `u32` (must match `MOE_PAIR_DONE_STRIDE` in `kernels/fitq.cpp`), each cleared by its own
+	/// last consumer; `moe_pair_grp` maps a pair to its expert group. `moe_sw_*` are the swiglu
+	/// epilogue's quantized activations, which must not alias the gate_up's input rows while other
+	/// blocks still read them.
+	pub(super) moe_pair_grp: DevBuf<i32>,
+	pub(super) moe_pair_gu_done: DevBuf<u32>,
+	pub(super) moe_grp_sw_done: DevBuf<u32>,
+	pub(super) moe_grp_sw_ack: DevBuf<u32>,
+	pub(super) moe_pair_dn_done: DevBuf<u32>,
+	pub(super) moe_tok_dn_ack: DevBuf<u32>,
 	pub(super) moe_sw_xq: DevBuf<i8>,
 	pub(super) moe_sw_xd: DevBuf<f32>,
 	pub(super) moe_sw_xtot: DevBuf<f32>,
@@ -257,6 +263,9 @@ impl QwenEngine {
 			FfnKind::DenseSwiGlu { .. } => (0, 0, 0, 0),
 		};
 		let xs = MAX_BATCH * top_k.max(1);
+		// Pairs the fused back half can see: MOE_FUSE_MAX_BATCH tokens x top_k, matching the batch
+		// gate in fk_moe_back_half.
+		let fuse_pairs = MOE_FUSE_MAX_BATCH * top_k.max(1);
 		let pair_iota: Vec<i32> = (0..xs as i32).collect();
 
 		let hidden = geom.hidden;
@@ -420,10 +429,12 @@ impl QwenEngine {
 				moe_grp_cnt: DevBuf::new(if n_experts > 0 { xs } else { 0 }),
 				moe_grp_pairs: DevBuf::new(if n_experts > 0 { xs * 16 } else { 0 }),
 				moe_grp_toks: DevBuf::new(if n_experts > 0 { xs * 16 } else { 0 }),
-				moe_pair_done: DevBuf::zeroed(
-					if n_experts > 0 { MOE_FUSE_MAX_BATCH * top_k.max(1) * 32 } else { 0 },
-					s,
-				),
+				moe_pair_grp: DevBuf::new(if n_experts > 0 { fuse_pairs } else { 0 }),
+				moe_pair_gu_done: DevBuf::zeroed(if n_experts > 0 { fuse_pairs * 32 } else { 0 }, s),
+				moe_grp_sw_done: DevBuf::zeroed(if n_experts > 0 { fuse_pairs * 32 } else { 0 }, s),
+				moe_grp_sw_ack: DevBuf::zeroed(if n_experts > 0 { fuse_pairs * 32 } else { 0 }, s),
+				moe_pair_dn_done: DevBuf::zeroed(if n_experts > 0 { fuse_pairs * 32 } else { 0 }, s),
+				moe_tok_dn_ack: DevBuf::zeroed(if n_experts > 0 { MOE_FUSE_MAX_BATCH * 32 } else { 0 }, s),
 				moe_sw_xq: DevBuf::new(if n_experts > 0 { moe_inter_local.div_ceil(32) * xs * 32 } else { 0 }),
 				moe_sw_xd: DevBuf::new(if n_experts > 0 { moe_inter_local.div_ceil(32) * xs } else { 0 }),
 				moe_sw_xtot: DevBuf::new(if n_experts > 0 { xs } else { 0 }),
@@ -586,7 +597,11 @@ impl QwenEngine {
 			r.hc_down_ready.zero(r.s);
 			r.hc_down_produced.zero(r.s);
 			r.hc_down_consumed.zero(r.s);
-			r.moe_pair_done.zero(r.s);
+			r.moe_pair_gu_done.zero(r.s);
+			r.moe_grp_sw_done.zero(r.s);
+			r.moe_grp_sw_ack.zero(r.s);
+			r.moe_pair_dn_done.zero(r.s);
+			r.moe_tok_dn_ack.zero(r.s);
 			r.p2p.bf16_arrival.zero(r.s);
 			r.p2p.bf16_row_hash.zero(r.s);
 			r.err.zero(r.s);
@@ -624,7 +639,11 @@ impl QwenEngine {
 			r.hc_down_ready.zero(r.s);
 			r.hc_down_produced.zero(r.s);
 			r.hc_down_consumed.zero(r.s);
-			r.moe_pair_done.zero(r.s);
+			r.moe_pair_gu_done.zero(r.s);
+			r.moe_grp_sw_done.zero(r.s);
+			r.moe_grp_sw_ack.zero(r.s);
+			r.moe_pair_dn_done.zero(r.s);
+			r.moe_tok_dn_ack.zero(r.s);
 			r.p2p.bf16_arrival.zero(r.s);
 			r.p2p.bf16_row_hash.zero(r.s);
 			r.err.zero(r.s);

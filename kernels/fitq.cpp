@@ -2646,7 +2646,7 @@ __global__ void k_fitq_moe_route_group_256(
     int32_t * __restrict__ exp_ids, float * __restrict__ exp_weights,
     int32_t * __restrict__ n_groups, int32_t * __restrict__ grp_exp,
     int32_t * __restrict__ grp_cnt, int32_t * __restrict__ grp_pairs,
-    int32_t * __restrict__ grp_toks,
+    int32_t * __restrict__ grp_toks, int32_t * __restrict__ pair_grp,
     int B, int top_k, int expert_start, int expert_end, int n_local_experts) {
     const int lane = threadIdx.x & 31;
     for (int tok = (int) (threadIdx.x >> 5); tok < B; tok += 16) {
@@ -2756,6 +2756,7 @@ __global__ void k_fitq_moe_route_group_256(
                 const int slot = pos & 15;
                 grp_pairs[g * 16 + slot] = p;
                 grp_toks[g * 16 + slot] = tok_idx[p];
+                pair_grp[p] = g;
             }
         }
         __syncthreads();
@@ -2778,6 +2779,7 @@ __global__ void k_fitq_moe_route_group_256(
                     for (int j = 0; j < 16; j++) {
                         grp_pairs[g * 16 + j] = pairs[j];
                         grp_toks[g * 16 + j] = toks[j];
+                        pair_grp[pairs[j]] = g;
                     }
                     cnt = 0;
                 }
@@ -2790,6 +2792,7 @@ __global__ void k_fitq_moe_route_group_256(
             for (int j = 0; j < cnt; j++) {
                 grp_pairs[g * 16 + j] = pairs[j];
                 grp_toks[g * 16 + j] = toks[j];
+                pair_grp[pairs[j]] = g;
             }
         }
     }
@@ -2953,34 +2956,35 @@ __global__ void k_fitq_moe_swiglu_had_quant(const float * __restrict__ gu_y,
                               inter_local, down_rot_in, sh, wsum);
 }
 
-__global__ void k_fitq_moe_down_unrot_reduce_k8(const float * __restrict__ down_y,
-                                                const uint32_t * __restrict__ down_out_signs,
-                                                const int32_t * __restrict__ exp_ids,
-                                                const float * __restrict__ exp_weights,
-                                                float * __restrict__ mlp_out,
-                                                int hidden) {
-    const int g = blockIdx.x, b = blockIdx.y;
+// One (token, 128-row block) of the top-8 unrotate, weight and sum. Four warps take two pairs
+// each with the 8-warp kernel's per-pair lane mapping, and warp 0 sums the eight pair rows in pair
+// order, so the result is bit-identical to the 8-warp form.
+static __device__ __forceinline__ void moe_down_unrot_reduce_k8_body(
+    const float * __restrict__ down_y, const uint32_t * __restrict__ down_out_signs,
+    const int32_t * __restrict__ exp_ids, const float * __restrict__ exp_weights,
+    float * __restrict__ mlp_out, int hidden, int b, int hb, float (* __restrict__ sh)[128]) {
     const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int r0 = g * 128;
+    const int r0 = hb * 128;
     const int sign_words = hidden >> 5;
-    const int p = b * 8 + wid;
-    const int e = exp_ids[p];
-    __shared__ float sh[8][128];
-    if (e >= 0) {
-        const float w = exp_weights[p];
-        const float * yrow = down_y + (int64_t) p * hidden + r0;
-        const float4 yv = *(const float4 *) (yrow + 4 * lane);
-        float v0 = yv.x, v1 = yv.y, v2 = yv.z, v3 = yv.w;
-        wave_had128_signs(v0, v1, v2, v3, down_out_signs + (int64_t) e * sign_words, r0, lane);
-        sh[wid][4 * lane + 0] = w * v0;
-        sh[wid][4 * lane + 1] = w * v1;
-        sh[wid][4 * lane + 2] = w * v2;
-        sh[wid][4 * lane + 3] = w * v3;
-    } else {
-        sh[wid][4 * lane + 0] = 0.0f;
-        sh[wid][4 * lane + 1] = 0.0f;
-        sh[wid][4 * lane + 2] = 0.0f;
-        sh[wid][4 * lane + 3] = 0.0f;
+    for (int j = 0; j < 2; j++) {
+        const int row = 2 * wid + j;
+        const int p = b * 8 + row;
+        const int e = exp_ids[p];
+        if (e >= 0) {
+            const float w = exp_weights[p];
+            const float4 yv = *(const float4 *) (down_y + (int64_t) p * hidden + r0 + 4 * lane);
+            float v0 = yv.x, v1 = yv.y, v2 = yv.z, v3 = yv.w;
+            wave_had128_signs(v0, v1, v2, v3, down_out_signs + (int64_t) e * sign_words, r0, lane);
+            sh[row][4 * lane + 0] = w * v0;
+            sh[row][4 * lane + 1] = w * v1;
+            sh[row][4 * lane + 2] = w * v2;
+            sh[row][4 * lane + 3] = w * v3;
+        } else {
+            sh[row][4 * lane + 0] = 0.0f;
+            sh[row][4 * lane + 1] = 0.0f;
+            sh[row][4 * lane + 2] = 0.0f;
+            sh[row][4 * lane + 3] = 0.0f;
+        }
     }
     __syncthreads();
     if (wid == 0) {
@@ -2994,6 +2998,18 @@ __global__ void k_fitq_moe_down_unrot_reduce_k8(const float * __restrict__ down_
         }
         *(float4 *) (mlp_out + (int64_t) b * hidden + r0 + 4 * lane) = make_float4(s0, s1, s2, s3);
     }
+    __syncthreads();
+}
+
+__global__ void k_fitq_moe_down_unrot_reduce_k8(const float * __restrict__ down_y,
+                                                const uint32_t * __restrict__ down_out_signs,
+                                                const int32_t * __restrict__ exp_ids,
+                                                const float * __restrict__ exp_weights,
+                                                float * __restrict__ mlp_out,
+                                                int hidden) {
+    __shared__ float sh[8][128];
+    moe_down_unrot_reduce_k8_body(down_y, down_out_signs, exp_ids, exp_weights, mlp_out, hidden,
+                                  blockIdx.y, blockIdx.x, sh);
 }
 
 __global__ void k_fitq_moe_down_unrot_reduce(const float * __restrict__ down_y,
@@ -5339,7 +5355,8 @@ __global__ void k_fitq_sdma_reduce_add_f16(const float * __restrict__ own_in,
 __global__ void k_fitq_moe_group(const int32_t * __restrict__ tok_idx, const int32_t * __restrict__ exp_ids,
                                  int n_pairs, int n_local_experts, int32_t * __restrict__ n_groups,
                                  int32_t * __restrict__ grp_exp, int32_t * __restrict__ grp_cnt,
-                                 int32_t * __restrict__ grp_pairs, int32_t * __restrict__ grp_toks) {
+                                 int32_t * __restrict__ grp_pairs, int32_t * __restrict__ grp_toks,
+                                 int32_t * __restrict__ pair_grp) {
     const int t = threadIdx.x;
     __shared__ int g_counter;
     if (t == 0) g_counter = 0;
@@ -5380,6 +5397,7 @@ __global__ void k_fitq_moe_group(const int32_t * __restrict__ tok_idx, const int
                 const int slot = pos & 15;
                 grp_pairs[g * 16 + slot] = p;
                 grp_toks[g * 16 + slot] = tok_idx[p];
+                pair_grp[p] = g;
             }
         }
         __syncthreads();
@@ -5402,6 +5420,7 @@ __global__ void k_fitq_moe_group(const int32_t * __restrict__ tok_idx, const int
                     for (int j = 0; j < 16; j++) {
                         grp_pairs[g * 16 + j] = pairs[j];
                         grp_toks[g * 16 + j] = toks[j];
+                        pair_grp[pairs[j]] = g;
                     }
                     cnt = 0;
                 }
@@ -5414,6 +5433,7 @@ __global__ void k_fitq_moe_group(const int32_t * __restrict__ tok_idx, const int
             for (int j = 0; j < cnt; j++) {
                 grp_pairs[g * 16 + j] = pairs[j];
                 grp_toks[g * 16 + j] = toks[j];
+                pair_grp[pairs[j]] = g;
             }
         }
     }
@@ -5615,7 +5635,7 @@ __global__ void k_fitq_moe_grouped_gu_swiglu(
 
 template <bool IS_T6>
 static __device__ __forceinline__ void moe_grouped_k256_body(
-    const uint32_t * __restrict__ streams,
+    const uint32_t * __restrict__ streams, uint32_t * __restrict__ slab_base,
     const _Float16 * __restrict__ all_srow, const float * __restrict__ exp_units,
     const int8_t * __restrict__ xq, const float * __restrict__ xd,
     const float * __restrict__ xtot, int xs,
@@ -5625,7 +5645,7 @@ static __device__ __forceinline__ void moe_grouped_k256_body(
     const int wid = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const uint32_t * tbase = streams + (int64_t) tile * 16 * W;
-    __shared__ uint32_t slab[4][2 * W];
+    uint32_t * slab = slab_base + wid * (2 * W);
 
     v8f acc = {0, 0, 0, 0, 0, 0, 0, 0};
     uint32_t p0 = tbase[lane];
@@ -5633,9 +5653,9 @@ static __device__ __forceinline__ void moe_grouped_k256_body(
     uint32_t p2 = IS_T6 ? tbase[64 + lane] : 0u;
     #pragma unroll 1
     for (int blk = 0; blk < 8; blk++) {
-        slab[wid][lane] = p0;
-        slab[wid][32 + lane] = p1;
-        if constexpr (IS_T6) slab[wid][64 + lane] = p2;
+        slab[lane] = p0;
+        slab[32 + lane] = p1;
+        if constexpr (IS_T6) slab[64 + lane] = p2;
         if (blk + 1 < 8) {
             const uint32_t * nsrc = tbase + (2 * (blk + 1)) * W;
             p0 = nsrc[lane];
@@ -5654,9 +5674,9 @@ static __device__ __forceinline__ void moe_grouped_k256_body(
         }
         v8i c = {0, 0, 0, 0, 0, 0, 0, 0};
         c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-            false, decode_fitq_tile_lane<IS_T6>(&slab[wid][0], lo, hi), true, b0, c, false);
+            false, decode_fitq_tile_lane<IS_T6>(&slab[0], lo, hi), true, b0, c, false);
         c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-            false, decode_fitq_tile_lane<IS_T6>(&slab[wid][W], lo, hi), true, b1, c, false);
+            false, decode_fitq_tile_lane<IS_T6>(&slab[W], lo, hi), true, b1, c, false);
         #pragma unroll
         for (int k = 0; k < 8; k++) acc[k] += (float) c[k] * dx;
     }
@@ -5668,6 +5688,177 @@ static __device__ __forceinline__ void moe_grouped_k256_body(
         const float unit = exp_units[e];
         #pragma unroll
         for (int k = 0; k < 8; k++) ydst[k] = (acc[k] - corr) * unit * (float) sr[k];
+    }
+}
+
+// The routed MoE back half -- gate_up GEMM, swiglu/hadamard/quant, down GEMM and the top-8
+// unrotate/weight/sum reduce -- in one launch, gated on the whole persistent grid fitting resident.
+// Blocks persist over the expert groups for both grouped GEMMs, and over pairs and (token,
+// 128-row block) items for the two epilogues. Every handoff is a release counter whose consumers
+// are already-running blocks: gu tile -> pair, swiglu -> group, down tile -> pair, reduce -> token.
+// A grid that exactly fills the machine runs ~65% slower on gfx1201, so a spare no-op row is
+// always launched. Shared memory is one region carved per phase; the phases of a block never
+// overlap because each one ends with a barrier.
+__global__ void k_fitq_moe_back_half(
+    const uint32_t * __restrict__ gu_streams,
+    const int64_t * __restrict__ gu_word_off,
+    const uint8_t * __restrict__ gu_is_t6,
+    const _Float16 * __restrict__ gu_srow,
+    const float * __restrict__ gu_units,
+    int rows, int cols,
+    const int32_t * __restrict__ n_groups,
+    const int32_t * __restrict__ grp_exp,
+    const int32_t * __restrict__ grp_cnt,
+    const int32_t * __restrict__ grp_pairs,
+    const int32_t * __restrict__ grp_toks,
+    const int8_t * __restrict__ xq_in, const float * __restrict__ xd_in,
+    const float * __restrict__ xtot_in, int xs, float * __restrict__ gu_y,
+    const uint32_t * __restrict__ gu_out_signs, const uint32_t * __restrict__ down_in_signs,
+    const int32_t * __restrict__ exp_ids, int n_pairs,
+    int8_t * __restrict__ xq_act, float * __restrict__ xd_act, float * __restrict__ xtot_act,
+    int inter_local, int down_rot_in,
+    const uint32_t * __restrict__ dn_streams,
+    const int64_t * __restrict__ dn_word_off,
+    const uint8_t * __restrict__ dn_is_t6,
+    const _Float16 * __restrict__ dn_srow,
+    const float * __restrict__ dn_units, float * __restrict__ dn_y,
+    const uint32_t * __restrict__ down_out_signs, const float * __restrict__ exp_weights,
+    float * __restrict__ mlp_out, int hidden, int b,
+    uint32_t * __restrict__ pair_gu_done, const int32_t * __restrict__ pair_grp,
+    uint32_t * __restrict__ grp_sw_done, uint32_t * __restrict__ grp_sw_ack,
+    uint32_t * __restrict__ pair_dn_done, uint32_t * __restrict__ tok_dn_ack,
+    int spin_limit, int * err, int grid_rows) {
+    if ((int) blockIdx.y >= grid_rows) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int hi = lane >> 4, lo = lane & 15;
+    const int tile = blockIdx.x;
+    const int nt_c = cols >> 4;
+    const int n_tiles = rows >> 4;
+    const int n_dn_tiles = (hidden >> 4) >> 2;
+    const int n_hb = hidden >> 7;
+    const int ng = *n_groups;
+    extern __shared__ float smem[];
+    float (* sum)[2][16][8] = (float (*)[2][16][8]) smem;
+    uint32_t * slab = (uint32_t *) (smem + 4 * 2 * 16 * 8);
+
+    for (int g = blockIdx.y; g < ng; g += grid_rows) {
+        const int e = grp_exp[g];
+        const int cnt = grp_cnt[g];
+        const int bt = (lo < cnt) ? grp_toks[g * 16 + lo] : 0;
+        const uint32_t * trow = gu_streams + gu_word_off[e] +
+                                (int64_t) tile * nt_c * (gu_is_t6[e] ? 48 : 32);
+        if (gu_is_t6[e]) {
+            moe_grouped_body<true, 4>(trow, sum, slab, gu_srow, gu_units, xq_in, xd_in, xtot_in,
+                                      xs, gu_y, rows, cols, e, tile, hi, lo, bt, cnt, g, grp_pairs);
+        } else {
+            moe_grouped_body<false, 4>(trow, sum, slab, gu_srow, gu_units, xq_in, xd_in, xtot_in,
+                                       xs, gu_y, rows, cols, e, tile, hi, lo, bt, cnt, g, grp_pairs);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            __threadfence();
+            for (int j = 0; j < cnt; j++) {
+                const int p = grp_pairs[g * 16 + j];
+                atomicAdd(&pair_gu_done[p * MOE_PAIR_DONE_STRIDE], 1u);
+            }
+        }
+    }
+
+    const int total = grid_rows * n_tiles;
+    const int bid = (int) blockIdx.y * n_tiles + tile;
+    for (int p = bid; p < n_pairs; p += total) {
+        const int e = exp_ids[p];
+        if (e < 0) continue;
+        if (tid == 0) {
+            int spins = 0;
+            for (;;) {
+                const uint32_t got = __hip_atomic_load(&pair_gu_done[p * MOE_PAIR_DONE_STRIDE],
+                                                       __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+                if ((int32_t) (got - (uint32_t) n_tiles) >= 0) break;
+                if (++spins >= spin_limit) { atomicExch(err, 1); break; }
+                __builtin_amdgcn_s_sleep(1);
+            }
+        }
+        __syncthreads();
+        moe_swiglu_had_quant_body(gu_y, gu_out_signs, down_in_signs, e, p, xq_act, xd_act, xtot_act,
+                                  xs, inter_local, down_rot_in, smem, smem + 2 * inter_local);
+        if (tid == 0) {
+            __threadfence();
+            atomicAdd(&grp_sw_done[pair_grp[p] * MOE_PAIR_DONE_STRIDE], 1u);
+            pair_gu_done[p * MOE_PAIR_DONE_STRIDE] = 0u;
+        }
+    }
+
+    for (int g = blockIdx.y; g < ng; g += grid_rows) {
+        const int e = grp_exp[g];
+        const int cnt = grp_cnt[g];
+        if (tid == 0) {
+            int spins = 0;
+            for (;;) {
+                const uint32_t got = __hip_atomic_load(&grp_sw_done[g * MOE_PAIR_DONE_STRIDE],
+                                                       __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+                if ((int32_t) (got - (uint32_t) cnt) >= 0) break;
+                if (++spins >= spin_limit) { atomicExch(err, 1); break; }
+                __builtin_amdgcn_s_sleep(1);
+            }
+        }
+        __syncthreads();
+        const int p = (lo < cnt) ? grp_pairs[g * 16 + lo] : 0;
+        const uint32_t * drow = dn_streams + dn_word_off[e];
+        const int tile_dn = tile * 4 + (tid >> 5);
+        if (dn_is_t6[e]) {
+            moe_grouped_k256_body<true>(drow, slab, dn_srow, dn_units, xq_act, xd_act, xtot_act, xs,
+                                        dn_y, hidden, e, tile_dn, hi, lo, p, cnt);
+        } else {
+            moe_grouped_k256_body<false>(drow, slab, dn_srow, dn_units, xq_act, xd_act, xtot_act, xs,
+                                         dn_y, hidden, e, tile_dn, hi, lo, p, cnt);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            __threadfence();
+            for (int j = 0; j < cnt; j++) {
+                const int pj = grp_pairs[g * 16 + j];
+                atomicAdd(&pair_dn_done[pj * MOE_PAIR_DONE_STRIDE], 1u);
+            }
+            const uint32_t ack = atomicAdd(&grp_sw_ack[g * MOE_PAIR_DONE_STRIDE], 1u) + 1u;
+            if (ack == (uint32_t) n_tiles) {
+                grp_sw_ack[g * MOE_PAIR_DONE_STRIDE] = 0u;
+                grp_sw_done[g * MOE_PAIR_DONE_STRIDE] = 0u;
+            }
+        }
+    }
+
+    float (* rsh)[128] = (float (*)[128]) smem;
+    for (int item = bid; item < b * n_hb; item += total) {
+        const int tok = item / n_hb;
+        const int hb = item - tok * n_hb;
+        if (tid == 0) {
+            for (int t = 0; t < 8; t++) {
+                const int p = tok * 8 + t;
+                if (exp_ids[p] < 0) continue;
+                int spins = 0;
+                for (;;) {
+                    const uint32_t got = __hip_atomic_load(&pair_dn_done[p * MOE_PAIR_DONE_STRIDE],
+                                                           __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+                    if ((int32_t) (got - (uint32_t) n_dn_tiles) >= 0) break;
+                    if (++spins >= spin_limit) { atomicExch(err, 1); break; }
+                    __builtin_amdgcn_s_sleep(1);
+                }
+            }
+        }
+        __syncthreads();
+        moe_down_unrot_reduce_k8_body(dn_y, down_out_signs, exp_ids, exp_weights, mlp_out, hidden,
+                                      tok, hb, rsh);
+        if (tid == 0) {
+            const uint32_t ack = atomicAdd(&tok_dn_ack[tok * MOE_PAIR_DONE_STRIDE], 1u) + 1u;
+            if (ack == (uint32_t) n_hb) {
+                tok_dn_ack[tok * MOE_PAIR_DONE_STRIDE] = 0u;
+                for (int t = 0; t < 8; t++) {
+                    pair_dn_done[(tok * 8 + t) * MOE_PAIR_DONE_STRIDE] = 0u;
+                }
+            }
+        }
     }
 }
 
@@ -5694,10 +5885,11 @@ __global__ __launch_bounds__(128, 16) void k_fitq_moe_grouped_k256(const uint32_
     const int cnt = grp_cnt[g];
     const int p = (lo < cnt) ? grp_pairs[g * 16 + lo] : 0;
     const uint32_t * streams = all_streams + exp_word_off[e];
+    __shared__ uint32_t slab[4 * 2 * 48];
     if (exp_is_t6[e]) {
-        moe_grouped_k256_body<true>(streams, all_srow, exp_units, xq, xd, xtot, xs, y, rows, e, tile, hi, lo, p, cnt);
+        moe_grouped_k256_body<true>(streams, slab, all_srow, exp_units, xq, xd, xtot, xs, y, rows, e, tile, hi, lo, p, cnt);
     } else {
-        moe_grouped_k256_body<false>(streams, all_srow, exp_units, xq, xd, xtot, xs, y, rows, e, tile, hi, lo, p, cnt);
+        moe_grouped_k256_body<false>(streams, slab, all_srow, exp_units, xq, xd, xtot, xs, y, rows, e, tile, hi, lo, p, cnt);
     }
 }
 
@@ -7032,9 +7224,10 @@ void fk_df2_top16_p2p_merge(hipStream_t s, const int32_t * own_cand, const float
 void fk_moe_group(hipStream_t s, const int32_t * tok_idx, const int32_t * exp_ids,
                   int n_pairs, int n_local_experts,
                   int32_t * n_groups, int32_t * grp_exp, int32_t * grp_cnt,
-                  int32_t * grp_pairs, int32_t * grp_toks) {
+                  int32_t * grp_pairs, int32_t * grp_toks, int32_t * pair_grp) {
     hipLaunchKernelGGL(k_fitq_moe_group, dim3(1), dim3(256), 0, s,
-                       tok_idx, exp_ids, n_pairs, n_local_experts, n_groups, grp_exp, grp_cnt, grp_pairs, grp_toks);
+                       tok_idx, exp_ids, n_pairs, n_local_experts, n_groups, grp_exp, grp_cnt, grp_pairs, grp_toks,
+                       pair_grp);
 }
 
 void fk_moe_grouped(hipStream_t s, const uint32_t * all_streams, const int64_t * exp_word_off,
@@ -7167,11 +7360,11 @@ void fk_moe_route(hipStream_t s, const float * logits, int32_t * tok_idx, int32_
 void fk_moe_route_group(hipStream_t s, const float * logits, int32_t * tok_idx,
                         int32_t * exp_ids, float * exp_weights,
                         int32_t * n_groups, int32_t * grp_exp, int32_t * grp_cnt,
-                        int32_t * grp_pairs, int32_t * grp_toks,
+                        int32_t * grp_pairs, int32_t * grp_toks, int32_t * pair_grp,
                         int B, int top_k, int expert_start, int expert_end, int n_local_experts) {
     hipLaunchKernelGGL(k_fitq_moe_route_group_256, dim3(1), dim3(512), 0, s,
                        logits, tok_idx, exp_ids, exp_weights,
-                       n_groups, grp_exp, grp_cnt, grp_pairs, grp_toks,
+                       n_groups, grp_exp, grp_cnt, grp_pairs, grp_toks, pair_grp,
                        B, top_k, expert_start, expert_end, n_local_experts);
 }
 
@@ -7234,11 +7427,83 @@ void fk_moe_down_unrot_reduce(hipStream_t s, const float * down_y, const uint32_
                               int hidden, int top_k, int B) {
     if (top_k == 8) {
         hipLaunchKernelGGL(k_fitq_moe_down_unrot_reduce_k8, dim3((uint32_t) (hidden / 128), (uint32_t) B),
-                           dim3(256), 0, s, down_y, down_out_signs, exp_ids, exp_weights, mlp_out, hidden);
+                           dim3(128), 0, s, down_y, down_out_signs, exp_ids, exp_weights, mlp_out, hidden);
         return;
     }
     hipLaunchKernelGGL(k_fitq_moe_down_unrot_reduce, dim3((uint32_t) (hidden / 128), (uint32_t) B), dim3(32), 0, s,
                        down_y, down_out_signs, exp_ids, exp_weights, mlp_out, hidden, top_k);
+}
+
+// The routed MoE back half in one launch when the batch is in the fused window, the reduce is the
+// top-8 form and the whole persistent grid fits resident; otherwise the same sequence of separate
+// launches. `MOE_FUSE_MAX_BATCH` must match `engine.rs`'s choice of counter allocation.
+constexpr int MOE_FUSE_MAX_BATCH = 8;
+
+void fk_moe_back_half(hipStream_t s, const uint32_t * gu_streams, const int64_t * gu_word_off,
+                      const uint8_t * gu_is_t6, const void * gu_srow, const float * gu_units,
+                      int rows, int cols, int max_groups,
+                      const int32_t * n_groups, const int32_t * grp_exp, const int32_t * grp_cnt,
+                      const int32_t * grp_pairs, const int32_t * grp_toks,
+                      const int8_t * xq_in, const float * xd_in, const float * xtot_in, int xs,
+                      float * gu_y, const uint32_t * gu_out_signs, const uint32_t * down_in_signs,
+                      const int32_t * exp_ids, int n_pairs, int8_t * xq_act, float * xd_act,
+                      float * xtot_act, int inter_local, int down_rot_in,
+                      const uint32_t * dn_streams, const int64_t * dn_word_off,
+                      const uint8_t * dn_is_t6, const void * dn_srow, const float * dn_units,
+                      float * dn_y, const uint32_t * down_out_signs,
+                      const float * exp_weights, float * mlp_out, int hidden, int b, int top_k,
+                      uint32_t * pair_gu_done, const int32_t * pair_grp, uint32_t * grp_sw_done,
+                      uint32_t * grp_sw_ack, uint32_t * pair_dn_done, uint32_t * tok_dn_ack,
+                      int spin_limit, int * err) {
+    const int n_tiles = rows / 16;
+    const int dn_tiles = (hidden + 63) / 64;
+    size_t smem = (4 * 2 * 16 * 8 + 4 * 2 * 48) * sizeof(float);
+    const size_t sw_bytes = (size_t) (2 * inter_local + 4) * sizeof(float);
+    const size_t rd_bytes = 8 * 128 * sizeof(float);
+    if (sw_bytes > smem) smem = sw_bytes;
+    if (rd_bytes > smem) smem = rd_bytes;
+    static int capacity[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 8) dev = 0;
+    if (capacity[dev] < 0) {
+        int per_sm = 0, nsm = 0;
+        hipDeviceGetAttribute(&nsm, hipDeviceAttributeMultiprocessorCount, dev);
+        const hipError_t occ = hipOccupancyMaxActiveBlocksPerMultiprocessor(
+            &per_sm, k_fitq_moe_back_half, 128, smem);
+        capacity[dev] = (occ == hipSuccess) ? per_sm * nsm : 0;
+    }
+    const int grid_rows = capacity[dev] / n_tiles;
+    if (b <= MOE_FUSE_MAX_BATCH && top_k == 8 && rows % 16 == 0 && hidden % 128 == 0
+        && n_tiles == dn_tiles && grid_rows >= 4) {
+        const dim3 grid((uint32_t) n_tiles, (uint32_t) (grid_rows + 1));
+        hipLaunchKernelGGL(k_fitq_moe_back_half, grid, dim3(128), smem, s,
+                           gu_streams, gu_word_off, gu_is_t6, (const _Float16 *) gu_srow, gu_units,
+                           rows, cols, n_groups, grp_exp, grp_cnt, grp_pairs, grp_toks,
+                           xq_in, xd_in, xtot_in, xs, gu_y, gu_out_signs, down_in_signs,
+                           exp_ids, n_pairs, xq_act, xd_act, xtot_act, inter_local, down_rot_in,
+                           dn_streams, dn_word_off, dn_is_t6, (const _Float16 *) dn_srow, dn_units,
+                           dn_y, down_out_signs, exp_weights, mlp_out, hidden, b,
+                           pair_gu_done, pair_grp, grp_sw_done, grp_sw_ack, pair_dn_done,
+                           tok_dn_ack, spin_limit, err, grid_rows);
+        return;
+    }
+    if (b <= MOE_FUSE_MAX_BATCH) {
+        fk_moe_grouped_gu_swiglu(s, gu_streams, gu_word_off, gu_is_t6, gu_srow, gu_units, rows, cols,
+                                 max_groups, n_groups, grp_exp, grp_cnt, grp_pairs, grp_toks, xq_in,
+                                 xd_in, xtot_in, xs, gu_y, gu_out_signs, down_in_signs, exp_ids,
+                                 n_pairs, xq_act, xd_act, xtot_act, inter_local, down_rot_in,
+                                 pair_gu_done, spin_limit, err);
+    } else {
+        fk_moe_grouped(s, gu_streams, gu_word_off, gu_is_t6, gu_srow, gu_units, rows, cols,
+                       max_groups, n_groups, grp_exp, grp_cnt, grp_pairs, grp_toks, xq_in, xd_in,
+                       xtot_in, xs, gu_y);
+        fk_moe_swiglu_had_quant(s, gu_y, gu_out_signs, down_in_signs, exp_ids, xq_act, xd_act,
+                                xtot_act, xs, n_pairs, inter_local, down_rot_in);
+    }
+    fk_moe_grouped(s, dn_streams, dn_word_off, dn_is_t6, dn_srow, dn_units, hidden, inter_local,
+                   max_groups, n_groups, grp_exp, grp_cnt, grp_pairs, grp_toks, xq_act, xd_act,
+                   xtot_act, xs, dn_y);
+    fk_moe_down_unrot_reduce(s, dn_y, down_out_signs, exp_ids, exp_weights, mlp_out, hidden, top_k, b);
 }
 
 void fk_shared_swiglu(hipStream_t s, const float * gate, const float * up, float * act, int n) {
