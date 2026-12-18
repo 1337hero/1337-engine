@@ -3609,11 +3609,47 @@ __global__ void __launch_bounds__(1024) k_fitq_hc_norm_quant_inject_down(
     const uint64_t * __restrict__ my_flags, uint32_t * __restrict__ recv_seq, int my_rank, int spin_limit,
     int * err, const uint8_t * __restrict__ u8_w, const _Float16 * __restrict__ s_row,
     float * __restrict__ y, int M, int K, int B, int y_stride, uint32_t * __restrict__ ready,
-    uint32_t * __restrict__ produced, uint32_t * __restrict__ consumed) {
+    uint32_t * __restrict__ produced, uint32_t * __restrict__ consumed,
+    const uint32_t * __restrict__ out_signs, int do_had_out128, float * __restrict__ push_own,
+    uint32_t * __restrict__ push_seq, uint32_t * __restrict__ arrival_cnt,
+    uint32_t * __restrict__ local_row_hash, uint64_t * __restrict__ peer0_scratch,
+    uint64_t * __restrict__ peer0_flags, uint64_t * __restrict__ peer1_scratch,
+    uint64_t * __restrict__ peer1_flags, int do_push) {
     const int t = threadIdx.x;
     if (blockIdx.x < HC_DOWN_PRODUCERS) {
         const int b = blockIdx.y * HC_DOWN_PRODUCERS + blockIdx.x;
         if (b >= B) return;
+        // The residual push that the previous launch would have made on its own: this token's
+        // producer block writes it before waiting for the peer's push, so both ranks publish
+        // first. 512 of the 1024 threads cover the 2048-wide row, one 128-wide chunk per warp.
+        if (do_push) {
+            const uint32_t seq =
+                __hip_atomic_load(push_seq, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+            const int slot = (int) (seq & 1u);
+            const int hidden_vec = 2048 >> 2;
+            float4 * own4 = (float4 *) (push_own + (int64_t) b * 2048);
+            if (t < hidden_vec) {
+                const int l = t & 31;
+                const int g = t >> 5;
+                float4 v = own4[t];
+                if (do_had_out128) wave_had128_signs(v.x, v.y, v.z, v.w, out_signs, g * 128, l);
+                const uint64_t pk = f4_to_bf16_u64(v);
+                own4[t] = bf16_u64_to_f4(pk);
+                const int64_t dst_off =
+                    ((int64_t) (slot * TP + my_rank) * P2P_BF16_MAX_B + b) * hidden_vec + t;
+                __hip_atomic_store(&peer0_scratch[dst_off], pk, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+                if constexpr (TP == 3) {
+                    __hip_atomic_store(&peer1_scratch[dst_off], pk, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+                }
+                const uint32_t rh = p2p_wave_sum(p2p_mix_u64(pk, (uint32_t) t));
+                if (l == 0) {
+                    __hip_atomic_fetch_add(&local_row_hash[slot * P2P_BF16_MAX_B + b], rh,
+                                           __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                }
+            }
+            p2p_bf16_finish_block<TP>(seq, slot, B, B, my_rank, push_seq, arrival_cnt,
+                                      local_row_hash, peer0_flags, peer1_flags);
+        }
         hc_norm_quant_inject_body<TP>(x, hc_norm_w, w_inject, sign_in, normed, inj_out, xq, xd, xtot, xs,
                                       own_out, my_scratch, my_flags, recv_seq, my_rank, spin_limit, err,
                                       b);
@@ -7837,7 +7873,11 @@ void fk_hc_norm_quant_inject_down(hipStream_t s, float * x, const uint16_t * hc_
                                   const float * own_out, const uint64_t * my_scratch, const uint64_t * my_flags,
                                   uint32_t * recv_seq, int my_rank, int tp, int B, int spin_limit, int * err,
                                   const uint8_t * u8_w, const void * s_row, float * y, int M, int K, int y_stride,
-                                  uint32_t * ready, uint32_t * produced, uint32_t * consumed) {
+                                  uint32_t * ready, uint32_t * produced, uint32_t * consumed,
+                                  const uint32_t * out_signs, int do_had_out128, float * push_own,
+                                  uint32_t * push_seq, uint32_t * arrival_cnt, uint32_t * local_row_hash,
+                                  uint64_t * peer0_scratch, uint64_t * peer0_flags,
+                                  uint64_t * peer1_scratch, uint64_t * peer1_flags, int do_push) {
     if (tp >= 2 && B >= 1 && B <= 8 && M % HC_DOWN_ROWS_PER_BLOCK == 0
         && K % (16 * 32 * SDOT4_PREFETCH) == 0) {
         const dim3 grid((uint32_t) (HC_DOWN_PRODUCERS + M / HC_DOWN_ROWS_PER_BLOCK),
@@ -7863,15 +7903,23 @@ void fk_hc_norm_quant_inject_down(hipStream_t s, float * x, const uint16_t * hc_
                 hipLaunchKernelGGL((k_fitq_hc_norm_quant_inject_down<2, SDOT4_ROWS, SDOT4_PREFETCH>), grid,
                                    dim3(1024), SMEM, s, x, hc_norm_w, w_inject, sign_in, normed, inj_out, xq, xd,
                                    xtot, xs, own_out, my_scratch, my_flags, recv_seq, my_rank, spin_limit, err,
-                                   u8_w, (const _Float16 *) s_row, y, M, K, B, y_stride, ready, produced, consumed);
+                                   u8_w, (const _Float16 *) s_row, y, M, K, B, y_stride, ready, produced, consumed,
+                                   out_signs, do_had_out128, push_own, push_seq, arrival_cnt, local_row_hash,
+                                   peer0_scratch, peer0_flags, peer1_scratch, peer1_flags, do_push);
             } else {
                 hipLaunchKernelGGL((k_fitq_hc_norm_quant_inject_down<3, SDOT4_ROWS, SDOT4_PREFETCH>), grid,
                                    dim3(1024), SMEM, s, x, hc_norm_w, w_inject, sign_in, normed, inj_out, xq, xd,
                                    xtot, xs, own_out, my_scratch, my_flags, recv_seq, my_rank, spin_limit, err,
-                                   u8_w, (const _Float16 *) s_row, y, M, K, B, y_stride, ready, produced, consumed);
+                                   u8_w, (const _Float16 *) s_row, y, M, K, B, y_stride, ready, produced, consumed,
+                                   out_signs, do_had_out128, push_own, push_seq, arrival_cnt, local_row_hash,
+                                   peer0_scratch, peer0_flags, peer1_scratch, peer1_flags, do_push);
             }
             return;
         }
+    }
+    if (do_push) {
+        fk_p2p_push_bf16(s, push_own, out_signs, do_had_out128, push_seq, arrival_cnt, local_row_hash,
+                         peer0_scratch, peer0_flags, peer1_scratch, peer1_flags, 2048, B, my_rank, tp);
     }
     fk_hc_norm_quant_inject_p2p_bf16(s, x, hc_norm_w, w_inject, sign_in, normed, inj_out, xq, xd, xtot, xs,
                                      own_out, my_scratch, my_flags, recv_seq, my_rank, tp, B, spin_limit, err);
