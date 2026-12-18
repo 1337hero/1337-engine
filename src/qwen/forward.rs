@@ -6,7 +6,7 @@ use crate::hip;
 use crate::qwen::dflash::DF2_TAP_LAYERS;
 use crate::qwen::geom::{AttnKind, FfnKind, GdnGateAct};
 use crate::qwen::is_parity_layer;
-use crate::qwen::weights::{AttnWeights, FfnWeights, FinalNormWeights};
+use crate::qwen::weights::{AttnWeights, FfnWeights, FinalNormWeights, ResidualWeights};
 use crate::sched::SampleTopK;
 
 use super::engine::{
@@ -151,8 +151,8 @@ impl QwenEngine {
 	#[allow(clippy::too_many_arguments)]
 	fn launch_rank_attn_core(
 		&self, rank_idx: usize, l: usize, gdn_idx: usize, qsa_idx: usize, b: usize, commit: bool,
-		capture_taps: bool, qsa_sparse: bool, pending_p2p_bf16: bool, push_bf16: bool,
-	) {
+		capture_taps: bool, qsa_sparse: bool, pending_p2p_bf16: bool, push_bf16: bool, defer_push: bool,
+	) -> Option<super::engine::PushSide> {
 		let r = &self.ranks[rank_idx];
 		let hidden = self.geom.hidden;
 		let eps = self.geom.rms_norm_eps;
@@ -169,7 +169,7 @@ impl QwenEngine {
 			AttnWeights::Gdn(gdn) => Self::next_quant_for(&gdn.in_proj_qkvz, b),
 			AttnWeights::Full(attn) => Self::next_quant_for(&attn.q_proj, b),
 		};
-		let q_done = Self::run_residual_norm(r, &lw.attn_res, b, &self.geom, p2p_recv, q_next);
+		let q_done = Self::run_residual_norm(r, &lw.attn_res, b, &self.geom, p2p_recv, q_next, None);
 		if let Some(tp_slot) = tap_plane {
 			// SAFETY: `tap_buf` holds `5 * MAX_BATCH * hidden` floats on every rank.
 			unsafe {
@@ -293,10 +293,17 @@ impl QwenEngine {
 					b,
 					push_bf16,
 				) {
+					if defer_push {
+						return Some(super::engine::PushSide { out_signs, do_had_out128: true });
+					}
 					self.push_residual_bf16_rank(rank_idx, b, out_signs, true);
 				} else if push_bf16 {
+					if defer_push {
+						return Some(super::engine::PushSide { out_signs: std::ptr::null(), do_had_out128: false });
+					}
 					self.push_residual_bf16_rank(rank_idx, b, std::ptr::null(), false);
 				}
+				None
 			}
 			AttnWeights::Full(attn) => {
 				let kv_half = attn.hkv_local * head_dim;
@@ -447,16 +454,24 @@ impl QwenEngine {
 					b,
 					push_bf16,
 				) {
+					if defer_push {
+						return Some(super::engine::PushSide { out_signs, do_had_out128: true });
+					}
 					self.push_residual_bf16_rank(rank_idx, b, out_signs, true);
 				} else if push_bf16 {
+					if defer_push {
+						return Some(super::engine::PushSide { out_signs: std::ptr::null(), do_had_out128: false });
+					}
 					self.push_residual_bf16_rank(rank_idx, b, std::ptr::null(), false);
 				}
+				None
 			}
 		}
 	}
 
 	fn launch_rank_mlp_core(
 		&self, rank_idx: usize, l: usize, b: usize, pending_p2p_bf16: bool, push_bf16: bool,
+		deferred_push: Option<super::engine::PushSide>,
 	) {
 		let r = &self.ranks[rank_idx];
 		let hidden = self.geom.hidden;
@@ -476,7 +491,8 @@ impl QwenEngine {
 		} else {
 			None
 		};
-		let q_done = Self::run_residual_norm(r, &lw.mlp_res, b, &self.geom, p2p_recv, q_next);
+		let q_done =
+			Self::run_residual_norm(r, &lw.mlp_res, b, &self.geom, p2p_recv, q_next, deferred_push);
 
 		match &lw.ffn {
 			FfnWeights::Moe(moe) => {
@@ -875,7 +891,11 @@ impl QwenEngine {
 				self.launch_rank_ple_rest(rank_idx, l, key.b, key.commit);
 			}
 			let is_full = self.geom.is_full_attn(l);
-			self.launch_rank_attn_core(
+			let defer_push = use_bf16
+				&& fuse_hc
+				&& matches!(&self.ranks[rank_idx].w.layers[l].mlp_res,
+					ResidualWeights::HyperConn(hc) if hc.w_down.rot_in == 8192);
+			let deferred_push = self.launch_rank_attn_core(
 				rank_idx,
 				l,
 				gdn_idx,
@@ -886,6 +906,7 @@ impl QwenEngine {
 				key.qsa_sparse,
 				pending_p2p,
 				use_bf16,
+				defer_push,
 			);
 			pending_p2p = false;
 			if is_full {
@@ -902,7 +923,7 @@ impl QwenEngine {
 			} else {
 				self.exchange_residual_rank(rank_idx, key.b);
 			}
-			self.launch_rank_mlp_core(rank_idx, l, key.b, pending_p2p, use_bf16);
+			self.launch_rank_mlp_core(rank_idx, l, key.b, pending_p2p, use_bf16, deferred_push);
 			pending_p2p = false;
 			if use_bf16 {
 				let next_has_ple = ple_layer == Some(l + 1);
@@ -1085,6 +1106,7 @@ impl QwenEngine {
 						qsa_sparse,
 						false,
 						use_bf16,
+						false,
 					);
 				}
 				if is_full {
@@ -1111,7 +1133,7 @@ impl QwenEngine {
 				}
 
 				for ri in 0..n_ranks {
-					self.launch_rank_mlp_core(ri, l, b, false, use_bf16);
+					self.launch_rank_mlp_core(ri, l, b, false, use_bf16, None);
 				}
 
 				if use_bf16 {
