@@ -2866,21 +2866,16 @@ __global__ void k_fitq_moe_route(const float * __restrict__ logits, int32_t * __
     }
 }
 
-__global__ void k_fitq_moe_swiglu_had_quant(const float * __restrict__ gu_y,
-                                            const uint32_t * __restrict__ gu_out_signs,
-                                            const uint32_t * __restrict__ down_in_signs,
-                                            const int32_t * __restrict__ exp_ids,
-                                            int8_t * __restrict__ xq, float * __restrict__ xd,
-                                            float * __restrict__ xtot, int xs,
-                                            int inter_local, int down_rot_in) {
-    const int p = blockIdx.x, t = threadIdx.x;
+static __device__ __forceinline__ void moe_swiglu_had_quant_body(
+    const float * __restrict__ gu_y, const uint32_t * __restrict__ gu_out_signs,
+    const uint32_t * __restrict__ down_in_signs, int e, int p, int8_t * __restrict__ xq,
+    float * __restrict__ xd, float * __restrict__ xtot, int xs, int inter_local, int down_rot_in,
+    float * __restrict__ sh, float * __restrict__ wsum) {
+    const int t = threadIdx.x;
     const int wid = t >> 5, lane = t & 31;
-    const int e = exp_ids[p];
-    if (e < 0) return;
     const int gu_rows = 2 * inter_local;
     const uint32_t * gsigns = gu_out_signs + (int64_t) e * (gu_rows >> 5);
 
-    __shared__ float sh[2048];
     const int n_groups = gu_rows >> 7;
     for (int g = wid; g < n_groups; g += 4) {
         const float * yrow = gu_y + (int64_t) p * gu_rows + g * 128;
@@ -2936,10 +2931,26 @@ __global__ void k_fitq_moe_swiglu_had_quant(const float * __restrict__ gu_y,
             local_sum += d * qsum;
         }
     }
-    __shared__ float wsum[4];
     if (lane == 0) wsum[wid] = local_sum;
     __syncthreads();
     if (t == 0) xtot[p] = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+    __syncthreads();
+}
+
+__global__ void k_fitq_moe_swiglu_had_quant(const float * __restrict__ gu_y,
+                                            const uint32_t * __restrict__ gu_out_signs,
+                                            const uint32_t * __restrict__ down_in_signs,
+                                            const int32_t * __restrict__ exp_ids,
+                                            int8_t * __restrict__ xq, float * __restrict__ xd,
+                                            float * __restrict__ xtot, int xs,
+                                            int inter_local, int down_rot_in) {
+    const int p = blockIdx.x;
+    const int e = exp_ids[p];
+    if (e < 0) return;
+    __shared__ float sh[2048];
+    __shared__ float wsum[4];
+    moe_swiglu_had_quant_body(gu_y, gu_out_signs, down_in_signs, e, p, xq, xd, xtot, xs,
+                              inter_local, down_rot_in, sh, wsum);
 }
 
 __global__ void k_fitq_moe_down_unrot_reduce_k8(const float * __restrict__ down_y,
@@ -5414,6 +5425,7 @@ template <bool IS_T6, int NW>
 static __device__ __forceinline__ void moe_grouped_body(
     const uint32_t * __restrict__ trow,
     float (* __restrict__ sum)[2][16][8],
+    uint32_t * __restrict__ slab_base,
     const _Float16 * __restrict__ all_srow, const float * __restrict__ exp_units,
     const int8_t * __restrict__ xq, const float * __restrict__ xd,
     const float * __restrict__ xtot, int xs, float * __restrict__ y,
@@ -5424,7 +5436,7 @@ static __device__ __forceinline__ void moe_grouped_body(
     const int wid = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int nb = cols >> 5;
-    __shared__ uint32_t slab[NW][2 * W];
+    uint32_t * slab = slab_base + wid * (2 * W);
 
     v8f acc = {0, 0, 0, 0, 0, 0, 0, 0};
     uint32_t p0 = 0u, p1 = 0u, p2 = 0u;
@@ -5435,9 +5447,9 @@ static __device__ __forceinline__ void moe_grouped_body(
         if constexpr (IS_T6) p2 = src[64 + lane];
     }
     for (int blk = wid; blk < nb; blk += NW) {
-        slab[wid][lane] = p0;
-        slab[wid][32 + lane] = p1;
-        if constexpr (IS_T6) slab[wid][64 + lane] = p2;
+        slab[lane] = p0;
+        slab[32 + lane] = p1;
+        if constexpr (IS_T6) slab[64 + lane] = p2;
         const int next_blk = blk + NW;
         if (next_blk < nb) {
             const uint32_t * nsrc = trow + (2 * next_blk) * W;
@@ -5457,9 +5469,9 @@ static __device__ __forceinline__ void moe_grouped_body(
         }
         v8i c = {0, 0, 0, 0, 0, 0, 0, 0};
         c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-            false, decode_fitq_tile_lane<IS_T6>(&slab[wid][0], lo, hi), true, b0, c, false);
+            false, decode_fitq_tile_lane<IS_T6>(&slab[0], lo, hi), true, b0, c, false);
         c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
-            false, decode_fitq_tile_lane<IS_T6>(&slab[wid][W], lo, hi), true, b1, c, false);
+            false, decode_fitq_tile_lane<IS_T6>(&slab[W], lo, hi), true, b1, c, false);
         #pragma unroll
         for (int k = 0; k < 8; k++) acc[k] += (float) c[k] * dx;
     }
@@ -5510,12 +5522,94 @@ __global__ void k_fitq_moe_grouped(const uint32_t * __restrict__ all_streams,
     const int nt_c = cols >> 4;
     const uint32_t * trow = all_streams + exp_word_off[e] + (int64_t) tile * nt_c * (exp_is_t6[e] ? 48 : 32);
     __shared__ float sum[NW][2][16][8];
+    __shared__ uint32_t slab[NW * 2 * 48];
     if (exp_is_t6[e]) {
-        moe_grouped_body<true, NW>(trow, sum, all_srow, exp_units, xq, xd, xtot, xs, y,
+        moe_grouped_body<true, NW>(trow, sum, slab, all_srow, exp_units, xq, xd, xtot, xs, y,
                                    rows, cols, e, tile, hi, lo, b, cnt, g, grp_pairs);
     } else {
-        moe_grouped_body<false, NW>(trow, sum, all_srow, exp_units, xq, xd, xtot, xs, y,
+        moe_grouped_body<false, NW>(trow, sum, slab, all_srow, exp_units, xq, xd, xtot, xs, y,
                                     rows, cols, e, tile, hi, lo, b, cnt, g, grp_pairs);
+    }
+}
+
+// The gate_up GEMM and the swiglu/hadamard/quant epilogue in one launch, gated on the whole grid
+// fitting resident. Every tile block of a group writes its 16-row slice of `y` for each pair and
+// bumps that pair's arrival counter; once a block has finished all its groups it takes one pair
+// (block id = pair id), waits for the pair's counter to reach the tile count, runs the swiglu and
+// clears the counter. No block waits on an undispatched peer, so the residency gate keeps the
+// spin safe, and a group's pairs run in parallel rather than back to back in one block. Counters
+// sit one per 128 B so a group's pair counters never share a cache line.
+constexpr int MOE_PAIR_DONE_STRIDE = 32;
+
+__global__ void k_fitq_moe_grouped_gu_swiglu(
+    const uint32_t * __restrict__ all_streams,
+    const int64_t * __restrict__ exp_word_off,
+    const uint8_t * __restrict__ exp_is_t6,
+    const _Float16 * __restrict__ all_srow,
+    const float * __restrict__ exp_units,
+    int rows, int cols,
+    const int32_t * __restrict__ n_groups,
+    const int32_t * __restrict__ grp_exp,
+    const int32_t * __restrict__ grp_cnt,
+    const int32_t * __restrict__ grp_pairs,
+    const int32_t * __restrict__ grp_toks,
+    const int8_t * __restrict__ xq_in, const float * __restrict__ xd_in,
+    const float * __restrict__ xtot_in, int xs, float * __restrict__ y,
+    const uint32_t * __restrict__ gu_out_signs, const uint32_t * __restrict__ down_in_signs,
+    const int32_t * __restrict__ exp_ids, int n_pairs,
+    int8_t * __restrict__ xq_out, float * __restrict__ xd_out, float * __restrict__ xtot_out,
+    int inter_local, int down_rot_in, uint32_t * __restrict__ pair_done, int spin_limit,
+    int * err, int grid_rows) {
+    if ((int) blockIdx.y >= grid_rows) return;
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int hi = lane >> 4, lo = lane & 15;
+    const int tile = blockIdx.x;
+    const int nt_c = cols >> 4;
+    const int n_tiles = rows >> 4;
+    const int ng = *n_groups;
+    extern __shared__ float smem[];
+    float (* sum)[2][16][8] = (float (*)[2][16][8]) smem;
+    uint32_t * slab = (uint32_t *) (smem + 4 * 2 * 16 * 8);
+    for (int g = blockIdx.y; g < ng; g += grid_rows) {
+        const int e = grp_exp[g];
+        const int cnt = grp_cnt[g];
+        const int b = (lo < cnt) ? grp_toks[g * 16 + lo] : 0;
+        const uint32_t * trow = all_streams + exp_word_off[e] + (int64_t) tile * nt_c * (exp_is_t6[e] ? 48 : 32);
+        if (exp_is_t6[e]) {
+            moe_grouped_body<true, 4>(trow, sum, slab, all_srow, exp_units, xq_in, xd_in, xtot_in,
+                                      xs, y, rows, cols, e, tile, hi, lo, b, cnt, g, grp_pairs);
+        } else {
+            moe_grouped_body<false, 4>(trow, sum, slab, all_srow, exp_units, xq_in, xd_in, xtot_in,
+                                       xs, y, rows, cols, e, tile, hi, lo, b, cnt, g, grp_pairs);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            __threadfence();
+            for (int j = 0; j < cnt; j++) {
+                const int p = grp_pairs[g * 16 + j];
+                atomicAdd(&pair_done[p * MOE_PAIR_DONE_STRIDE], 1u);
+            }
+        }
+    }
+    const int total = grid_rows * n_tiles;
+    for (int p = (int) blockIdx.y * n_tiles + tile; p < n_pairs; p += total) {
+        const int e = exp_ids[p];
+        if (e < 0) continue;
+        if (tid == 0) {
+            int spins = 0;
+            for (;;) {
+                const uint32_t got = __hip_atomic_load(&pair_done[p * MOE_PAIR_DONE_STRIDE],
+                                                       __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+                if ((int32_t) (got - (uint32_t) n_tiles) >= 0) break;
+                if (++spins >= spin_limit) { atomicExch(err, 1); break; }
+                __builtin_amdgcn_s_sleep(1);
+            }
+        }
+        __syncthreads();
+        moe_swiglu_had_quant_body(y, gu_out_signs, down_in_signs, e, p, xq_out, xd_out, xtot_out,
+                                  xs, inter_local, down_rot_in, smem, smem + 2 * inter_local);
+        if (tid == 0) pair_done[p * MOE_PAIR_DONE_STRIDE] = 0u;
     }
 }
 
@@ -7087,6 +7181,52 @@ void fk_moe_swiglu_had_quant(hipStream_t s, const float * gu_y, const uint32_t *
                              int inter_local, int down_rot_in) {
     hipLaunchKernelGGL(k_fitq_moe_swiglu_had_quant, dim3((uint32_t) n_pairs), dim3(128), 0, s,
                        gu_y, gu_out_signs, down_in_signs, exp_ids, xq, xd, xtot, xs, inter_local, down_rot_in);
+}
+
+// One launch for the gate_up grouped GEMM and the swiglu epilogue when the whole persistent grid
+// can be resident, otherwise the same two launches with the same output buffers.
+void fk_moe_grouped_gu_swiglu(hipStream_t s, const uint32_t * all_streams, const int64_t * exp_word_off,
+                              const uint8_t * exp_is_t6, const void * all_srow, const float * exp_units,
+                              int rows, int cols, int max_groups,
+                              const int32_t * n_groups, const int32_t * grp_exp, const int32_t * grp_cnt,
+                              const int32_t * grp_pairs, const int32_t * grp_toks,
+                              const int8_t * xq_in, const float * xd_in, const float * xtot_in, int xs,
+                              float * y, const uint32_t * gu_out_signs, const uint32_t * down_in_signs,
+                              const int32_t * exp_ids, int n_pairs,
+                              int8_t * xq_out, float * xd_out, float * xtot_out, int inter_local,
+                              int down_rot_in, uint32_t * pair_done, int spin_limit, int * err) {
+    const size_t gemm_bytes = (4 * 2 * 16 * 8 + 4 * 2 * 48) * sizeof(float);
+    const size_t swiglu_bytes = (size_t) (2 * inter_local + 4) * sizeof(float);
+    const size_t smem = gemm_bytes > swiglu_bytes ? gemm_bytes : swiglu_bytes;
+    const int n_tiles = rows / 16;
+    static int capacity[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 8) dev = 0;
+    if (capacity[dev] < 0) {
+        int per_sm = 0, nsm = 0;
+        hipDeviceGetAttribute(&nsm, hipDeviceAttributeMultiprocessorCount, dev);
+        const hipError_t occ = hipOccupancyMaxActiveBlocksPerMultiprocessor(
+            &per_sm, k_fitq_moe_grouped_gu_swiglu, 128, smem);
+        capacity[dev] = (occ == hipSuccess) ? per_sm * nsm : 0;
+    }
+    const int grid_rows = rows % 16 == 0 ? capacity[dev] / n_tiles : 0;
+    if (grid_rows >= 4) {
+        // A grid that exactly fills the machine runs ~65% slower than one with a spare row of
+        // no-ops (measured on gfx1201 across kernels), so the extra row is always launched.
+        const dim3 grid((uint32_t) n_tiles, (uint32_t) (grid_rows + 1));
+        hipLaunchKernelGGL(k_fitq_moe_grouped_gu_swiglu, grid, dim3(128), smem, s,
+                           all_streams, exp_word_off, exp_is_t6, (const _Float16 *) all_srow,
+                           exp_units, rows, cols, n_groups, grp_exp, grp_cnt, grp_pairs, grp_toks,
+                           xq_in, xd_in, xtot_in, xs, y, gu_out_signs, down_in_signs,
+                           exp_ids, n_pairs, xq_out, xd_out, xtot_out, inter_local, down_rot_in,
+                           pair_done, spin_limit, err, grid_rows);
+        return;
+    }
+    fk_moe_grouped(s, all_streams, exp_word_off, exp_is_t6, all_srow, exp_units, rows, cols,
+                   max_groups, n_groups, grp_exp, grp_cnt, grp_pairs, grp_toks, xq_in, xd_in,
+                   xtot_in, xs, y);
+    fk_moe_swiglu_had_quant(s, y, gu_out_signs, down_in_signs, exp_ids, xq_out, xd_out, xtot_out,
+                            xs, n_pairs, inter_local, down_rot_in);
 }
 
 void fk_moe_down_unrot_reduce(hipStream_t s, const float * down_y, const uint32_t * down_out_signs,

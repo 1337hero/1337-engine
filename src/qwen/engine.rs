@@ -25,6 +25,9 @@ pub(crate) const VERIFY_MAX_BATCH: usize = 16;
 /// Per-tile wait counters of the fused HC norm+quant+`w_down` launch are indexed
 /// `token * HC_DOWN_MAX_TILES + tile`; must match `HC_DOWN_MAX_TILES` in `kernels/fitq.cpp`.
 pub(crate) const HC_DOWN_MAX_TILES: usize = 64;
+/// Batch ceiling of the fused gate_up + swiglu launch. Only the routed grouped path runs it, so
+/// its quantized-activation output buffer is sized for this many rows of pairs.
+pub(crate) const MOE_FUSE_MAX_BATCH: usize = 8;
 const SAMPLE_PARTS: usize = 64;
 pub(super) const SAMPLE_K_MAX: usize = 256;
 pub(super) const SAMPLE_ROWS_MAX: usize = VERIFY_MAX_BATCH;
@@ -127,6 +130,14 @@ pub(super) struct RankState {
 	pub(super) moe_grp_cnt: DevBuf<i32>,
 	pub(super) moe_grp_pairs: DevBuf<i32>,
 	pub(super) moe_grp_toks: DevBuf<i32>,
+	/// Arrival counters of the fused gate_up + swiglu launch: one per pair, strided by 32 `u32`
+	/// (must match `MOE_PAIR_DONE_STRIDE` in `kernels/fitq.cpp`), cleared by the pair's own
+	/// epilogue block; and the epilogue's quantized activations, which must not alias the gate_up's
+	/// input rows while other blocks still read them.
+	pub(super) moe_pair_done: DevBuf<u32>,
+	pub(super) moe_sw_xq: DevBuf<i8>,
+	pub(super) moe_sw_xd: DevBuf<f32>,
+	pub(super) moe_sw_xtot: DevBuf<f32>,
 	pub(super) moe_gu_y: DevBuf<f32>,
 	pub(super) moe_dn_y: DevBuf<f32>,
 	pub(super) sh_act: DevBuf<f32>,
@@ -409,6 +420,13 @@ impl QwenEngine {
 				moe_grp_cnt: DevBuf::new(if n_experts > 0 { xs } else { 0 }),
 				moe_grp_pairs: DevBuf::new(if n_experts > 0 { xs * 16 } else { 0 }),
 				moe_grp_toks: DevBuf::new(if n_experts > 0 { xs * 16 } else { 0 }),
+				moe_pair_done: DevBuf::zeroed(
+					if n_experts > 0 { MOE_FUSE_MAX_BATCH * top_k.max(1) * 32 } else { 0 },
+					s,
+				),
+				moe_sw_xq: DevBuf::new(if n_experts > 0 { moe_inter_local.div_ceil(32) * xs * 32 } else { 0 }),
+				moe_sw_xd: DevBuf::new(if n_experts > 0 { moe_inter_local.div_ceil(32) * xs } else { 0 }),
+				moe_sw_xtot: DevBuf::new(if n_experts > 0 { xs } else { 0 }),
 				moe_gu_y: DevBuf::new(xs * 2 * moe_inter_local),
 				moe_dn_y: DevBuf::new(if n_experts > 0 { xs * hidden } else { 0 }),
 				sh_act: DevBuf::new(MAX_BATCH * shared_inter),
@@ -568,6 +586,7 @@ impl QwenEngine {
 			r.hc_down_ready.zero(r.s);
 			r.hc_down_produced.zero(r.s);
 			r.hc_down_consumed.zero(r.s);
+			r.moe_pair_done.zero(r.s);
 			r.p2p.bf16_arrival.zero(r.s);
 			r.p2p.bf16_row_hash.zero(r.s);
 			r.err.zero(r.s);
@@ -605,6 +624,7 @@ impl QwenEngine {
 			r.hc_down_ready.zero(r.s);
 			r.hc_down_produced.zero(r.s);
 			r.hc_down_consumed.zero(r.s);
+			r.moe_pair_done.zero(r.s);
 			r.p2p.bf16_arrival.zero(r.s);
 			r.p2p.bf16_row_hash.zero(r.s);
 			r.err.zero(r.s);
