@@ -557,6 +557,14 @@ fn unpinned_kernels_match_cpu_reference() {
 				eps,
 				0,
 				0,
+				ptr::null(),
+				ptr::null_mut(),
+				ptr::null_mut(),
+				ptr::null_mut(),
+				0,
+				ptr::null_mut(),
+				P2P_DEFAULT_SPIN,
+				ptr::null_mut(),
 			);
 			fk_gdn_step(
 				s,
@@ -580,6 +588,14 @@ fn unpinned_kernels_match_cpu_reference() {
 				eps,
 				0,
 				1,
+				ptr::null(),
+				ptr::null_mut(),
+				ptr::null_mut(),
+				ptr::null_mut(),
+				0,
+				ptr::null_mut(),
+				P2P_DEFAULT_SPIN,
+				ptr::null_mut(),
 			);
 		}
 		let mut o_sig = vec![0.0f32; hv * 128];
@@ -952,6 +968,14 @@ fn gpu_gdn_chunked_matches_sequential_exact() {
 						eps,
 						1,
 						gate_is_silu,
+						std::ptr::null(),
+						std::ptr::null_mut(),
+						std::ptr::null_mut(),
+						std::ptr::null_mut(),
+						0,
+						std::ptr::null_mut(),
+						P2P_DEFAULT_SPIN,
+						std::ptr::null_mut(),
 					);
 				}
 				// Candidate: single chunked parallel call (B >= 16).
@@ -977,6 +1001,14 @@ fn gpu_gdn_chunked_matches_sequential_exact() {
 					eps,
 					1,
 					gate_is_silu,
+					std::ptr::null(),
+					std::ptr::null_mut(),
+					std::ptr::null_mut(),
+					std::ptr::null_mut(),
+					0,
+					std::ptr::null_mut(),
+					P2P_DEFAULT_SPIN,
+					std::ptr::null_mut(),
 				);
 			}
 
@@ -1222,6 +1254,14 @@ fn gpu_gdn_wy_wmma_matches_sequential() {
 						eps,
 						1,
 						gate_is_silu,
+						std::ptr::null(),
+						std::ptr::null_mut(),
+						std::ptr::null_mut(),
+						std::ptr::null_mut(),
+						0,
+						std::ptr::null_mut(),
+						P2P_DEFAULT_SPIN,
+						std::ptr::null_mut(),
 					);
 				}
 				fk_gdn_wy_prefill(

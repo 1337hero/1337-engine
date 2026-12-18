@@ -327,6 +327,77 @@ static __device__ __forceinline__ void had_quant_2048_body16w(
     __syncthreads();
 }
 
+// The K=2048 rotated quant of `k_fitq_had_quant_2048` for a 1024-thread block (32 warps), same
+// radix-32 stages and `wtot` order, so it is bit-identical to that kernel.
+static __device__ __forceinline__ void had_quant_2048_body32w(
+    const float * __restrict__ xrow, const uint32_t * __restrict__ sign_bits,
+    int8_t * __restrict__ xq, float * __restrict__ xd, float * __restrict__ xtot, int xs, int b,
+    float * __restrict__ sh, float * __restrict__ wtot) {
+    const int t = threadIdx.x, wid = t >> 5, lane = t & 31;
+    const float sc = 0.02209708691207961f;
+    #pragma unroll
+    for (int bi = 0; bi < 2; bi++) {
+        const int blk = wid * 2 + bi;
+        const int a = blk >> 5;
+        const int b_i = blk & 31;
+        const int lidx = blk * 32 + lane;
+        float v = xrow[lidx] * sc;
+        if (sign_bits && ((sign_bits[lidx >> 5] >> (lidx & 31)) & 1u)) v = -v;
+        #pragma unroll
+        for (int m = 1; m <= 16; m <<= 1) {
+            const float p = __shfl_xor(v, m, 32);
+            v = (lane & m) ? (p - v) : (v + p);
+        }
+        sh[a * 1024 + b_i * 32 + (lane ^ b_i)] = v;
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int pi = 0; pi < 2; pi++) {
+        const int pair = wid * 2 + pi;
+        const int a = pair >> 5;
+        const int c = pair & 31;
+        const int sidx = a * 1024 + lane * 32 + (c ^ lane);
+        float v = sh[sidx];
+        #pragma unroll
+        for (int m = 1; m <= 16; m <<= 1) {
+            const float p = __shfl_xor(v, m, 32);
+            v = (lane & m) ? (p - v) : (v + p);
+        }
+        sh[sidx] = v;
+    }
+    __syncthreads();
+    float local_sum = 0.0f;
+    const int bi = wid;
+    const int col = lane ^ bi;
+    const float x0 = sh[bi * 32 + col];
+    const float x1 = sh[1024 + bi * 32 + col];
+    const float vs[2] = { x0 + x1, x0 - x1 };
+    #pragma unroll
+    for (int a = 0; a < 2; a++) {
+        const float val = vs[a];
+        const float amax = fmax_wave(fabsf(val));
+        const float d = amax * (1.0f / 127.0f);
+        const int qi = __float2int_rn(d > 0.0f ? val / d : 0.0f);
+        const int8_t qs = (int8_t) (qi < -127 ? -127 : (qi > 127 ? 127 : qi));
+        const int blk = a * 32 + bi;
+        const int64_t cell = (int64_t) blk * xs + b;
+        xq[cell * 32 + lane] = qs;
+        const float qsum = fsum_wave((float) qs);
+        if (lane == 0) {
+            xd[cell] = d;
+            local_sum += d * qsum;
+        }
+    }
+    if (lane == 0) wtot[bi] = local_sum;
+    __syncthreads();
+    if (t == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < 32; w++) tot += wtot[w];
+        if (xtot) xtot[b] = tot;
+    }
+    __syncthreads();
+}
+
 static __device__ __forceinline__ float wave_had128_quant_store(
     float x0, float x1, float x2, float x3,
     const uint32_t * __restrict__ sign_bits, int base, int b, int xs,
@@ -2020,6 +2091,64 @@ __global__ void k_fitq_gdn_norm_gate(float * __restrict__ out, const float * __r
         const float gv = gate_is_silu ? silu_f(zv) : sigmoid_f(zv);
         row[j] = (o[s] * inv * bf16_to_f32(norm_w[j])) * gv;
     }
+}
+
+// The same norm+gate with the out_proj's rotated quant as an epilogue: block h == 0 of each token
+// waits for the row's `hv` blocks, then runs the quant for that token (1024 threads, 32 warps).
+// Only the h == 0 blocks wait, and they wait on blocks that never wait, so the grid does not have
+// to be resident for progress.
+__global__ void k_fitq_gdn_norm_gate_quant(float * __restrict__ out, const float * __restrict__ z,
+                                           const uint16_t * __restrict__ norm_w, int hv, int z_stride,
+                                           float eps, int gate_is_silu, int B,
+                                           const uint32_t * __restrict__ q_sign,
+                                           int8_t * __restrict__ q_xq, float * __restrict__ q_xd,
+                                           float * __restrict__ q_xtot, int q_xs,
+                                           uint32_t * __restrict__ q_done, int spin_limit, int * err) {
+    if ((int) blockIdx.y >= B) return;
+    const int h = blockIdx.x, b = blockIdx.y;
+    const int t = threadIdx.x;
+    if (t < 32) {
+        const int lane = t;
+        float * row = out + ((int64_t) b * hv + h) * 128;
+        const float * zrow = z + (int64_t) b * z_stride + h * 128;
+        float o[4];
+        float osq = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < 4; s++) {
+            const int j = lane + s * 32;
+            o[s] = row[j];
+            osq += o[s] * o[s];
+        }
+        const float inv = rsqrtf(fsum_wave(osq) * (1.0f / 128.0f) + eps);
+        #pragma unroll
+        for (int s = 0; s < 4; s++) {
+            const int j = lane + s * 32;
+            const float zv = zrow[j];
+            const float gv = gate_is_silu ? silu_f(zv) : sigmoid_f(zv);
+            row[j] = (o[s] * inv * bf16_to_f32(norm_w[j])) * gv;
+        }
+    }
+    __syncthreads();
+    if (t == 0) {
+        __threadfence();
+        atomicAdd(&q_done[b * MOE_PAIR_DONE_STRIDE], 1u);
+    }
+    if (h != 0) return;
+    __shared__ float qsh[2048];
+    __shared__ float qwtot[32];
+    if (t == 0) {
+        int spins = 0;
+        for (;;) {
+            const uint32_t got = __hip_atomic_load(&q_done[b * MOE_PAIR_DONE_STRIDE],
+                                                   __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+            if ((int32_t) (got - (uint32_t) hv) >= 0) break;
+            if (++spins >= spin_limit) { atomicExch(err, 1); break; }
+            __builtin_amdgcn_s_sleep(1);
+        }
+    }
+    __syncthreads();
+    had_quant_2048_body32w(out + (int64_t) b * 2048, q_sign, q_xq, q_xd, q_xtot, q_xs, b, qsh, qwtot);
+    if (t == 0) q_done[b * MOE_PAIR_DONE_STRIDE] = 0u;
 }
 
 __global__ void k_fitq_commit_conv_ring(float * __restrict__ ring, const float * __restrict__ src,
@@ -7243,16 +7372,28 @@ void fk_gdn_wy_prefill(hipStream_t s, void * state, const float * qkv, const flo
                        out, z, norm_w, hv, z_stride, eps, gate_is_silu);
 }
 
-void fk_gdn_step(hipStream_t s, void * state, float * verify_k, float * verify_v, float * verify_db,
-                 const float * qkv, const float * z,
-                 const float * a_in, const float * b_in, const uint16_t * a_log, const uint16_t * dt_bias,
-                 const uint16_t * norm_w, float * out, int hk, int hv, int z_stride, int ab_stride,
-                 int B, float eps, int commit, int gate_is_silu) {
+// Returns 1 when the out_proj's rotated quant rode the norm/gate launch's epilogue, 0 otherwise.
+int fk_gdn_step(hipStream_t s, void * state, float * verify_k, float * verify_v, float * verify_db,
+                const float * qkv, const float * z,
+                const float * a_in, const float * b_in, const uint16_t * a_log, const uint16_t * dt_bias,
+                const uint16_t * norm_w, float * out, int hk, int hv, int z_stride, int ab_stride,
+                int B, float eps, int commit, int gate_is_silu,
+                const uint32_t * q_sign, int8_t * q_xq, float * q_xd, float * q_xtot, int q_xs,
+                uint32_t * q_done, int spin_limit, int * err) {
     hipLaunchKernelGGL(k_fitq_gdn_col4, dim3((uint32_t) hv, 4), dim3(128), 0, s,
                        (_Float16 *) state, verify_k, verify_v, verify_db, qkv, a_in, b_in,
                        a_log, dt_bias, out, hk, hv, ab_stride, B, eps, commit);
+    const bool fuse_q = q_xq != nullptr && hv == 16 && B >= 2 && B <= 16;
+    if (fuse_q) {
+        // One spare row: a grid that exactly fills the machine runs ~65% slower on gfx1201.
+        hipLaunchKernelGGL(k_fitq_gdn_norm_gate_quant, dim3((uint32_t) hv, (uint32_t) (B + 1)),
+                           dim3(1024), 0, s, out, z, norm_w, hv, z_stride, eps, gate_is_silu, B,
+                           q_sign, q_xq, q_xd, q_xtot, q_xs, q_done, spin_limit, err);
+        return 1;
+    }
     hipLaunchKernelGGL(k_fitq_gdn_norm_gate, dim3((uint32_t) hv, (uint32_t) B), dim3(32), 0, s,
                        out, z, norm_w, hv, z_stride, eps, gate_is_silu);
+    return 0;
 }
 
 void fk_commit_verify(hipStream_t s, void * gdn_states, float * gdn_conv_states,

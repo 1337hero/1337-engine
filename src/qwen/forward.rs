@@ -182,6 +182,7 @@ impl QwenEngine {
 			}
 		}
 
+		let mut out_quant_done = false;
 		match &lw.attn {
 			AttnWeights::Gdn(gdn) => {
 				let conv_dim = (2 * gdn.hk_local + gdn.hv_local) * gdn_d;
@@ -259,7 +260,12 @@ impl QwenEngine {
 								r.verify_gdn_db.ptr().add(gdn_idx * VERIFY_MAX_BATCH * 2 * gdn.hv_local),
 							)
 						};
-						hip::fk_gdn_step(
+						let qx = Self::next_quant_for(&gdn.out_proj, b);
+						let (q_sign, q_xq, q_xd, q_xs) = match &qx {
+							Some(nq) => (nq.sign_in, r.xq.ptr(), r.xd.ptr(), nq.xs),
+							None => (std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), 0),
+						};
+						out_quant_done = hip::fk_gdn_step(
 							r.s,
 							gdn_state,
 							vk_ptr,
@@ -281,7 +287,15 @@ impl QwenEngine {
 							eps,
 							i32::from(commit),
 							gate_is_silu,
-						);
+							q_sign,
+							q_xq,
+							q_xd,
+							std::ptr::null_mut(),
+							q_xs,
+							r.quant_done.ptr(),
+							hip::P2P_DEFAULT_SPIN,
+							r.err.ptr(),
+						) != 0;
 					}
 				}
 
@@ -292,6 +306,7 @@ impl QwenEngine {
 					r.own_out.ptr(),
 					b,
 					push_bf16,
+					!out_quant_done,
 				) {
 					if defer_push {
 						return Some(super::engine::PushSide { out_signs, do_had_out128: true });
@@ -453,6 +468,7 @@ impl QwenEngine {
 					r.own_out.ptr(),
 					b,
 					push_bf16,
+					true,
 				) {
 					if defer_push {
 						return Some(super::engine::PushSide { out_signs, do_had_out128: true });
@@ -767,6 +783,7 @@ impl QwenEngine {
 					r.own_out.ptr(),
 					b,
 					push_bf16,
+					true,
 				) {
 					self.push_residual_bf16_rank(rank_idx, b, out_signs, true);
 				} else if push_bf16 {
