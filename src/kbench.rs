@@ -566,7 +566,7 @@ fn verify_all(s: hip::Stream, only: Option<&str>) -> Result<(), String> {
 		}
 	}
 	if wanted(only, "sdot4") {
-		for b in [1usize, 16] {
+		for b in [1usize, 8, 16] {
 			report_check(&format!("plain8_sdot4_b{b}"), verify_plain8_sdot4(s, b)?)?;
 		}
 	}
@@ -1986,7 +1986,13 @@ fn bench_all(
 			"hc_up" => {
 				(bench_hc_up_combine(s, 16, iters, trials)?, bench_hc_up_combine(s, 1, iters, trials)?)
 			}
-			"sdot4" => (bench_plain8_sdot4(s, 16, iters, trials)?, bench_plain8_sdot4(s, 1, iters, trials)?),
+			"sdot4" => {
+				// The B=8 verify batch is what the engine actually runs; reported beside the
+				// ledger arms so a geometry tuned for decode stays visible.
+				let b8 = bench_plain8_sdot4(s, 8, iters, trials)?;
+				println!("METRIC sdot4_b8_us={b8:.2}");
+				(bench_plain8_sdot4(s, 16, iters, trials)?, bench_plain8_sdot4(s, 1, iters, trials)?)
+			}
 			"hadq" => {
 				(bench_had_quant_2048(s, 16, iters, trials)?, bench_had_quant_2048(s, 1, iters, trials)?)
 			}

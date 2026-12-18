@@ -3317,6 +3317,63 @@ __global__ void k_fitq_plain8_sdot4(const uint8_t * __restrict__ u8_w, const _Fl
     }
 }
 
+template <int ROWS, int TOKENS, int PREFETCH>
+__global__ void k_fitq_plain8_sdot4_rowtile(const uint8_t * __restrict__ u8_w,
+                                            const _Float16 * __restrict__ s_row,
+                                            const int8_t * __restrict__ xq, const float * __restrict__ xd,
+                                            int xs, float * __restrict__ y, int M, int K, int B, int y_stride) {
+    const int lane = threadIdx.x & 31;
+    const int b = blockIdx.y * TOKENS + (threadIdx.x >> 5);
+    if (b >= B) return;
+
+    const int m0 = blockIdx.x * ROWS;
+    const uint4 * wv = (const uint4 *) (u8_w + (int64_t) m0 * K);
+    const int nvec = K >> 4;
+    float acc[ROWS];
+    #pragma unroll
+    for (int r = 0; r < ROWS; r++) acc[r] = 0.0f;
+
+    for (int iv = lane; iv < nvec; iv += 32 * PREFETCH) {
+        int jv[PREFETCH];
+        uint4 xv[PREFETCH];
+        float d[PREFETCH];
+        #pragma unroll
+        for (int u = 0; u < PREFETCH; u++) {
+            jv[u] = iv + 32 * u;
+            const int64_t cell = (int64_t) (jv[u] >> 1) * xs + b;
+            xv[u] = *(const uint4 *) (xq + cell * 32 + ((jv[u] & 1) << 4));
+            d[u] = xd[cell];
+        }
+        uint4 wq[ROWS][PREFETCH];
+        #pragma unroll
+        for (int r = 0; r < ROWS; r++) {
+            #pragma unroll
+            for (int u = 0; u < PREFETCH; u++) wq[r][u] = wv[(int64_t) r * nvec + jv[u]];
+        }
+        #pragma unroll
+        for (int r = 0; r < ROWS; r++) {
+            #pragma unroll
+            for (int u = 0; u < PREFETCH; u++) {
+                const int x0 = (int) xv[u].x, x1 = (int) xv[u].y, x2 = (int) xv[u].z, x3 = (int) xv[u].w;
+                int s = 0;
+                s = sdot4_i8((int) (wq[r][u].x ^ 0x80808080u), x0, s);
+                s = sdot4_i8((int) (wq[r][u].y ^ 0x80808080u), x1, s);
+                s = sdot4_i8((int) (wq[r][u].z ^ 0x80808080u), x2, s);
+                s = sdot4_i8((int) (wq[r][u].w ^ 0x80808080u), x3, s);
+                {
+                    #pragma clang fp contract(off)
+                    acc[r] = acc[r] + (float) s * d[u];
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < ROWS; r++) {
+        const float sum = fsum_wave(acc[r]);
+        if (lane == 0) y[(int64_t) b * y_stride + m0 + r] = sum * (float) s_row[m0 + r];
+    }
+}
+
 __global__ void k_fitq_hc_norm_quant_inject_gen(const float * __restrict__ x,
                                                 const uint16_t * __restrict__ hc_norm_w,
                                                 const uint16_t * __restrict__ w_inject,
@@ -6958,11 +7015,25 @@ void fk_p2p_recv_bf16(hipStream_t s, const float * own_in, float * hidden, const
     }
 }
 
+// HC w_down is a weight-streaming GEMV (256 x 8192 uint8 per call): ROWS weight rows per
+// warp and one token per warp keep enough waves resident to stream it, and PREFETCH weight
+// vectors hide the load latency. Measured 5.6 us against 12.4 us at the B=8 verify shape;
+// past 8 tokens the token-loop mapping below is faster (14.0 against 32.7 us at B=16).
+constexpr int SDOT4_ROWS = 2;
+constexpr int SDOT4_TOKENS = 4;
+constexpr int SDOT4_PREFETCH = 2;
+
 void fk_plain8_sdot4(hipStream_t s, const uint8_t * u8_w, const void * s_row,
                      const int8_t * xq, const float * xd, int xs,
                      float * y, int M, int K, int B, int y_stride) {
     if (B == 1) {
         hipLaunchKernelGGL((k_fitq_plain8_sdot4<1, 4>), dim3((uint32_t) M, 1), dim3(128), 0, s,
+                           u8_w, (const _Float16 *) s_row, xq, xd, xs, y, M, K, B, y_stride);
+    } else if (B <= 8 && M % SDOT4_ROWS == 0 && K % (16 * 32 * SDOT4_PREFETCH) == 0) {
+        hipLaunchKernelGGL((k_fitq_plain8_sdot4_rowtile<SDOT4_ROWS, SDOT4_TOKENS, SDOT4_PREFETCH>),
+                           dim3((uint32_t) (M / SDOT4_ROWS),
+                                (uint32_t) ((B + SDOT4_TOKENS - 1) / SDOT4_TOKENS)),
+                           dim3(32 * SDOT4_TOKENS), 0, s,
                            u8_w, (const _Float16 *) s_row, xq, xd, xs, y, M, K, B, y_stride);
     } else if (B <= 16) {
         hipLaunchKernelGGL((k_fitq_plain8_sdot4<4, 1>),
