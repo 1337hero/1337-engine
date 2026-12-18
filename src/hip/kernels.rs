@@ -53,6 +53,20 @@ unsafe extern "C" {
 		n_groups: *const i32, grp_exp: *const i32, grp_cnt: *const i32, grp_pairs: *const i32,
 		grp_toks: *const i32, xq: *const i8, xd: *const f32, xtot: *const f32, xs: i32, y: *mut f32,
 	);
+	/// One launch for the gate_up `moe_grouped` GEMM and the `moe_swiglu_had_quant` epilogue when
+	/// the whole persistent grid fits resident, otherwise the same two launches. The epilogue's
+	/// quantized activations land in `xq_out`/`xd_out`/`xtot_out` on both paths; `pair_done` holds
+	/// one arrival counter per pair (strided by 32 `u32`) and is cleared by the kernel itself.
+	#[allow(clippy::too_many_arguments)]
+	pub fn fk_moe_grouped_gu_swiglu(
+		s: Stream, all_streams: *const u32, exp_word_off: *const i64, exp_is_t6: *const u8,
+		all_srow: *const u16, exp_units: *const f32, rows: i32, cols: i32, max_groups: i32,
+		n_groups: *const i32, grp_exp: *const i32, grp_cnt: *const i32, grp_pairs: *const i32,
+		grp_toks: *const i32, xq_in: *const i8, xd_in: *const f32, xtot_in: *const f32, xs: i32,
+		y: *mut f32, gu_out_signs: *const u32, down_in_signs: *const u32, exp_ids: *const i32,
+		n_pairs: i32, xq_out: *mut i8, xd_out: *mut f32, xtot_out: *mut f32, inter_local: i32,
+		down_rot_in: i32, pair_done: *mut u32, spin_limit: i32, err: *mut i32,
+	);
 	pub fn fk_embed_int8row(
 		s: Stream, u8_w: *const u8, scale: *const u16, tokens: *const i32, out: *mut f32, d: i32, b: i32,
 		n_streams: i32,
