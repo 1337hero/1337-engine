@@ -4212,19 +4212,19 @@ __global__ void k_fitq_shared_down_add(const uint16_t * __restrict__ w, const fl
 }
 
 template <int BT>
-__global__ void k_fitq_shared_gate_up_plain8_sdot4(
+static __device__ __forceinline__ void shared_gate_up_plain8_sdot4_body(
     const uint8_t * __restrict__ gate_u8, const _Float16 * __restrict__ gate_srow,
     const uint8_t * __restrict__ up_u8, const _Float16 * __restrict__ up_srow,
     const uint16_t * __restrict__ w_gsc, const float * __restrict__ x_raw,
     const int8_t * __restrict__ xq, const float * __restrict__ xd, int xs,
     float * __restrict__ act, float * __restrict__ gsc_out,
-    int sh_local, int K, int B) {
+    int sh_local, int K, int B, int bx, int by) {
     const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int b0 = (int) blockIdx.y * BT;
+    const int b0 = by * BT;
     const int nb = (B - b0) < BT ? (B - b0) : BT;
     const int row_blocks = (sh_local + 3) >> 2;
 
-    if ((int) blockIdx.x == row_blocks) {
+    if (bx == row_blocks) {
 
         for (int t = wid; t < nb; t += 4) {
             float acc = 0.0f;
@@ -4238,7 +4238,7 @@ __global__ void k_fitq_shared_gate_up_plain8_sdot4(
         return;
     }
 
-    const int m = (int) blockIdx.x * 4 + wid;
+    const int m = bx * 4 + wid;
     if (m >= sh_local) return;
     const uint4 * gwv = (const uint4 *) (gate_u8 + (int64_t) m * K);
     const uint4 * uwv = (const uint4 *) (up_u8 + (int64_t) m * K);
@@ -4292,6 +4292,19 @@ __global__ void k_fitq_shared_gate_up_plain8_sdot4(
             if (lane == 0) act[(int64_t) (b0 + t) * sh_local + m] = silu_f(gv) * uv;
         }
     }
+}
+
+template <int BT>
+__global__ void k_fitq_shared_gate_up_plain8_sdot4(
+    const uint8_t * __restrict__ gate_u8, const _Float16 * __restrict__ gate_srow,
+    const uint8_t * __restrict__ up_u8, const _Float16 * __restrict__ up_srow,
+    const uint16_t * __restrict__ w_gsc, const float * __restrict__ x_raw,
+    const int8_t * __restrict__ xq, const float * __restrict__ xd, int xs,
+    float * __restrict__ act, float * __restrict__ gsc_out,
+    int sh_local, int K, int B) {
+    shared_gate_up_plain8_sdot4_body<BT>(gate_u8, gate_srow, up_u8, up_srow, w_gsc, x_raw, xq, xd,
+                                        xs, act, gsc_out, sh_local, K, B, (int) blockIdx.x,
+                                        (int) blockIdx.y);
 }
 
 template <int PUSH_TP>
@@ -5727,6 +5740,10 @@ __global__ void k_fitq_moe_back_half(
     uint32_t * __restrict__ pair_gu_done, const int32_t * __restrict__ pair_grp,
     uint32_t * __restrict__ grp_sw_done, uint32_t * __restrict__ grp_sw_ack,
     uint32_t * __restrict__ pair_dn_done, uint32_t * __restrict__ tok_dn_ack,
+    const uint8_t * __restrict__ sh_gate_u8, const _Float16 * __restrict__ sh_gate_srow,
+    const uint8_t * __restrict__ sh_up_u8, const _Float16 * __restrict__ sh_up_srow,
+    const uint16_t * __restrict__ sh_w_gsc, const float * __restrict__ x_raw,
+    float * __restrict__ sh_act, float * __restrict__ sh_gsc, int sh_local,
     int spin_limit, int * err, int grid_rows) {
     if ((int) blockIdx.y >= grid_rows) return;
     const int tid = threadIdx.x;
@@ -5767,6 +5784,15 @@ __global__ void k_fitq_moe_back_half(
 
     const int total = grid_rows * n_tiles;
     const int bid = (int) blockIdx.y * n_tiles + tile;
+    const int sh_nx = ((sh_local + 3) >> 2) + 1;
+    const int sh_items = sh_local > 0 ? sh_nx * ((b + 3) >> 2) : 0;
+    for (int item = bid; item < sh_items; item += total) {
+        const int bx = item % sh_nx;
+        const int by = item / sh_nx;
+        shared_gate_up_plain8_sdot4_body<4>(sh_gate_u8, sh_gate_srow, sh_up_u8, sh_up_srow,
+                                            sh_w_gsc, x_raw, xq_in, xd_in, xs, sh_act, sh_gsc,
+                                            sh_local, cols, b, bx, by);
+    }
     for (int p = bid; p < n_pairs; p += total) {
         const int e = exp_ids[p];
         if (e < 0) continue;
@@ -7439,6 +7465,12 @@ void fk_moe_down_unrot_reduce(hipStream_t s, const float * down_y, const uint32_
 // launches. `MOE_FUSE_MAX_BATCH` must match `engine.rs`'s choice of counter allocation.
 constexpr int MOE_FUSE_MAX_BATCH = 8;
 
+void fk_shared_gate_up_swiglu_plain8(hipStream_t s, const uint8_t * gate_u8, const void * gate_srow,
+                                     const uint8_t * up_u8, const void * up_srow,
+                                     const uint16_t * w_gsc, const float * x_raw,
+                                     const int8_t * xq, const float * xd, int xs,
+                                     float * act, float * gsc_out, int sh_local, int K, int B);
+
 void fk_moe_back_half(hipStream_t s, const uint32_t * gu_streams, const int64_t * gu_word_off,
                       const uint8_t * gu_is_t6, const void * gu_srow, const float * gu_units,
                       int rows, int cols, int max_groups,
@@ -7454,7 +7486,10 @@ void fk_moe_back_half(hipStream_t s, const uint32_t * gu_streams, const int64_t 
                       const float * exp_weights, float * mlp_out, int hidden, int b, int top_k,
                       uint32_t * pair_gu_done, const int32_t * pair_grp, uint32_t * grp_sw_done,
                       uint32_t * grp_sw_ack, uint32_t * pair_dn_done, uint32_t * tok_dn_ack,
-                      int spin_limit, int * err) {
+                      const uint8_t * sh_gate_u8, const void * sh_gate_srow,
+                      const uint8_t * sh_up_u8, const void * sh_up_srow,
+                      const uint16_t * sh_w_gsc, const float * x_raw, float * sh_act,
+                      float * sh_gsc, int sh_local, int spin_limit, int * err) {
     const int n_tiles = rows / 16;
     const int dn_tiles = (hidden + 63) / 64;
     size_t smem = (4 * 2 * 16 * 8 + 4 * 2 * 48) * sizeof(float);
@@ -7484,7 +7519,10 @@ void fk_moe_back_half(hipStream_t s, const uint32_t * gu_streams, const int64_t 
                            dn_streams, dn_word_off, dn_is_t6, (const _Float16 *) dn_srow, dn_units,
                            dn_y, down_out_signs, exp_weights, mlp_out, hidden, b,
                            pair_gu_done, pair_grp, grp_sw_done, grp_sw_ack, pair_dn_done,
-                           tok_dn_ack, spin_limit, err, grid_rows);
+                           tok_dn_ack, (const uint8_t *) sh_gate_u8,
+                           (const _Float16 *) sh_gate_srow, (const uint8_t *) sh_up_u8,
+                           (const _Float16 *) sh_up_srow, sh_w_gsc, x_raw, sh_act, sh_gsc,
+                           sh_local, spin_limit, err, grid_rows);
         return;
     }
     if (b <= MOE_FUSE_MAX_BATCH) {
@@ -7504,6 +7542,10 @@ void fk_moe_back_half(hipStream_t s, const uint32_t * gu_streams, const int64_t 
                    max_groups, n_groups, grp_exp, grp_cnt, grp_pairs, grp_toks, xq_act, xd_act,
                    xtot_act, xs, dn_y);
     fk_moe_down_unrot_reduce(s, dn_y, down_out_signs, exp_ids, exp_weights, mlp_out, hidden, top_k, b);
+    if (sh_local > 0) {
+        fk_shared_gate_up_swiglu_plain8(s, sh_gate_u8, sh_gate_srow, sh_up_u8, sh_up_srow, sh_w_gsc,
+                                        x_raw, xq_in, xd_in, xs, sh_act, sh_gsc, sh_local, cols, b);
+    }
 }
 
 void fk_shared_swiglu(hipStream_t s, const float * gate, const float * up, float * act, int n) {

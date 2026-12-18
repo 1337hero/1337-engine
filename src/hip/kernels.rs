@@ -68,7 +68,9 @@ unsafe extern "C" {
 		dn_srow: *const u16, dn_units: *const f32, dn_y: *mut f32, down_out_signs: *const u32,
 		exp_weights: *const f32, mlp_out: *mut f32, hidden: i32, b: i32, top_k: i32,
 		pair_gu_done: *mut u32, pair_grp: *const i32, grp_sw_done: *mut u32, grp_sw_ack: *mut u32,
-		pair_dn_done: *mut u32, tok_dn_ack: *mut u32, spin_limit: i32, err: *mut i32,
+		pair_dn_done: *mut u32, tok_dn_ack: *mut u32, sh_gate_u8: *const u8, sh_gate_srow: *const u16,
+		sh_up_u8: *const u8, sh_up_srow: *const u16, sh_w_gsc: *const u16, x_raw: *const f32,
+		sh_act: *mut f32, sh_gsc: *mut f32, sh_local: i32, spin_limit: i32, err: *mut i32,
 	);
 	pub fn fk_embed_int8row(
 		s: Stream, u8_w: *const u8, scale: *const u16, tokens: *const i32, out: *mut f32, d: i32, b: i32,
