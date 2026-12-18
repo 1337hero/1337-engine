@@ -2056,6 +2056,87 @@ __global__ void k_fitq_qsa_attn(const float * __restrict__ q_in, const float * _
     *(float4 *) (out + (int64_t) b * hq * 256 + h * 256 + d0 + 4) = o1;
 }
 
+__global__ void k_fitq_qsa_attn_split4(const float * __restrict__ q_in, const float * __restrict__ qg_in,
+                                       const _Float16 * __restrict__ kc, const _Float16 * __restrict__ vc,
+                                       float * __restrict__ out, int hq, int hkv, int q_head_start,
+                                       int kv_head_start, int kv_group_size,
+                                       const int32_t * __restrict__ pos0_ptr) {
+    const int pos0 = *pos0_ptr;
+    const int h = blockIdx.x, b = blockIdx.y;
+    const int sp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int kh = (q_head_start + h) / kv_group_size - kv_head_start;
+    const int kv_len = pos0 + b + 1;
+    const int d0 = lane * 8;
+    const float4 q0 = *(const float4 *) (q_in + (int64_t) b * hq * 256 + h * 256 + d0);
+    const float4 q1 = *(const float4 *) (q_in + (int64_t) b * hq * 256 + h * 256 + d0 + 4);
+    const float sc = 1.0f / 16.0f;
+    const float qv0 = q0.x * sc, qv1 = q0.y * sc, qv2 = q0.z * sc, qv3 = q0.w * sc;
+    const float qv4 = q1.x * sc, qv5 = q1.y * sc, qv6 = q1.z * sc, qv7 = q1.w * sc;
+
+    float m = -1e30f;
+    float l = 0.0f;
+    float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
+
+    const int64_t kv_stride = (int64_t) hkv * 256;
+    const _Float16 * kbase = kc + (int64_t) kh * 256 + d0;
+    const _Float16 * vbase = vc + (int64_t) kh * 256 + d0;
+    const int begin = (kv_len * sp) >> 2;
+    const int end = (kv_len * (sp + 1)) >> 2;
+
+    for (int s = begin; s < end; s++) {
+        v8h kv, vv;
+        memcpy(&kv, kbase + (int64_t) s * kv_stride, 16);
+        memcpy(&vv, vbase + (int64_t) s * kv_stride, 16);
+        float dot = qv0 * (float) kv[0] + qv1 * (float) kv[1] + qv2 * (float) kv[2] + qv3 * (float) kv[3]
+                  + qv4 * (float) kv[4] + qv5 * (float) kv[5] + qv6 * (float) kv[6] + qv7 * (float) kv[7];
+        const float score = fsum_wave(dot);
+        const float m_new = fmaxf(m, score);
+        const float alpha = expf(m - m_new);
+        const float p = expf(score - m_new);
+        a0 = a0 * alpha + p * (float) vv[0]; a1 = a1 * alpha + p * (float) vv[1];
+        a2 = a2 * alpha + p * (float) vv[2]; a3 = a3 * alpha + p * (float) vv[3];
+        a4 = a4 * alpha + p * (float) vv[4]; a5 = a5 * alpha + p * (float) vv[5];
+        a6 = a6 * alpha + p * (float) vv[6]; a7 = a7 * alpha + p * (float) vv[7];
+        l = l * alpha + p;
+        m = m_new;
+    }
+
+    __shared__ float sm[4][32];
+    __shared__ float sl[4][32];
+    __shared__ float sa[4][32][8];
+    sm[sp][lane] = m;
+    sl[sp][lane] = l;
+    sa[sp][lane][0] = a0; sa[sp][lane][1] = a1; sa[sp][lane][2] = a2; sa[sp][lane][3] = a3;
+    sa[sp][lane][4] = a4; sa[sp][lane][5] = a5; sa[sp][lane][6] = a6; sa[sp][lane][7] = a7;
+    __syncthreads();
+
+    if (sp == 0) {
+        float mg = sm[0][lane];
+        #pragma unroll
+        for (int j = 1; j < 4; j++) mg = fmaxf(mg, sm[j][lane]);
+        float lg = 0.0f;
+        float g0 = 0, g1 = 0, g2 = 0, g3 = 0, g4 = 0, g5 = 0, g6 = 0, g7 = 0;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const float alpha = expf(sm[j][lane] - mg);
+            lg += sl[j][lane] * alpha;
+            g0 += sa[j][lane][0] * alpha; g1 += sa[j][lane][1] * alpha;
+            g2 += sa[j][lane][2] * alpha; g3 += sa[j][lane][3] * alpha;
+            g4 += sa[j][lane][4] * alpha; g5 += sa[j][lane][5] * alpha;
+            g6 += sa[j][lane][6] * alpha; g7 += sa[j][lane][7] * alpha;
+        }
+        const float inv_l = 1.0f / lg;
+        const float4 qg0 = *(const float4 *) (qg_in + (int64_t) b * hq * 512 + h * 512 + 256 + d0);
+        const float4 qg1 = *(const float4 *) (qg_in + (int64_t) b * hq * 512 + h * 512 + 256 + d0 + 4);
+        float4 o0 = { g0 * inv_l * sigmoid_f(qg0.x), g1 * inv_l * sigmoid_f(qg0.y),
+                      g2 * inv_l * sigmoid_f(qg0.z), g3 * inv_l * sigmoid_f(qg0.w) };
+        float4 o1 = { g4 * inv_l * sigmoid_f(qg1.x), g5 * inv_l * sigmoid_f(qg1.y),
+                      g6 * inv_l * sigmoid_f(qg1.z), g7 * inv_l * sigmoid_f(qg1.w) };
+        *(float4 *) (out + (int64_t) b * hq * 256 + h * 256 + d0) = o0;
+        *(float4 *) (out + (int64_t) b * hq * 256 + h * 256 + d0 + 4) = o1;
+    }
+}
+
 __global__ void k_fitq_qsa_attn_flash(const float * __restrict__ q_in, const float * __restrict__ qg_in,
                                       const _Float16 * __restrict__ kc, const _Float16 * __restrict__ vc,
                                       float * __restrict__ out, int hq, int hkv, int q_head_start,
@@ -6923,6 +7004,14 @@ void fk_qsa_attn(hipStream_t s, const float * q_in, const float * qg_in, const v
         return;
     }
     hipLaunchKernelGGL(k_fitq_qsa_attn, dim3((uint32_t) hq, (uint32_t) B), dim3(32), 0, s,
+                       q_in, qg_in, (const _Float16 *) kc, (const _Float16 *) vc, out, hq, hkv,
+                       q_head_start, kv_head_start, kv_group_size, pos0_ptr);
+}
+
+void fk_qsa_attn_split4(hipStream_t s, const float * q_in, const float * qg_in, const void * kc, const void * vc,
+                        float * out, int hq, int hkv, int q_head_start, int kv_head_start, int kv_group_size,
+                        const int32_t * pos0_ptr, int B) {
+    hipLaunchKernelGGL(k_fitq_qsa_attn_split4, dim3((uint32_t) hq, (uint32_t) B), dim3(128), 0, s,
                        q_in, qg_in, (const _Float16 *) kc, (const _Float16 *) vc, out, hq, hkv,
                        q_head_start, kv_head_start, kv_group_size, pos0_ptr);
 }

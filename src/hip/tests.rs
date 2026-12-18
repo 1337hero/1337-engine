@@ -1292,7 +1292,7 @@ fn gpu_gdn_wy_wmma_matches_sequential() {
 
 #[test]
 #[ignore = "requires ROCm GPU"]
-fn gpu_qsa_attn_flash_matches_scalar() {
+fn gpu_qsa_attn_matches_scalar() {
 	set_device(0);
 	let s = stream_create();
 	{
@@ -1333,6 +1333,7 @@ fn gpu_qsa_attn_flash_matches_scalar() {
 		let d_vc = DevBuf::from_slice(&vc, s);
 		let d_pos = DevBuf::<i32>::new(1);
 		let d_out_flash = DevBuf::<f32>::new(b * hq * 256);
+		let d_out_split = DevBuf::<f32>::new(b * hq * 256);
 		let d_out_ref = DevBuf::<f32>::new(b * hq * 256);
 
 		let pos_start = [pos0 as i32];
@@ -1345,6 +1346,21 @@ fn gpu_qsa_attn_flash_matches_scalar() {
 				d_kc.ptr(),
 				d_vc.ptr(),
 				d_out_flash.ptr(),
+				hq as i32,
+				hkv as i32,
+				0,
+				0,
+				kv_group_size as i32,
+				d_pos.ptr(),
+				b as i32,
+			);
+			fk_qsa_attn_split4(
+				s,
+				d_q.ptr(),
+				d_qg.ptr(),
+				d_kc.ptr(),
+				d_vc.ptr(),
+				d_out_split.ptr(),
 				hq as i32,
 				hkv as i32,
 				0,
@@ -1376,15 +1392,20 @@ fn gpu_qsa_attn_flash_matches_scalar() {
 			}
 		}
 		let mut hf = vec![0.0f32; b * hq * 256];
+		let mut hs = vec![0.0f32; b * hq * 256];
 		let mut hr = vec![0.0f32; b * hq * 256];
 		unsafe {
 			d_out_flash.download(&mut hf, s);
+			d_out_split.download(&mut hs, s);
 			d_out_ref.download(&mut hr, s);
 		}
 		sync(s);
 		let max_diff = hf.iter().zip(&hr).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+		let max_diff_split = hs.iter().zip(&hr).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
 		eprintln!("qsa_attn_flash B={b} pos0={pos0}: max_diff={max_diff:.6}");
+		eprintln!("qsa_attn_split4 B={b} pos0={pos0}: max_diff={max_diff_split:.6}");
 		assert!(max_diff < 5e-3, "qsa_attn_flash diverged: max_diff={max_diff}");
+		assert!(max_diff_split < 5e-3, "qsa_attn_split4 diverged: max_diff={max_diff_split}");
 	}
 	// SAFETY: `s` was synced above and all device allocations using it have dropped.
 	unsafe { stream_destroy(s) };
@@ -1434,7 +1455,7 @@ fn gpu_qsa_attn_timing() {
 		let d_pos = DevBuf::<i32>::new(1);
 		let d_out = DevBuf::<f32>::new(max_b * hq * 256);
 
-		let time = |b: usize, pos0: usize, iters: usize| -> f64 {
+		let time = |b: usize, pos0: usize, iters: usize, split4: bool| -> f64 {
 			let p = [pos0 as i32];
 			// SAFETY: `d_pos` is a one-element device buffer; the stream is synced below.
 			unsafe { d_pos.upload(&p, s) };
@@ -1447,21 +1468,39 @@ fn gpu_qsa_attn_timing() {
 				for _ in 0..iters {
 					// SAFETY: all buffers stay live and untouched until the event sync below.
 					unsafe {
-						fk_qsa_attn(
-							s,
-							d_q.ptr(),
-							d_qg.ptr(),
-							d_kc.ptr(),
-							d_vc.ptr(),
-							d_out.ptr(),
-							hq as i32,
-							hkv as i32,
-							0,
-							0,
-							kv_group_size as i32,
-							d_pos.ptr(),
-							b as i32,
-						)
+						if split4 {
+							fk_qsa_attn_split4(
+								s,
+								d_q.ptr(),
+								d_qg.ptr(),
+								d_kc.ptr(),
+								d_vc.ptr(),
+								d_out.ptr(),
+								hq as i32,
+								hkv as i32,
+								0,
+								0,
+								kv_group_size as i32,
+								d_pos.ptr(),
+								b as i32,
+							)
+						} else {
+							fk_qsa_attn(
+								s,
+								d_q.ptr(),
+								d_qg.ptr(),
+								d_kc.ptr(),
+								d_vc.ptr(),
+								d_out.ptr(),
+								hq as i32,
+								hkv as i32,
+								0,
+								0,
+								kv_group_size as i32,
+								d_pos.ptr(),
+								b as i32,
+							)
+						}
 					};
 				}
 				event_record(e1, s);
@@ -1482,11 +1521,11 @@ fn gpu_qsa_attn_timing() {
 			(44, 0, 200),
 			(64, 300, 100),
 		] {
-			let us = time(b, pos0, iters);
+			let us = time(b, pos0, iters, false);
+			let us_split = time(b, pos0, iters, true);
 			let kv_len = pos0 + b + 1;
 			eprintln!(
-				"qsa_attn b={b:>2} pos0={pos0:>4} kv_len={kv_len:>4}: {us:7.2} us/call ({:6.1} ns/pos)",
-				us * 1000.0 / kv_len as f64
+				"qsa_attn b={b:>2} pos0={pos0:>4} kv_len={kv_len:>4}: serial={us:7.2} us split4={us_split:7.2} us/call",
 			);
 		}
 	}
