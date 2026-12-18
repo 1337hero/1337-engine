@@ -85,6 +85,17 @@ unsafe extern "C" {
 		own_out: *const f32, my_scratch: *const u64, my_flags: *const u64, recv_seq: *mut u32,
 		my_rank: i32, tp: i32, b: i32, spin_limit: i32, err: *mut i32,
 	);
+	/// One launch for the HC norm/quant/inject and the `w_down` GEMV when the whole grid fits
+	/// resident, otherwise the same two launches the separate entry points make.
+	#[allow(clippy::too_many_arguments)]
+	pub fn fk_hc_norm_quant_inject_down(
+		s: Stream, x: *mut f32, hc_norm_w: *const u16, w_inject: *const u16, sign_in: *const u32,
+		normed: *mut f32, inj_out: *mut f32, xq: *mut i8, xd: *mut f32, xtot: *mut f32, xs: i32,
+		own_out: *const f32, my_scratch: *const u64, my_flags: *const u64, recv_seq: *mut u32,
+		my_rank: i32, tp: i32, b: i32, spin_limit: i32, err: *mut i32, u8_w: *const u8,
+		s_row: *const u16, y: *mut f32, m: i32, k: i32, y_stride: i32, ready: *mut u32,
+		produced: *mut u32, consumed: *mut u32,
+	);
 	#[allow(clippy::too_many_arguments)]
 	pub fn fk_p2p_push_bf16(
 		s: Stream, own_inout: *mut f32, out_signs: *const u32, do_had_out128: i32, push_seq: *mut u32,

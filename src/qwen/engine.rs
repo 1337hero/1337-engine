@@ -22,6 +22,9 @@ use crate::sched::{Error, RowOut, SampleTopK, ServeBackend, StepMode};
 
 pub(crate) const MAX_BATCH: usize = 512;
 pub(crate) const VERIFY_MAX_BATCH: usize = 16;
+/// Per-tile wait counters of the fused HC norm+quant+`w_down` launch are indexed
+/// `token * HC_DOWN_MAX_TILES + tile`; must match `HC_DOWN_MAX_TILES` in `kernels/fitq.cpp`.
+pub(crate) const HC_DOWN_MAX_TILES: usize = 64;
 const SAMPLE_PARTS: usize = 64;
 pub(super) const SAMPLE_K_MAX: usize = 256;
 pub(super) const SAMPLE_ROWS_MAX: usize = VERIFY_MAX_BATCH;
@@ -81,6 +84,12 @@ pub(super) struct RankState {
 	pub(super) hc_lora: DevBuf<f32>,
 	pub(super) hc_mix_w: DevBuf<f32>,
 	pub(super) hc_inj: DevBuf<f32>,
+	/// Release counters of the fused HC norm+quant+`w_down` launch: `hc_down_ready` publishes one
+	/// token's quantized row, `hc_down_produced` is the producer's own sequence and
+	/// `hc_down_consumed` each tile's own, so a varying batch cannot desynchronise them.
+	pub(super) hc_down_ready: DevBuf<u32>,
+	pub(super) hc_down_produced: DevBuf<u32>,
+	pub(super) hc_down_consumed: DevBuf<u32>,
 	pub(super) mixed: DevBuf<f32>,
 	pub(super) ple_emb: DevBuf<f32>,
 	pub(super) ple_key: DevBuf<f32>,
@@ -336,6 +345,12 @@ impl QwenEngine {
 				hc_lora: DevBuf::new(MAX_BATCH * hc_rank),
 				hc_mix_w: DevBuf::new(if has_hc { MAX_BATCH * hc_dim } else { 0 }),
 				hc_inj: DevBuf::new(if has_hc { MAX_BATCH * 4 } else { 0 }),
+				hc_down_ready: DevBuf::zeroed(if has_hc && tp > 1 { MAX_BATCH } else { 0 }, s),
+				hc_down_produced: DevBuf::zeroed(if has_hc && tp > 1 { MAX_BATCH } else { 0 }, s),
+				hc_down_consumed: DevBuf::zeroed(
+					if has_hc && tp > 1 { MAX_BATCH * HC_DOWN_MAX_TILES } else { 0 },
+					s,
+				),
 				mixed: DevBuf::new(MAX_BATCH * hidden),
 				ple_emb: DevBuf::new(MAX_BATCH * ple_embed),
 				ple_key: DevBuf::new(if has_ple { MAX_BATCH * hc_dim } else { 0 }),
@@ -550,6 +565,9 @@ impl QwenEngine {
 			r.p2p.bf16_flags.zero(r.s);
 			r.p2p.bf16_push_seq.zero(r.s);
 			r.p2p.bf16_recv_seq.zero(r.s);
+			r.hc_down_ready.zero(r.s);
+			r.hc_down_produced.zero(r.s);
+			r.hc_down_consumed.zero(r.s);
 			r.p2p.bf16_arrival.zero(r.s);
 			r.p2p.bf16_row_hash.zero(r.s);
 			r.err.zero(r.s);
@@ -584,6 +602,9 @@ impl QwenEngine {
 			r.p2p.bf16_flags.zero(r.s);
 			r.p2p.bf16_push_seq.zero(r.s);
 			r.p2p.bf16_recv_seq.zero(r.s);
+			r.hc_down_ready.zero(r.s);
+			r.hc_down_produced.zero(r.s);
+			r.hc_down_consumed.zero(r.s);
 			r.p2p.bf16_arrival.zero(r.s);
 			r.p2p.bf16_row_hash.zero(r.s);
 			r.err.zero(r.s);
@@ -1101,32 +1122,67 @@ impl QwenEngine {
 			let down_sout = hc.w_down.out_signs.as_ref().map_or(std::ptr::null(), |b| b.ptr());
 			let up_sin = hc.w_up.sign_in.as_ref().map_or(std::ptr::null(), |b| b.ptr());
 			let up_sout = hc.w_up.out_signs.as_ref().map_or(std::ptr::null(), |b| b.ptr());
+			let hc_p2p_shape = h == 2048 && hc.w_down.rot_in == 8192;
+			let fused_down = p2p_recv.is_some() && hc_p2p_shape && b < 64;
 			if let Some((rank_idx, tp)) = p2p_recv
-				&& h == 2048
-				&& hc.w_down.rot_in == 8192
+				&& hc_p2p_shape
 			{
-				hip::fk_hc_norm_quant_inject_p2p_bf16(
-					r.s,
-					r.h4.ptr(),
-					hc.hc_norm.ptr(),
-					hc.w_inject.ptr(),
-					down_sin,
-					r.hc_normed.ptr(),
-					r.hc_inj.ptr(),
-					r.xq.ptr(),
-					r.xd.ptr(),
-					std::ptr::null_mut(),
-					xs,
-					r.own_out.ptr(),
-					r.p2p.bf16_scratch.ptr(),
-					r.p2p.bf16_flags.ptr(),
-					r.p2p.bf16_recv_seq.ptr(),
-					rank_idx as i32,
-					tp as i32,
-					b as i32,
-					hip::P2P_DEFAULT_SPIN,
-					r.err.ptr(),
-				);
+				if fused_down {
+					hip::fk_hc_norm_quant_inject_down(
+						r.s,
+						r.h4.ptr(),
+						hc.hc_norm.ptr(),
+						hc.w_inject.ptr(),
+						down_sin,
+						r.hc_normed.ptr(),
+						r.hc_inj.ptr(),
+						r.xq.ptr(),
+						r.xd.ptr(),
+						std::ptr::null_mut(),
+						xs,
+						r.own_out.ptr(),
+						r.p2p.bf16_scratch.ptr(),
+						r.p2p.bf16_flags.ptr(),
+						r.p2p.bf16_recv_seq.ptr(),
+						rank_idx as i32,
+						tp as i32,
+						b as i32,
+						hip::P2P_DEFAULT_SPIN,
+						r.err.ptr(),
+						hc.w_down.u8_w.ptr(),
+						hc.w_down.s_row.ptr(),
+						r.hc_lora.ptr(),
+						hc_rank,
+						hc_dim,
+						hc_rank,
+						r.hc_down_ready.ptr(),
+						r.hc_down_produced.ptr(),
+						r.hc_down_consumed.ptr(),
+					);
+				} else {
+					hip::fk_hc_norm_quant_inject_p2p_bf16(
+						r.s,
+						r.h4.ptr(),
+						hc.hc_norm.ptr(),
+						hc.w_inject.ptr(),
+						down_sin,
+						r.hc_normed.ptr(),
+						r.hc_inj.ptr(),
+						r.xq.ptr(),
+						r.xd.ptr(),
+						std::ptr::null_mut(),
+						xs,
+						r.own_out.ptr(),
+						r.p2p.bf16_scratch.ptr(),
+						r.p2p.bf16_flags.ptr(),
+						r.p2p.bf16_recv_seq.ptr(),
+						rank_idx as i32,
+						tp as i32,
+						b as i32,
+						hip::P2P_DEFAULT_SPIN,
+						r.err.ptr(),
+					);
+				}
 			} else {
 				hip::fk_hc_norm_quant_inject(
 					r.s,
@@ -1161,7 +1217,7 @@ impl QwenEngine {
 					b as i32,
 					hc_rank,
 				);
-			} else {
+			} else if !fused_down {
 				hip::fk_plain8_sdot4(
 					r.s,
 					hc.w_down.u8_w.ptr(),

@@ -2947,8 +2947,14 @@ static __device__ __forceinline__ int sdot4_i8(int a, int b, int c) {
     return __builtin_amdgcn_sudot4(true, a, true, b, c, false);
 }
 
+// The HC residual RMS norm, the injection dot, the 8192-point Hadamard and the plain8
+// quantization of one token. Shared by k_fitq_hc_norm_quant_inject_impl and the fused
+// norm+quant+w_down kernel so both run bit-identical code. Must stay __forceinline__: as an
+// out-of-line call `b` arrives in a VGPR instead of blockIdx's uniform register, every
+// `b * 8192` address fold stops being scalar, and the body goes 72 -> 133 VGPR + a scratch
+// spill, which also halves the fused kernel's blocks-per-CU and starves its spin gate.
 template <int TP>
-__global__ void k_fitq_hc_norm_quant_inject_impl(float * __restrict__ x,
+static __device__ __forceinline__ void hc_norm_quant_inject_body(float * __restrict__ x,
                                                  const uint16_t * __restrict__ hc_norm_w,
                                                  const uint16_t * __restrict__ w_inject,
                                                  const uint32_t * __restrict__ sign_in,
@@ -2960,14 +2966,14 @@ __global__ void k_fitq_hc_norm_quant_inject_impl(float * __restrict__ x,
                                                  const uint64_t * __restrict__ my_scratch,
                                                  const uint64_t * __restrict__ my_flags,
                                                  uint32_t * __restrict__ recv_seq,
-                                                 int my_rank, int spin_limit, int * err) {
-    const int b = blockIdx.y, t = threadIdx.x;
+                                                 int my_rank, int spin_limit, int * err, int b) {
+    extern __shared__ float sh[];
+    const int t = threadIdx.x;
     const int wid = t >> 5, lane = t & 31;
     const int s = wid >> 3;
     const int st = t & 255;
     const int off = s * 2048;
 
-    extern __shared__ float sh[];
     __shared__ float sh_red[32];
 
     if constexpr (TP > 1) {
@@ -3204,6 +3210,25 @@ __global__ void k_fitq_hc_norm_quant_inject_impl(float * __restrict__ x,
         }
     }
 }
+template <int TP>
+__global__ void k_fitq_hc_norm_quant_inject_impl(float * __restrict__ x,
+                                                 const uint16_t * __restrict__ hc_norm_w,
+                                                 const uint16_t * __restrict__ w_inject,
+                                                 const uint32_t * __restrict__ sign_in,
+                                                 float * __restrict__ normed,
+                                                 float * __restrict__ inj_out,
+                                                 int8_t * __restrict__ xq, float * __restrict__ xd,
+                                                 float * __restrict__ xtot, int xs,
+                                                 const float * __restrict__ own_out,
+                                                 const uint64_t * __restrict__ my_scratch,
+                                                 const uint64_t * __restrict__ my_flags,
+                                                 uint32_t * __restrict__ recv_seq,
+                                                 int my_rank, int spin_limit, int * err) {
+    hc_norm_quant_inject_body<TP>(x, hc_norm_w, w_inject, sign_in, normed, inj_out, xq, xd, xtot, xs,
+                                  own_out, my_scratch, my_flags, recv_seq, my_rank, spin_limit, err,
+                                  blockIdx.y);
+}
+
 
 template <int BT, int KS>
 __global__ void k_fitq_plain8_sdot4(const uint8_t * __restrict__ u8_w, const _Float16 * __restrict__ s_row,
@@ -3317,16 +3342,16 @@ __global__ void k_fitq_plain8_sdot4(const uint8_t * __restrict__ u8_w, const _Fl
     }
 }
 
-template <int ROWS, int TOKENS, int PREFETCH>
-__global__ void k_fitq_plain8_sdot4_rowtile(const uint8_t * __restrict__ u8_w,
-                                            const _Float16 * __restrict__ s_row,
-                                            const int8_t * __restrict__ xq, const float * __restrict__ xd,
-                                            int xs, float * __restrict__ y, int M, int K, int B, int y_stride) {
-    const int lane = threadIdx.x & 31;
-    const int b = blockIdx.y * TOKENS + (threadIdx.x >> 5);
-    if (b >= B) return;
 
-    const int m0 = blockIdx.x * ROWS;
+// The w_down dot product for one (ROWS output rows, one token) warp: the same `iv` order and
+// `fsum_wave` tail, callable with any (m0, b) mapping.
+template <int ROWS, int PREFETCH>
+static __device__ void plain8_sdot4_rowtile_warp(const uint8_t * __restrict__ u8_w,
+                                                 const _Float16 * __restrict__ s_row,
+                                                 const int8_t * __restrict__ xq, const float * __restrict__ xd,
+                                                 int xs, float * __restrict__ y, int K, int b, int m0,
+                                                 int y_stride) {
+    const int lane = threadIdx.x & 31;
     const uint4 * wv = (const uint4 *) (u8_w + (int64_t) m0 * K);
     const int nvec = K >> 4;
     float acc[ROWS];
@@ -3373,6 +3398,85 @@ __global__ void k_fitq_plain8_sdot4_rowtile(const uint8_t * __restrict__ u8_w,
         if (lane == 0) y[(int64_t) b * y_stride + m0 + r] = sum * (float) s_row[m0 + r];
     }
 }
+template <int ROWS, int TOKENS, int PREFETCH>
+__global__ void k_fitq_plain8_sdot4_rowtile(const uint8_t * __restrict__ u8_w,
+                                            const _Float16 * __restrict__ s_row,
+                                            const int8_t * __restrict__ xq, const float * __restrict__ xd,
+                                            int xs, float * __restrict__ y, int M, int K, int B, int y_stride) {
+    const int b = blockIdx.y * TOKENS + (threadIdx.x >> 5);
+    if (b >= B) return;
+    plain8_sdot4_rowtile_warp<ROWS, PREFETCH>(u8_w, s_row, xq, xd, xs, y, K, b, blockIdx.x * ROWS, y_stride);
+}
+
+// One launch per HC mix: the norm/quant/inject producers (one 1024-thread block per token) and
+// the w_down tiles that consume their quantized rows. A tile waits on the release counter of the
+// token it reads, so no tile touches xq/xd before the producer published them. Both counters are
+// per token and advance only inside this kernel, so a varying batch or a step that fell back to
+// two launches cannot desynchronise them.
+constexpr int HC_DOWN_PRODUCERS = 2;
+constexpr int HC_DOWN_TOKENS_PER_BLOCK = 2;
+constexpr int HC_DOWN_ROWS_PER_BLOCK = 32;
+constexpr int HC_DOWN_MAX_TILES = 64;
+
+template <int TP, int ROWS, int PREFETCH>
+__global__ void __launch_bounds__(1024) k_fitq_hc_norm_quant_inject_down(
+    float * __restrict__ x, const uint16_t * __restrict__ hc_norm_w, const uint16_t * __restrict__ w_inject,
+    const uint32_t * __restrict__ sign_in, float * __restrict__ normed, float * __restrict__ inj_out,
+    int8_t * __restrict__ xq, float * __restrict__ xd, float * __restrict__ xtot, int xs,
+    const float * __restrict__ own_out, const uint64_t * __restrict__ my_scratch,
+    const uint64_t * __restrict__ my_flags, uint32_t * __restrict__ recv_seq, int my_rank, int spin_limit,
+    int * err, const uint8_t * __restrict__ u8_w, const _Float16 * __restrict__ s_row,
+    float * __restrict__ y, int M, int K, int B, int y_stride, uint32_t * __restrict__ ready,
+    uint32_t * __restrict__ produced, uint32_t * __restrict__ consumed) {
+    const int t = threadIdx.x;
+    if (blockIdx.x < HC_DOWN_PRODUCERS) {
+        const int b = blockIdx.y * HC_DOWN_PRODUCERS + blockIdx.x;
+        if (b >= B) return;
+        hc_norm_quant_inject_body<TP>(x, hc_norm_w, w_inject, sign_in, normed, inj_out, xq, xd, xtot, xs,
+                                      own_out, my_scratch, my_flags, recv_seq, my_rank, spin_limit, err,
+                                      b);
+        __syncthreads();
+        if (t == 0) {
+            __threadfence();
+            atomicExch(&ready[b], atomicAdd(&produced[b], 1u) + 1u);
+        }
+        return;
+    }
+
+    const int wid = t >> 5, lane = t & 31;
+    const int slot = blockIdx.x - HC_DOWN_PRODUCERS;
+    const int tb = wid & 1;
+    const int b = blockIdx.y * HC_DOWN_TOKENS_PER_BLOCK + tb;
+    const int m0 = slot * HC_DOWN_ROWS_PER_BLOCK + (wid >> 1) * ROWS;
+    // One expectation per (token, tile) per launch, taken by one thread of the token, and one
+    // polling thread per token: 1024 lanes spinning on `ready` cost more L2 atomic traffic than
+    // the producer's work, which made the fused launch slower than the two it replaces.
+    __shared__ uint32_t want_sh[HC_DOWN_TOKENS_PER_BLOCK];
+    if (wid < HC_DOWN_TOKENS_PER_BLOCK && lane == 0) {
+        const int own_b = blockIdx.y * HC_DOWN_TOKENS_PER_BLOCK + wid;
+        want_sh[wid] = own_b < B ? atomicAdd(&consumed[own_b * HC_DOWN_MAX_TILES + slot], 1u) + 1u : 0u;
+    }
+    __syncthreads();
+    if (t < HC_DOWN_TOKENS_PER_BLOCK) {
+        const int own_b = blockIdx.y * HC_DOWN_TOKENS_PER_BLOCK + t;
+        if (own_b < B) {
+            const uint32_t want = want_sh[t];
+            int spins = 0;
+            for (;;) {
+                const uint32_t got =
+                    __hip_atomic_load(&ready[own_b], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+                if ((int32_t) (got - want) >= 0) break;
+                if (++spins >= spin_limit) { atomicExch(err, 1); break; }
+                __builtin_amdgcn_s_sleep(1);
+            }
+        }
+    }
+    __syncthreads();
+    if (b >= B || m0 >= M) return;
+
+    plain8_sdot4_rowtile_warp<ROWS, PREFETCH>(u8_w, s_row, xq, xd, xs, y, K, b, m0, y_stride);
+}
+
 
 __global__ void k_fitq_hc_norm_quant_inject_gen(const float * __restrict__ x,
                                                 const uint16_t * __restrict__ hc_norm_w,
@@ -7073,6 +7177,54 @@ void fk_hc_up_combine(hipStream_t s, const uint8_t * u8_w, const void * s_row, c
     }
 }
 
+// The HC mix front end as one launch when the whole grid can be resident (the tiles spin on the
+// producer, so a partially resident grid would deadlock), and as the two launches otherwise.
+void fk_hc_norm_quant_inject_down(hipStream_t s, float * x, const uint16_t * hc_norm_w,
+                                  const uint16_t * w_inject, const uint32_t * sign_in,
+                                  float * normed, float * inj_out, int8_t * xq, float * xd, float * xtot, int xs,
+                                  const float * own_out, const uint64_t * my_scratch, const uint64_t * my_flags,
+                                  uint32_t * recv_seq, int my_rank, int tp, int B, int spin_limit, int * err,
+                                  const uint8_t * u8_w, const void * s_row, float * y, int M, int K, int y_stride,
+                                  uint32_t * ready, uint32_t * produced, uint32_t * consumed) {
+    if (tp >= 2 && B >= 1 && B <= 8 && M % HC_DOWN_ROWS_PER_BLOCK == 0
+        && K % (16 * 32 * SDOT4_PREFETCH) == 0) {
+        const dim3 grid((uint32_t) (HC_DOWN_PRODUCERS + M / HC_DOWN_ROWS_PER_BLOCK),
+                        (uint32_t) ((B + HC_DOWN_TOKENS_PER_BLOCK - 1) / HC_DOWN_TOKENS_PER_BLOCK));
+        constexpr size_t SMEM = 8192 * sizeof(float);
+        static int capacity[2] = { -1, -1 };
+        int *const slot = &capacity[tp == 2 ? 0 : 1];
+        if (*slot < 0) {
+            int per_sm = 0, nsm = 0, dev = 0;
+            hipGetDevice(&dev);
+            hipDeviceGetAttribute(&nsm, hipDeviceAttributeMultiprocessorCount, dev);
+            const hipError_t occ = (tp == 2)
+                                       ? hipOccupancyMaxActiveBlocksPerMultiprocessor(
+                                             &per_sm, k_fitq_hc_norm_quant_inject_down<2, SDOT4_ROWS, SDOT4_PREFETCH>,
+                                             1024, SMEM)
+                                       : hipOccupancyMaxActiveBlocksPerMultiprocessor(
+                                             &per_sm, k_fitq_hc_norm_quant_inject_down<3, SDOT4_ROWS, SDOT4_PREFETCH>,
+                                             1024, SMEM);
+            *slot = (occ == hipSuccess) ? per_sm * nsm : 0;
+        }
+        if ((int) (grid.x * grid.y) <= *slot) {
+            if (tp == 2) {
+                hipLaunchKernelGGL((k_fitq_hc_norm_quant_inject_down<2, SDOT4_ROWS, SDOT4_PREFETCH>), grid,
+                                   dim3(1024), SMEM, s, x, hc_norm_w, w_inject, sign_in, normed, inj_out, xq, xd,
+                                   xtot, xs, own_out, my_scratch, my_flags, recv_seq, my_rank, spin_limit, err,
+                                   u8_w, (const _Float16 *) s_row, y, M, K, B, y_stride, ready, produced, consumed);
+            } else {
+                hipLaunchKernelGGL((k_fitq_hc_norm_quant_inject_down<3, SDOT4_ROWS, SDOT4_PREFETCH>), grid,
+                                   dim3(1024), SMEM, s, x, hc_norm_w, w_inject, sign_in, normed, inj_out, xq, xd,
+                                   xtot, xs, own_out, my_scratch, my_flags, recv_seq, my_rank, spin_limit, err,
+                                   u8_w, (const _Float16 *) s_row, y, M, K, B, y_stride, ready, produced, consumed);
+            }
+            return;
+        }
+    }
+    fk_hc_norm_quant_inject_p2p_bf16(s, x, hc_norm_w, w_inject, sign_in, normed, inj_out, xq, xd, xtot, xs,
+                                     own_out, my_scratch, my_flags, recv_seq, my_rank, tp, B, spin_limit, err);
+    fk_plain8_sdot4(s, u8_w, s_row, xq, xd, xs, y, M, K, B, y_stride);
+}
 void fk_hc_lora_up_combine(hipStream_t s, const uint8_t * u8_w, const void * s_row, const uint32_t * out_signs,
                            const float * lora_in, const uint32_t * down_out_signs, const uint32_t * up_in_signs,
                            const float * normed, float * mixed, int H, int hc_rank, int B) {
