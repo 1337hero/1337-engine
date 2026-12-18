@@ -951,13 +951,13 @@ mod tests {
 	#[test]
 	#[ignore = "requires local Qwen4-35B-A3B-FITQ target and DFlash2 drafter on disk"]
 	fn served_drafter_is_anchored_to_the_served_target() {
-		let target_dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
+		let target_dir = Path::new("/home/mikekey/models/fitq/qwen/Qwen4-35B-A3B-FITQ");
 		let config = std::fs::read(target_dir.join("config.json")).unwrap();
 		let cfg: serde_json::Value = serde_json::from_slice(&config).unwrap();
 		let model_type = cfg["model_type"].as_str().unwrap();
 		let target = anchor(model_type, &crate::fitq::codec::sha256_hex(&config));
 
-		let drafter_path = "/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-DFlash2-FITQ-t6/drafter.fitq";
+		let drafter_path = "/home/mikekey/models/fitq/qwen/Qwen4-35B-A3B-DFlash2-FITQ-t6/drafter.fitq";
 		let drafter = Fitq::open(drafter_path).unwrap();
 		let declared = declared_target_anchor(&drafter.meta, drafter_path).unwrap();
 		require_matching_anchor(&declared, &target).unwrap();

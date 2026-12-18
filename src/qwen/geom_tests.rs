@@ -242,3 +242,18 @@ fn moe_mode_and_ple_host_placement() {
 		.collect();
 	assert_eq!(pv, [43, 43, 42]);
 }
+
+#[test]
+fn drafter_anchor_names_the_container_model_type() {
+	// A drafter's meta records the checkpoint's top-level model_type, the container name the
+	// converter saw; the geometry's own model_type is the text sub-config's. Anchoring the
+	// drafter to the derived one refused a correct drafter.
+	let q4 = qwen4_cfg();
+	let g4 = QwenGeom::from_config(&q4, PlePlacement::Vram).unwrap();
+	assert_eq!(g4.model_type, "qwen4_moe_text");
+	assert_eq!(anchor_model_type(&q4, &g4.model_type), "qwen4_moe");
+
+	let fl = flash_cfg();
+	let gfl = QwenGeom::from_config(&fl, PlePlacement::Vram).unwrap();
+	assert_eq!(anchor_model_type(&fl, &gfl.model_type), gfl.model_type);
+}

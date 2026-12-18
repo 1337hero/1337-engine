@@ -14,6 +14,14 @@ pub struct TargetAnchor {
 	pub config_sha256: String,
 }
 
+/// The `model_type` a drafter's anchor records: the checkpoint's own top-level declaration
+/// (`qwen4_moe`), which is what a converter writes, not the text sub-config's `qwen4_moe_text`
+/// that `from_config` builds the geometry from. Falls back to `derived` for a config that has no
+/// container wrapper.
+pub(crate) fn anchor_model_type(cfg: &Value, derived: &str) -> String {
+	cfg.get("model_type").and_then(Value::as_str).unwrap_or(derived).to_string()
+}
+
 /// Shape contract of the HIP kernels. The kernels trade generality for fixed
 /// shared-memory tiles and warp-wide reductions, so a geometry outside these
 /// limits cannot execute correctly; `validate_kernel_contract` rejects it up front.
@@ -341,7 +349,7 @@ impl QwenGeom {
 			serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
 		let mut geom = Self::from_config(&cfg, ple_placement)?;
 		geom.target_anchor = Some(TargetAnchor {
-			model_type: geom.model_type.clone(),
+			model_type: anchor_model_type(&cfg, &geom.model_type),
 			config_sha256: sha256_hex(text.as_bytes()),
 		});
 
