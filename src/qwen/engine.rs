@@ -110,9 +110,10 @@ pub(super) struct RankState {
 	pub(super) hc_down_ready: DevBuf<u32>,
 	pub(super) hc_down_produced: DevBuf<u32>,
 	pub(super) hc_down_consumed: DevBuf<u32>,
-	/// Per-token arrival counters of the rotated quant that rides the HC up-combine epilogue,
-	/// strided by 32 `u32` and cleared by the last block of each token's row.
-	pub(super) hc_quant_done: DevBuf<u32>,
+	/// Per-token arrival counters of the rotated quants that ride a producer's epilogue (the HC
+	/// up-combine and the GDN norm/gate launches), strided by 32 `u32` and cleared by the worker
+	/// of each token.
+	pub(super) quant_done: DevBuf<u32>,
 	pub(super) mixed: DevBuf<f32>,
 	pub(super) ple_emb: DevBuf<f32>,
 	pub(super) ple_key: DevBuf<f32>,
@@ -391,7 +392,7 @@ impl QwenEngine {
 					if has_hc && tp > 1 { MAX_BATCH * HC_DOWN_MAX_TILES } else { 0 },
 					s,
 				),
-				hc_quant_done: DevBuf::zeroed(if has_hc { VERIFY_MAX_BATCH * 32 } else { 0 }, s),
+				quant_done: DevBuf::zeroed(if has_hc { VERIFY_MAX_BATCH * 32 } else { 0 }, s),
 				mixed: DevBuf::new(MAX_BATCH * hidden),
 				ple_emb: DevBuf::new(MAX_BATCH * ple_embed),
 				ple_key: DevBuf::new(if has_ple { MAX_BATCH * hc_dim } else { 0 }),
@@ -618,7 +619,7 @@ impl QwenEngine {
 			r.hc_down_ready.zero(r.s);
 			r.hc_down_produced.zero(r.s);
 			r.hc_down_consumed.zero(r.s);
-			r.hc_quant_done.zero(r.s);
+			r.quant_done.zero(r.s);
 			r.moe_pair_gu_done.zero(r.s);
 			r.moe_grp_sw_done.zero(r.s);
 			r.moe_grp_sw_ack.zero(r.s);
@@ -661,7 +662,7 @@ impl QwenEngine {
 			r.hc_down_ready.zero(r.s);
 			r.hc_down_produced.zero(r.s);
 			r.hc_down_consumed.zero(r.s);
-			r.hc_quant_done.zero(r.s);
+			r.quant_done.zero(r.s);
 			r.moe_pair_gu_done.zero(r.s);
 			r.moe_grp_sw_done.zero(r.s);
 			r.moe_grp_sw_ack.zero(r.s);
@@ -1027,16 +1028,16 @@ impl QwenEngine {
 	/// Run an output projection whose `rot_out=128` unrotation can be deferred into a posted
 	/// BF16 BAR1 push. Returns `Some(out_signs_ptr)` if `had_out128` was deferred.
 	pub(super) fn run_out_proj_maybe_defer_had(
-		r: &RankState, w: &ProjDev, x: *const f32, y: *mut f32, b: usize, defer_had: bool,
+		r: &RankState, w: &ProjDev, x: *const f32, y: *mut f32, b: usize, defer_had: bool, quantize: bool,
 	) -> Option<*const u32> {
 		if defer_had
 			&& let ProjDev::Plain8(p) = w
 			&& p.rot_out == 128
 		{
-			Self::run_plain8_strided_opt(r, p, x, y, p.rows, b, true, true);
+			Self::run_plain8_strided_opt(r, p, x, y, p.rows, b, quantize, true);
 			return Some(p.out_signs.as_ref().map_or(std::ptr::null(), |s| s.ptr()));
 		}
-		Self::run_proj(r, w, x, y, b, true);
+		Self::run_proj(r, w, x, y, b, quantize);
 		None
 	}
 
@@ -1367,7 +1368,7 @@ impl QwenEngine {
 					q_xd,
 					q_xtot,
 					q_xs,
-					r.hc_quant_done.ptr(),
+					r.quant_done.ptr(),
 					hip::P2P_DEFAULT_SPIN,
 					r.err.ptr(),
 				) != 0;

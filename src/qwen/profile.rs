@@ -500,6 +500,14 @@ impl QwenEngine {
 						eps,
 						0,
 						gate_is_silu,
+						std::ptr::null(),
+						std::ptr::null_mut(),
+						std::ptr::null_mut(),
+						std::ptr::null_mut(),
+						0,
+						std::ptr::null_mut(),
+						hip::P2P_DEFAULT_SPIN,
+						std::ptr::null_mut(),
 					);
 				}
 			}),
