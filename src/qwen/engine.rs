@@ -451,7 +451,7 @@ impl QwenEngine {
 				moe_grp_cnt: DevBuf::new(if n_experts > 0 { xs } else { 0 }),
 				moe_grp_pairs: DevBuf::new(if n_experts > 0 { xs * 16 } else { 0 }),
 				moe_grp_toks: DevBuf::new(if n_experts > 0 { xs * 16 } else { 0 }),
-				moe_pair_grp: DevBuf::new(if n_experts > 0 { fuse_pairs } else { 0 }),
+				moe_pair_grp: DevBuf::new(if n_experts > 0 { xs } else { 0 }),
 				moe_pair_gu_done: DevBuf::zeroed(if n_experts > 0 { fuse_pairs * 32 } else { 0 }, s),
 				moe_grp_sw_done: DevBuf::zeroed(if n_experts > 0 { fuse_pairs * 32 } else { 0 }, s),
 				moe_grp_sw_ack: DevBuf::zeroed(if n_experts > 0 { fuse_pairs * 32 } else { 0 }, s),
