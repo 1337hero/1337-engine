@@ -12,19 +12,21 @@ FITQ-native Rust + HIP inference engine for hybrid Qwen models (**Qwen4-35B-A3B*
 - **Speculative Decoding:** 5-layer parallel block drafter (`Qwen4-35B-A3B-DFlash2-FITQ-t6/drafter.fitq`, 469 MB, TP=1/2 sharded across both ranks with on-card BAR1 P2P top-16 merge, block size 8 = 1 anchor + 7 drafts) sharing the TP=2 `lm_head` with rollback-safe PLE/GDN/QSA state snapshots and GPU-grouped MoE verification.
 - **Minimal dependencies:** only `serde_json`, `unicode-general-category`, and `unicode-normalization` in `Cargo.toml`; single HIP kernel file `kernels/fitq.cpp`.
 
-## Measured Performance (2× R9700, `--release`, `TP=2`)
+## Measured Performance (2× R9700, `--profile fast`, `TP=2`)
 
 | Model / Workload | Metric | Result |
 |---|---|---|
-| `Qwen4-35B-A3B` single-token decode (`B=1`, HIP graph) | latency / throughput | `~8.4 ms/step` (**~119 tok/s**) |
-| `Qwen4-35B-A3B` verify step (`B=8`, HIP graph) | latency / ceiling | `13.41 ms` (**~597 tok/s** ceiling) |
-| `Qwen4-35B-A3B` 2048-token prefill (`B=256`, WMMA + WY GDN + FlashAttn + FP16 SDMA) | latency / throughput | `505.5 ms` (**4,052 tok/s**) |
-| `Qwen4-35B-A3B` fixed-prompt greedy DFlash2 (`bench --greedy`, 128 tok, `--no-think`) | throughput (`tok/step`) | **~277 tok/s** (`~13.9 ms/step`, `3.85 tok/step`, 128/128 exact) |
+| `Qwen4-35B-A3B` single-token decode (`B=1`, HIP graph) | latency / throughput | `7.97 ms/step` (**125.5 tok/s**) |
+| `Qwen4-35B-A3B` verify step (`B=8`, HIP graph) | latency / ceiling | `10.06 ms` (**795 tok/s** ceiling) |
+| `Qwen4-35B-A3B` 2048-token prefill (`B=256`, WMMA + WY GDN + FlashAttn + FP16 SDMA) | latency / throughput | `463.8 ms` (**4,415 tok/s**) |
+| `Qwen4-35B-A3B` fixed-prompt greedy DFlash2 (`bench --greedy`, 128 tok, `--no-think`) | throughput (`tok/step`) | **322.0 tok/s** (`12.33 ms/step`, `3.97 tok/step`, 128/128 exact) |
 | `Qwen4-35B-A3B` DFlash2 lossless greedy — Math reasoning (256 tok, thinking on) | throughput (`tok/step`) | `7.29 tok/step` (tok/s not re-measured post-Phase-B) |
 | `Qwen3.8-27B` single-token decode (`B=1`, `plain8`, HIP graph) | latency / throughput | `27.48 ms/step` (**36.4 tok/s**) |
 | `Qwen3.8-27B` 2048-token prefill (`B=256`, WMMA + FlashAttn + FP16 SDMA) | latency / throughput | `1,188 ms` (**1,724 tok/s**) |
 
-Bench protocol numbers above. Served same-protocol comparison vs Saber (BetterBench `--quick`, temp 0.7, thinking off, TP=2, same checkpoint/drafter): decode **281 vs 440 tok/s** (update p50 15.5 vs 9.6 ms, tok/update parity), prefill **3.8k vs 15.6k tok/s** at 8k depth. See `HANDOFF.md` for the full tables and protocol caveats.
+Bench protocol numbers above, measured 2026-12-20 at `3ecb8c6` on GPUs 1+2.
+
+Served same-protocol comparison vs Saber (BetterBench `--quick`, temp 0.7, thinking off, TP=2, same checkpoint/drafter), measured 2026-12-17 before the launch-fusion session: decode **295 vs 440 tok/s** (update p50 14.6 vs 9.6 ms, tok/update parity), prefill **3.8k vs 15.6k tok/s** at 8k depth. Served exit gates at `3ecb8c6` (2026-12-20): B=8 DFlash2 update p50 **12.40 ms** against a `<=10.5 ms` target, and prefill **3,859 / 3,823 / 3,701 / 3,577 / 3,377 tok/s** at 2k / 8k / 16k / 32k / 64k against `10k+`. Numbers only mean something with their protocol attached — see `ROADMAP.md` and `HANDOFF.md` for the full tables and caveats.
 
 ## Build
 
@@ -75,7 +77,7 @@ MODEL=/path/to/Qwen4-35B-A3B-FITQ
 - `POST /v1/messages`, `POST /v1/messages/count_tokens` (Anthropic Messages API)
 - `POST /v1/completions`, `POST /completion`, `POST /tokenize`, `POST /detokenize`, `POST /apply-template`
 
-Serving is single-slot (`n_slots = 1`); concurrent requests are not supported and currently panic in the verify block (`BAR1 P2P allreduce timed out`).
+Serving is single-slot (`n_slots = 1`): concurrent requests are accepted and serialize rather than overlap (48/48 at concurrency 1/2/4/8, aggregate throughput flat at ~213 tok/s, where Saber reaches 768). Paged KV and true batching are Stage 4.
 
 ## Verification
 
