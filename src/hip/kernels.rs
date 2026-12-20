@@ -176,8 +176,8 @@ unsafe extern "C" {
 	);
 	pub fn fk_ple_conv_add(
 		s: Stream, gated_val: *const f32, gv_norm: *const f32, conv_w: *const u16, conv_state: *mut f32,
-		verify_dst: *mut f32, hidden: *mut f32, hc_dim: i32, b: i32, state_pos_ptr: *const i32,
-		commit: i32,
+		verify_dst: *mut f32, hidden: *mut f32, hc_dim: i32, b: i32, pos_ptr: *const i32,
+		slot_ptr: *const i32, slot_stride: i32, contiguous: i32, commit: i32,
 	);
 	pub fn fk_gdn_conv(
 		s: Stream, qkv_in: *const f32, conv_w: *const u16, conv_state: *mut f32, verify_dst: *mut f32,
@@ -239,20 +239,23 @@ unsafe extern "C" {
 	);
 	pub fn fk_qsa_idx_finalize(
 		s: Stream, k_raw: *const f32, k_nw: *const u16, tail: *mut f32, tail_steps: *mut f32,
-		kc_out: *mut u16, pos0_ptr: *const i32, b: i32, commit: i32,
+		kc_out: *mut u16, pos_ptr: *const i32, slot_ptr: *const i32, groups_per_slot: i32,
+		tail_stride: i32, b: i32, commit: i32,
 	);
 	pub fn fk_qsa_idx_score(
-		s: Stream, idx_q: *const f32, kc: *const u16, scores: *mut f32, pos0_ptr: *const i32, b: i32,
-		stride: i32,
+		s: Stream, idx_q: *const f32, kc: *const u16, scores: *mut f32, pos_ptr: *const i32,
+		slot_ptr: *const i32, groups_per_slot: i32, b: i32, stride: i32,
 	);
 	pub fn fk_qsa_idx_topk(
 		s: Stream, scores: *const f32, sel: *mut i32, sel_n: *mut i32, pos0_ptr: *const i32, b: i32,
 		stride: i32,
 	);
+	#[allow(clippy::too_many_arguments)]
 	pub fn fk_qsa_attn_sparse(
 		s: Stream, q_in: *const f32, sel: *const i32, sel_n: *const i32, kc: *const u16, vc: *const u16,
 		pm: *mut f32, pl: *mut f32, pacc: *mut f32, hq: i32, hkv: i32, q_head_start: i32,
-		kv_head_start: i32, kv_group_size: i32, pos0_ptr: *const i32, b: i32,
+		kv_head_start: i32, kv_group_size: i32, pos_ptr: *const i32, slot_ptr: *const i32,
+		page_table: *const i32, pages_per_slot: i32, b: i32,
 	);
 	pub fn fk_qsa_attn_merge(
 		s: Stream, pm: *const f32, pl: *const f32, pacc: *const f32, qg_in: *const f32, out: *mut f32,

@@ -925,3 +925,165 @@ fn qwen38_27b_batch_decode_parity() {
 		eprintln!("slot {slot} ({} prompt tokens): {:?}", prompts[slot].len(), tok.decode(&seqs[slot]));
 	}
 }
+
+#[test]
+#[ignore = "requires 2x ROCm GPUs and the Qwen3.8-27B-FITQ checkpoint"]
+fn qwen38_27b_long_context_pool_parity() {
+	use crate::sched::{SampleTopK, ServeBackend, StepMode};
+	let dir = std::path::PathBuf::from(
+		std::env::var("QWEN38_MODEL_DIR")
+			.unwrap_or_else(|_| "/home/mikekey/models/fitq/qwen/Qwen3.8-27B-FITQ".into()),
+	);
+	let ctx = 65536usize;
+	let tokens = 32700usize;
+	let ids = synthetic_ids(tokens);
+	let mut eng =
+		QwenEngine::load_with_slots(&dir, ctx, 2, PlePlacement::Vram, 2).expect("load 2-slot 64k");
+	let t0 = Instant::now();
+	let out0 = eng
+		.step(&[(0, ids.as_slice(), StepMode::PrefillLast(SampleTopK::None))])
+		.expect("prefill slot 0");
+	let t_slot0 = t0.elapsed().as_secs_f64();
+	let t1 = Instant::now();
+	let out1 = eng
+		.step(&[(1, ids.as_slice(), StepMode::PrefillLast(SampleTopK::None))])
+		.expect("prefill slot 1");
+	let t_slot1 = t1.elapsed().as_secs_f64();
+	eprintln!(
+		"prefill {tokens} tokens: slot0 {t_slot0:.2}s ({:.0} tok/s), slot1 {t_slot1:.2}s ({:.0} tok/s)",
+		tokens as f64 / t_slot0,
+		tokens as f64 / t_slot1
+	);
+	let mut toks = [out0[0].token, out1[0].token];
+	assert_eq!(toks[0], toks[1], "identical prompts on separate slots disagree");
+	let mut steps = Vec::new();
+	for step in 0..8 {
+		let t = Instant::now();
+		let out = eng
+			.step(&[
+				(0, &[toks[0]], StepMode::DecodeOne(SampleTopK::None)),
+				(1, &[toks[1]], StepMode::DecodeOne(SampleTopK::None)),
+			])
+			.expect("batched decode at depth");
+		let ms = t.elapsed().as_secs_f64() * 1e3;
+		assert_eq!(out.len(), 2);
+		assert_eq!(
+			out[0].token, out[1].token,
+			"slots diverged at depth step {step}: {} vs {}",
+			out[0].token, out[1].token
+		);
+		toks = [out[0].token, out[1].token];
+		steps.push(ms);
+		eprintln!("depth decode step {step}: {ms:.1} ms token {}", toks[0]);
+	}
+	steps.sort_by(f64::total_cmp);
+	eprintln!(
+		"pool 2 x 32708 = 65416 of {ctx} tokens; decode median {:.1} ms/step",
+		steps[steps.len() / 2]
+	);
+}
+
+#[test]
+#[ignore = "requires 2x ROCm GPUs and the Qwen4-35B-A3B-FITQ checkpoint"]
+fn qwen4_35b_multi_slot_parity() {
+	use crate::sched::{SampleTopK, ServeBackend, StepMode};
+	let dir = std::path::PathBuf::from(
+		std::env::var("QWEN4_MODEL_DIR")
+			.unwrap_or_else(|_| "/home/mikekey/models/fitq/qwen/Qwen4-35B-A3B-FITQ".into()),
+	);
+	let tok = Tokenizer::from_model_dir(&dir).expect("tokenizer");
+	let tmpl = ChatTemplate::from_model_dir(&dir).expect("chat template");
+	let mut kw = serde_json::Map::new();
+	kw.insert("enable_thinking".into(), serde_json::Value::Bool(false));
+	let prompt = |text: &str| {
+		let msgs = serde_json::json!([{"role": "user", "content": text}]);
+		tmpl.encode(&tok, &msgs, None, &kw).expect("encode")
+	};
+	let short = [
+		prompt("What is the capital of France? Answer in one word."),
+		prompt("Name three prime numbers under twenty, separated by commas."),
+	];
+	// Above the 2048-token QSA budget, so prefill and decode both take the sparse indexer path.
+	let long = synthetic_ids(2100);
+	const STEPS: usize = 8;
+	const CTX: usize = 8192;
+
+	// One 35B engine per card fills ~half of each card, so the reference is dropped before the
+	// two-slot engine loads.
+	let (ref_short, ref_long) = {
+		let mut ref_eng = QwenEngine::load(&dir, CTX, 2, PlePlacement::Vram).expect("load reference");
+		let reference = |eng: &mut QwenEngine, p: &[u32]| -> Vec<u32> {
+			eng.reset();
+			let mut seq = vec![eng.prefill(p).expect("reference prefill")];
+			for _ in 0..STEPS {
+				let next = *seq.last().unwrap();
+				let (am, _) = eng.forward_chunk(&[next], false, None).expect("reference decode");
+				seq.push(am[0]);
+			}
+			seq
+		};
+		let r_short: Vec<Vec<u32>> = short.iter().map(|p| reference(&mut ref_eng, p)).collect();
+		let r_long = reference(&mut ref_eng, &long);
+		(r_short, r_long)
+	};
+
+	let mut eng =
+		QwenEngine::load_with_slots(&dir, CTX, 2, PlePlacement::Vram, 2).expect("load 2-slot");
+	let decode_batched = |eng: &mut QwenEngine, seeds: &[u32]| -> Vec<Vec<u32>> {
+		let mut seqs: Vec<Vec<u32>> = seeds.iter().map(|&t| vec![t]).collect();
+		for _ in 0..STEPS {
+			let inputs: Vec<[u32; 1]> = seqs.iter().map(|s| [*s.last().unwrap()]).collect();
+			let groups: Vec<(usize, &[u32], StepMode)> = inputs
+				.iter()
+				.enumerate()
+				.map(|(slot, t)| (slot, t.as_slice(), StepMode::DecodeOne(SampleTopK::None)))
+				.collect();
+			let out = eng.step(&groups).expect("batched decode");
+			assert_eq!(out.len(), 2);
+			for (slot, row) in out.iter().enumerate() {
+				seqs[slot].push(row.token);
+			}
+		}
+		seqs
+	};
+
+	// Short chat prompts, one per slot, decoded together.
+	for slot in 0..2 {
+		ServeBackend::reset(&mut eng, slot);
+	}
+	let mut seeds = Vec::new();
+	for (slot, p) in short.iter().enumerate() {
+		let out = eng
+			.step(&[(slot, p.as_slice(), StepMode::PrefillLast(SampleTopK::None))])
+			.expect("short prefill");
+		seeds.push(out[0].token);
+	}
+	let got = decode_batched(&mut eng, &seeds);
+	for (slot, (got, want)) in got.iter().zip(&ref_short).enumerate() {
+		assert_eq!(got, want, "slot {slot} short-prompt batched decode diverged: {got:?} vs {want:?}");
+	}
+
+	// Same 2100-token prompt on both slots: slot 0 keeps the identity page map, slot 1 a paged
+	// one, and both carry their own PLE and QSA-indexer state.
+	for slot in 0..2 {
+		ServeBackend::reset(&mut eng, slot);
+	}
+	let mut seeds = Vec::new();
+	for slot in 0..2 {
+		let out = eng
+			.step(&[(slot, long.as_slice(), StepMode::PrefillLast(SampleTopK::None))])
+			.expect("long prefill");
+		seeds.push(out[0].token);
+	}
+	let got = decode_batched(&mut eng, &seeds);
+	for (slot, got) in got.iter().enumerate() {
+		assert_eq!(
+			got, &ref_long,
+			"slot {slot} QSA-sparse decode diverged from the single-slot reference"
+		);
+	}
+	eprintln!(
+		"35B multi-slot parity ok: short chat prompts + {} token sparse-indexer prompt, {STEPS} batched steps",
+		long.len()
+	);
+}

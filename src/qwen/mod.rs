@@ -70,9 +70,15 @@ impl PleHasher {
 	/// Hash a sequence of tokens into `tokens.len() * 16` row indices, advancing internal state
 	/// when `commit` is true.
 	pub fn hash_tokens(&mut self, tokens: &[u32], commit: bool) -> Vec<i64> {
+		let mut out = Vec::with_capacity(tokens.len() * PLE_HEADS);
+		self.hash_tokens_into(tokens, commit, &mut out);
+		out
+	}
+
+	/// Append the row indices for `tokens` to `out`, with the same state rules as `hash_tokens`.
+	pub fn hash_tokens_into(&mut self, tokens: &[u32], commit: bool, out: &mut Vec<i64>) {
 		let mut p1 = self.prev1;
 		let mut p2 = self.prev2;
-		let mut out = Vec::with_capacity(tokens.len() * PLE_HEADS);
 		for &tok in tokens {
 			let s0 = tok as i64;
 			let mix2 = (s0 * self.mult[0]) ^ (p1 * self.mult[1]);
@@ -95,6 +101,5 @@ impl PleHasher {
 			self.prev1 = p1;
 			self.prev2 = p2;
 		}
-		out
 	}
 }
