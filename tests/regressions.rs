@@ -1181,3 +1181,49 @@ fn concurrent_slots_decode_in_one_batched_step() {
 	);
 	assert!(logit_reads.load(std::sync::atomic::Ordering::Relaxed) == 0);
 }
+
+#[test]
+fn multi_slot_admission_reserves_the_unprefilled_prompt() {
+	let tok = byte_tok();
+	let (tx, rx) = std::sync::mpsc::channel();
+	let mut outs = Vec::new();
+	for prompt_len in [40usize, 30, 20] {
+		let (events, out) = std::sync::mpsc::channel();
+		tx
+			.send(sched::Job {
+				prompt: vec![1u32; prompt_len],
+				max_tokens: 3,
+				sampling: defaults(),
+				stop: Vec::new(),
+				logprobs: None,
+				tx: events,
+			})
+			.unwrap();
+		outs.push(out);
+	}
+	let logit_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+	let driver = sched::Driver::new(
+		engine::Engine::new(logit_reads),
+		tok,
+		2,
+		sched::Config { draft_n: 0, ctx: 64, chunk: 16 },
+	);
+	let thread = std::thread::spawn(move || driver.run(rx));
+	let finish = |out: &mut std::sync::mpsc::Receiver<sched::Event>| -> Result<usize, sched::Error> {
+		loop {
+			match out.recv_timeout(std::time::Duration::from_secs(2)).unwrap() {
+				sched::Event::Text(_) | sched::Event::Logprobs(_) => {}
+				sched::Event::Done(d) => return Ok(d.completion_tokens),
+				sched::Event::Error(e) => return Err(e),
+			}
+		}
+	};
+	// ctx 64: job 0 (40 tokens) reserves 41, so job 1 (30 tokens, needs 31) is refused while
+	// job 2 (20 tokens, needs 21) still fits beside job 0.
+	let (mut out0, mut out1, mut out2) = (outs.remove(0), outs.remove(0), outs.remove(0));
+	assert_eq!(finish(&mut out1).unwrap_err(), sched::Error::AtCapacity);
+	assert_eq!(finish(&mut out0).unwrap(), 3);
+	assert_eq!(finish(&mut out2).unwrap(), 3);
+	drop(tx);
+	thread.join().unwrap();
+}

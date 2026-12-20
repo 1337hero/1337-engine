@@ -388,13 +388,8 @@ impl<E: ServeBackend> Driver<E> {
 	fn prefill(&mut self, i: usize, max_rows: usize) -> Result<(), Error> {
 		let a = self.slots[i].active.as_ref().expect("driver steps only active slots");
 		let want = max_rows.min(a.job.prompt.len() - a.fed);
-		let room = self.make_room(want, None);
-		if room == 0 {
-			self.finish(i, "length");
-			return Ok(());
-		}
-		let a = self.slots[i].active.as_ref().expect("driver steps only active slots");
-		let chunk: Vec<u32> = a.job.prompt[a.fed..a.fed + want.min(room)].to_vec();
+		// `want` rows are this sequence's admission reservation; other slots cannot eat them.
+		let chunk: Vec<u32> = a.job.prompt[a.fed..a.fed + want].to_vec();
 		let is_final = a.fed + chunk.len() == a.job.prompt.len();
 		let mode = if is_final {
 			StepMode::PrefillLast(SampleTopK::for_job(&a.job.sampling, a.job.logprobs))
@@ -608,9 +603,26 @@ impl<E: ServeBackend> Driver<E> {
 		}));
 	}
 
+	/// Tokens promised to sequences: what their state holds plus the still-unfed prompt of a
+	/// slot that is prefilling. Counting the unfinished prompt keeps a second admission (or a
+	/// decoding slot's growth) from taking rows a prefilling slot is about to need.
+	fn reserved(&self) -> usize {
+		self
+			.slots
+			.iter()
+			.map(|s| {
+				let cached = s.cached.len();
+				match &s.active {
+					Some(a) if a.last.is_none() => cached + (a.job.prompt.len() - a.fed),
+					_ => cached,
+				}
+			})
+			.sum()
+	}
+
 	/// Free KV slots: the pool is one, shared by every sequence.
 	fn free(&self) -> usize {
-		self.cfg.ctx - self.slots.iter().map(|s| s.cached.len()).sum::<usize>()
+		self.cfg.ctx.saturating_sub(self.reserved())
 	}
 
 	/// Try to have `rows` free KV slots by dropping the cached state of idle sequences
