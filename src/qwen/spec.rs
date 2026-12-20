@@ -4,7 +4,7 @@ use crate::hip;
 use crate::qwen::dflash::{DF2_BLOCK, DF2_DRAFT_K};
 use crate::sched::SampleTopK;
 
-use super::engine::{MAX_BATCH, QwenEngine, VERIFY_MAX_BATCH};
+use super::engine::{MAX_BATCH, QwenEngine, Row, VERIFY_MAX_BATCH};
 use super::forward::HeadMode;
 
 impl QwenEngine {
@@ -19,9 +19,13 @@ impl QwenEngine {
 		if tokens.is_empty() || tokens.len() > VERIFY_MAX_BATCH {
 			return Err(format!("verify block len {} out of 1..={VERIFY_MAX_BATCH}", tokens.len()));
 		}
+		assert_eq!(self.n_slots, 1, "verify snapshots and commit are single-slot");
 		let capture_taps = self.drafter.is_some();
-		let (am, _) = self.forward_inner(
-			tokens,
+		let pos0 = self.slot_pos[0];
+		let rows: Vec<Row> =
+			tokens.iter().enumerate().map(|(i, &token)| Row { token, slot: 0, pos: pos0 + i }).collect();
+		let (am, _) = self.forward_rows(
+			&rows,
 			HeadMode::AllRows { want_logits: false, sample_k },
 			false,
 			capture_taps,
@@ -33,7 +37,8 @@ impl QwenEngine {
 	/// Commit the first `n_accept` (`1..=tokens.len()`) tokens of the last `verify_block` call.
 	pub fn commit_verify(&mut self, tokens: &[u32], n_accept: usize) {
 		assert!((1..=tokens.len().min(VERIFY_MAX_BATCH)).contains(&n_accept));
-		let pos0 = self.pos;
+		assert_eq!(self.n_slots, 1, "verify snapshots and commit are single-slot");
+		let pos0 = self.slot_pos[0];
 		if let Some(h) = &mut self.ple_hasher {
 			let _ = h.hash_tokens(&tokens[..n_accept], true);
 		}
@@ -111,7 +116,7 @@ impl QwenEngine {
 				dr.store_context_rank(ri, r.tap_buf.ptr(), MAX_BATCH, n_accept, pos0, false);
 			}
 		}
-		self.pos += n_accept;
+		self.slot_pos[0] += n_accept;
 	}
 
 	pub fn draft_tokens(&mut self, anchor: u32, n: usize) -> Vec<u32> {
@@ -123,7 +128,7 @@ impl QwenEngine {
 		if n == 0 {
 			return Vec::new();
 		}
-		let pos0 = self.pos;
+		let pos0 = self.slot_pos[0];
 
 		if self.draft_graphs.is_empty() {
 			self.sync_all();

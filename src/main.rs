@@ -41,7 +41,7 @@ usage: 1337-engine <command> <model-dir|model.fitq> [args]
                                   fp32 CPU QSA indexer ground truth (default /tmp/qsa_oracle)
   parity   <out-dir>              fp32 CPU oracle checkpoints, same layout as dump-oracle
   serve    [flags]                OpenAI / Anthropic / llama-native HTTP server
-             --host H --port P --ctx N --alias NAME
+             --host H --port P --ctx N --alias NAME --slots N
              --draft <dir> --draft-n K --no-draft --no-think --tp N --ple-host
   kbench   [flags]                graph-timed cold-MALL kernel microbenchmarks
              --kernel NAME --verify-only --bench-only --iters N --trials N"
@@ -114,6 +114,14 @@ fn load_engine(
 	let tp = parse_tp(args)?;
 	let ple = ple_placement_from(args);
 	qwen::engine::QwenEngine::load(dir, max_ctx, tp, ple)
+}
+
+fn load_serve_engine(
+	dir: &Path, max_ctx: usize, args: &[String], n_slots: usize,
+) -> Result<qwen::engine::QwenEngine, String> {
+	let tp = parse_tp(args)?;
+	let ple = ple_placement_from(args);
+	qwen::engine::QwenEngine::load_with_slots(dir, max_ctx, tp, ple, n_slots)
 }
 
 fn think_kwargs(args: &[String]) -> serde_json::Map<String, serde_json::Value> {
@@ -1140,7 +1148,17 @@ fn serve_cmd(dir: &Path, args: &[String]) -> ExitCode {
 	let port = num("--port", 8996);
 	let ctx = num("--ctx", 65536);
 	let host = opt(args, "--host").unwrap_or("127.0.0.1");
-	let draft_n = if args.iter().any(|a| a == "--no-draft") { 0 } else { num("--draft-n", 7).min(7) };
+	let slots = num("--slots", 1);
+	let requested_draft =
+		if args.iter().any(|a| a == "--no-draft") { 0 } else { num("--draft-n", 7).min(7) };
+	let draft_n = if slots > 1 {
+		if requested_draft > 0 {
+			eprintln!("--slots {slots}: speculative drafting is single-slot, serving with draft 0");
+		}
+		0
+	} else {
+		requested_draft
+	};
 	let draft_path = if draft_n == 0 { None } else { auto_drafter_path(dir, args) };
 
 	let tok_driver = match tokenizer::Tokenizer::from_model_dir(dir) {
@@ -1157,7 +1175,7 @@ fn serve_cmd(dir: &Path, args: &[String]) -> ExitCode {
 			return ExitCode::FAILURE;
 		}
 	};
-	let mut eng = match load_engine(dir, ctx, args) {
+	let mut eng = match load_serve_engine(dir, ctx, args, slots) {
 		Ok(e) => e,
 		Err(e) => {
 			eprintln!("load: {e}");
@@ -1191,7 +1209,7 @@ fn serve_cmd(dir: &Path, args: &[String]) -> ExitCode {
 		default_kwargs: think_kwargs(args),
 		defaults,
 		jobs,
-		n_slots: 1,
+		n_slots: slots,
 		ctx_size: ctx,
 	});
 	let listener = match std::net::TcpListener::bind((host, port as u16)) {
@@ -1202,13 +1220,13 @@ fn serve_cmd(dir: &Path, args: &[String]) -> ExitCode {
 		}
 	};
 	eprintln!(
-		"listening on http://{host}:{port} ({model_type} fitq tp={tp}, ctx {ctx}, slots 1, draft {effective_draft})"
+		"listening on http://{host}:{port} ({model_type} fitq tp={tp}, ctx {ctx}, slots {slots}, draft {effective_draft})"
 	);
 	std::thread::spawn(move || server::serve(listener, shared));
 	sched::Driver::new(
 		eng,
 		tok_driver,
-		1,
+		slots,
 		sched::Config { draft_n: effective_draft, ctx, chunk: 512 },
 	)
 	.run(rx);
