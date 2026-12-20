@@ -181,7 +181,8 @@ unsafe extern "C" {
 	);
 	pub fn fk_gdn_conv(
 		s: Stream, qkv_in: *const f32, conv_w: *const u16, conv_state: *mut f32, verify_dst: *mut f32,
-		qkv_out: *mut f32, conv_dim: i32, in_stride: i32, b: i32, state_pos_ptr: *const i32, commit: i32,
+		qkv_out: *mut f32, conv_dim: i32, in_stride: i32, b: i32, pos_ptr: *const i32,
+		slot_ptr: *const i32, slot_stride: i32, contiguous: i32, commit: i32,
 	);
 	pub fn fk_gdn_wy_prefill(
 		s: Stream, state: *mut u16, qkv: *const f32, z: *const f32, a_in: *const f32, b_in: *const f32,
@@ -190,13 +191,14 @@ unsafe extern "C" {
 		hv: i32, z_stride: i32, ab_stride: i32, b: i32, eps: f32, gate_is_silu: i32,
 	);
 	/// Returns 1 when the out_proj's rotated quant rode the norm/gate launch, 0 otherwise.
+	#[allow(clippy::too_many_arguments)]
 	pub fn fk_gdn_step(
 		s: Stream, state: *mut u16, verify_k: *mut f32, verify_v: *mut f32, verify_db: *mut f32,
 		qkv: *const f32, z: *const f32, a_in: *const f32, b_in: *const f32, a_log: *const u16,
 		dt_bias: *const u16, norm_w: *const u16, out: *mut f32, hk: i32, hv: i32, z_stride: i32,
 		ab_stride: i32, b: i32, eps: f32, commit: i32, gate_is_silu: i32, q_sign: *const u32,
 		q_xq: *mut i8, q_xd: *mut f32, q_xtot: *mut f32, q_xs: i32, q_done: *mut u32, spin_limit: i32,
-		err: *mut i32,
+		err: *mut i32, slot_ptr: *const i32, slot_stride: i32,
 	) -> i32;
 	#[allow(clippy::too_many_arguments)]
 	pub fn fk_commit_verify(
@@ -212,20 +214,24 @@ unsafe extern "C" {
 		s: Stream, ring: *mut f32, src: *const f32, dim: i32, src_stride: i32, ring_len: i32, pos0: i32,
 		n_accept: i32,
 	);
+	#[allow(clippy::too_many_arguments)]
 	pub fn fk_qsa_prep(
 		s: Stream, qg_in: *const f32, k_in: *const f32, v_in: *const f32, q_nw: *const u16,
 		k_nw: *const u16, q_out: *mut f32, kc: *mut u16, vc: *mut u16, hq: i32, hkv: i32, kv_stride: i32,
-		pos0_ptr: *const i32, rotary_dim: i32, rope_theta: f32, b: i32, eps: f32, commit: i32,
+		pos_ptr: *const i32, slot_ptr: *const i32, page_table: *const i32, pages_per_slot: i32,
+		rotary_dim: i32, rope_theta: f32, b: i32, eps: f32, commit: i32,
 	);
+	#[allow(clippy::too_many_arguments)]
 	pub fn fk_qsa_attn(
 		s: Stream, q_in: *const f32, qg_in: *const f32, kc: *const u16, vc: *const u16, out: *mut f32,
 		hq: i32, hkv: i32, q_head_start: i32, kv_head_start: i32, kv_group_size: i32,
-		pos0_ptr: *const i32, b: i32,
+		pos_ptr: *const i32, slot_ptr: *const i32, page_table: *const i32, pages_per_slot: i32, b: i32,
 	);
+	#[allow(clippy::too_many_arguments)]
 	pub fn fk_qsa_attn_split4(
 		s: Stream, q_in: *const f32, qg_in: *const f32, kc: *const u16, vc: *const u16, out: *mut f32,
 		hq: i32, hkv: i32, q_head_start: i32, kv_head_start: i32, kv_group_size: i32,
-		pos0_ptr: *const i32, b: i32,
+		pos_ptr: *const i32, slot_ptr: *const i32, page_table: *const i32, pages_per_slot: i32, b: i32,
 	);
 	pub fn fk_qsa_idx_qk(
 		s: Stream, qk_in: *const f32, q_nw: *const u16, q_out: *mut f32, k_out: *mut f32,

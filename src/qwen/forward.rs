@@ -10,7 +10,7 @@ use crate::qwen::weights::{AttnWeights, FfnWeights, FinalNormWeights, ResidualWe
 use crate::sched::SampleTopK;
 
 use super::engine::{
-	MAX_BATCH, QwenEngine, RankTopK, SAMPLE_K_MAX, SAMPLE_ROWS_MAX, VERIFY_MAX_BATCH,
+	MAX_BATCH, MAX_SLOTS, QwenEngine, RankTopK, Row, SAMPLE_K_MAX, SAMPLE_ROWS_MAX, VERIFY_MAX_BATCH,
 };
 
 /// Controls which rows run through final norm, `lm_head`, and `fk_argmax`.
@@ -34,6 +34,9 @@ pub(super) struct GraphKey {
 	commit: bool,
 	capture_taps: bool,
 	qsa_sparse: bool,
+	/// Rows are consecutive tokens of one slot (taps chain through the batch) rather than
+	/// independent slots.
+	contiguous: bool,
 }
 
 impl QwenEngine {
@@ -52,13 +55,27 @@ impl QwenEngine {
 	pub(super) fn forward_chunk_with_head(
 		&mut self, tokens: &[u32], head: HeadMode, dumps: Option<&mut BTreeMap<String, Vec<f32>>>,
 	) -> Result<(Vec<u32>, Vec<f32>), String> {
-		let window = self.tap_window(tokens.len());
-		let capture_taps = self.drafter.is_some() && window.is_some();
-		let res = self.forward_inner(tokens, head, true, capture_taps, dumps)?;
+		self.forward_chunk_slot(0, tokens, head, dumps)
+	}
+
+	/// Run one contiguous chunk of `tokens` for `slot`, committing its state, and advance the
+	/// slot's position.
+	pub(super) fn forward_chunk_slot(
+		&mut self, slot: usize, tokens: &[u32], head: HeadMode,
+		dumps: Option<&mut BTreeMap<String, Vec<f32>>>,
+	) -> Result<(Vec<u32>, Vec<f32>), String> {
+		assert!(slot < self.n_slots, "slot {slot} out of range for {} slots", self.n_slots);
+		let window =
+			if self.drafter.is_some() && slot == 0 { self.tap_window(tokens.len()) } else { None };
+		let capture_taps = window.is_some();
+		let pos0 = self.slot_pos[slot];
+		let rows: Vec<Row> =
+			tokens.iter().enumerate().map(|(i, &token)| Row { token, slot, pos: pos0 + i }).collect();
+		let res = self.forward_rows(&rows, head, true, capture_taps, dumps)?;
 		if let (true, Some((row_off, rows))) = (capture_taps, window) {
-			self.pending_taps = Some((row_off, rows, self.pos + row_off));
+			self.pending_taps = Some((row_off, rows, pos0 + row_off));
 		}
-		self.pos += tokens.len();
+		self.slot_pos[slot] += tokens.len();
 		Ok(res)
 	}
 
@@ -152,6 +169,7 @@ impl QwenEngine {
 	fn launch_rank_attn_core(
 		&self, rank_idx: usize, l: usize, gdn_idx: usize, qsa_idx: usize, b: usize, commit: bool,
 		capture_taps: bool, qsa_sparse: bool, pending_p2p_bf16: bool, push_bf16: bool, defer_push: bool,
+		contiguous: bool, first_slot: usize,
 	) -> Option<super::engine::PushSide> {
 		let r = &self.ranks[rank_idx];
 		let hidden = self.geom.hidden;
@@ -194,8 +212,9 @@ impl QwenEngine {
 				// SAFETY: all GDN weight, state, and scratch buffers live on `r.dev`.
 				unsafe {
 					let gdn_conv_ring = self.geom.gdn_conv_k - 1;
-					let gdn_conv_state = r.gdn_conv_states.ptr().add(gdn_idx * gdn_conv_ring * conv_dim);
-					let gdn_state = r.gdn_states.ptr().add(gdn_idx * r.gdn_state_elems);
+					let gdn_conv_slot = gdn_conv_ring * conv_dim;
+					let gdn_conv_state = r.gdn_conv_states.ptr().add(gdn_idx * self.n_slots * gdn_conv_slot);
+					let gdn_state = r.gdn_states.ptr().add(gdn_idx * self.n_slots * r.gdn_state_elems);
 					let verify_conv_dst = if commit {
 						std::ptr::null_mut()
 					} else {
@@ -222,12 +241,16 @@ impl QwenEngine {
 						qkvz_stride as i32,
 						b as i32,
 						r.pos_buf.ptr(),
+						r.slot_buf.ptr(),
+						i32::try_from(gdn_conv_slot).expect("conv state stride overflow"),
+						i32::from(contiguous),
 						i32::from(commit),
 					);
 					if b >= 64 && commit {
+						assert!(contiguous, "prefill chunks run one slot");
 						hip::fk_gdn_wy_prefill(
 							r.s,
-							gdn_state,
+							gdn_state.add(first_slot * r.gdn_state_elems),
 							r.qkv_out.ptr(),
 							r.qkv_in.ptr().add(conv_dim),
 							r.ab_buf.ptr(),
@@ -295,6 +318,8 @@ impl QwenEngine {
 							r.quant_done.ptr(),
 							hip::P2P_DEFAULT_SPIN,
 							r.err.ptr(),
+							r.slot_buf.ptr(),
+							i32::try_from(r.gdn_state_elems).expect("gdn state stride overflow"),
 						) != 0;
 					}
 				}
@@ -327,8 +352,11 @@ impl QwenEngine {
 				Self::run_proj(r, &attn.q_proj, r.mixed.ptr(), r.qkv_in.ptr(), b, !q_done);
 				Self::run_paired_proj(r, &attn.kv_proj, r.mixed.ptr(), r.kv_buf.ptr(), kv_half, b);
 
+				let pages_per_slot =
+					i32::try_from(self.kv.pages_per_slot).expect("KV page table stride overflow");
+
 				// SAFETY: all KV cache, QSA indexer, and scratch buffers live on `r.dev`,
-				// and `pos0 + b <= self.max_ctx` was validated at entry.
+				// and every row's position was validated against `self.max_ctx` at entry.
 				unsafe {
 					hip::fk_qsa_prep(
 						r.s,
@@ -344,6 +372,9 @@ impl QwenEngine {
 						attn.hkv_local as i32,
 						kv_stride as i32,
 						r.pos_buf.ptr(),
+						r.slot_buf.ptr(),
+						r.kv_page_table.ptr(),
+						pages_per_slot,
 						self.geom.rotary_dim as i32,
 						self.geom.rope_theta,
 						b as i32,
@@ -456,6 +487,9 @@ impl QwenEngine {
 							attn.kv_head_start as i32,
 							attn.kv_group_size as i32,
 							r.pos_buf.ptr(),
+							r.slot_buf.ptr(),
+							r.kv_page_table.ptr(),
+							pages_per_slot,
 							b as i32,
 						);
 					}
@@ -886,7 +920,7 @@ impl QwenEngine {
 		}
 	}
 
-	fn launch_rank_full(&self, rank_idx: usize, key: GraphKey) {
+	fn launch_rank_full(&self, rank_idx: usize, key: GraphKey, first_slot: usize) {
 		self.launch_rank_embed(rank_idx, key.b);
 		let use_bf16 = self.can_use_p2p_bf16(key.b);
 		let fuse_hc = self.can_fuse_hc_recv(key.b);
@@ -925,6 +959,8 @@ impl QwenEngine {
 				pending_p2p,
 				use_bf16,
 				defer_push,
+				key.contiguous,
+				first_slot,
 			);
 			pending_p2p = false;
 			if is_full {
@@ -979,26 +1015,35 @@ impl QwenEngine {
 		(pushes, recvs)
 	}
 
-	/// Run one chunk through every layer, plus optional final mixer and `lm_head` per `head`.
-	pub(super) fn forward_inner(
-		&mut self, tokens: &[u32], head: HeadMode, commit: bool, capture_taps: bool,
+	/// Run one batch of rows through every layer, plus optional final mixer and `lm_head` per
+	/// `head`. Rows carry their own slot and position; consecutive rows of one slot chain their
+	/// taps and share the page table walk, independent rows of a batched decode do not.
+	pub(super) fn forward_rows(
+		&mut self, rows: &[Row], head: HeadMode, commit: bool, capture_taps: bool,
 		mut dumps: Option<&mut BTreeMap<String, Vec<f32>>>,
 	) -> Result<(Vec<u32>, Vec<f32>), String> {
 		self.flush_pending_taps();
-		let b = tokens.len();
+		let b = rows.len();
 		if b == 0 || b > MAX_BATCH {
 			return Err(format!("chunk size {b} out of range 1..={MAX_BATCH}"));
 		}
 		let vocab = self.geom.vocab;
-		if let Some(&bad) = tokens.iter().find(|&&t| t as usize >= vocab) {
-			return Err(format!("token id {bad} out of range (vocab size {vocab})"));
+		if let Some(row) = rows.iter().find(|r| r.token as usize >= vocab) {
+			return Err(format!("token id {} out of range (vocab size {vocab})", row.token));
 		}
-		if self.pos + b > self.max_ctx {
-			return Err(format!("context {} exceeds max_ctx {}", self.pos + b, self.max_ctx));
+		if let Some(row) = rows.iter().find(|r| r.slot >= self.n_slots) {
+			return Err(format!("slot {} out of range ({} slots)", row.slot, self.n_slots));
+		}
+		if let Some(row) = rows.iter().find(|r| r.pos >= self.max_ctx) {
+			return Err(format!("position {} exceeds max_ctx {}", row.pos, self.max_ctx));
+		}
+		let contiguous =
+			rows.iter().enumerate().all(|(i, r)| r.pos == rows[0].pos + i && r.slot == rows[0].slot);
+		if !commit && !contiguous {
+			// Verify snapshots hold one sequence's rows.
+			return Err("uncommitted forward requires one contiguous slot".into());
 		}
 
-		let pos0 = self.pos;
-		let pos_i32 = [i32::try_from(pos0).expect("pos0 overflow")];
 		let hidden = self.geom.hidden;
 		let hc_dim = self.geom.hc_dim();
 		let (head_b, row_off, want_logits, sample_k) = match head {
@@ -1007,12 +1052,33 @@ impl QwenEngine {
 			HeadMode::AllRows { want_logits, sample_k } => (b, 0, want_logits, sample_k),
 		};
 		let qsa_sparse = match self.geom.attn {
-			AttnKind::Qsa { budget, .. } => pos0 + b > budget,
+			AttnKind::Qsa { budget, .. } => rows[b - 1].pos + 1 > budget,
 			AttnKind::DenseGqa => false,
 		};
 
-		let tok_i32: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
-		let ple_ids = self.ple_hasher.as_mut().map(|h| h.hash_tokens(tokens, commit));
+		let tok_i32: Vec<i32> = rows.iter().map(|r| r.token as i32).collect();
+		let pos_i32: Vec<i32> =
+			rows.iter().map(|r| i32::try_from(r.pos).expect("pos overflow")).collect();
+		let slot_i32: Vec<i32> =
+			rows.iter().map(|r| i32::try_from(r.slot).expect("slot overflow")).collect();
+		let ple_tokens: Vec<u32> = rows.iter().map(|r| r.token).collect();
+		let ple_ids = self.ple_hasher.as_mut().map(|h| h.hash_tokens(&ple_tokens, commit));
+
+		// Allocate KV pages for every written row position before the kernels read the tables.
+		let mut max_end = [0usize; MAX_SLOTS];
+		for r in rows {
+			let end = &mut max_end[r.slot];
+			*end = (*end).max(r.pos + 1);
+		}
+		let mut page_uploads: Vec<(usize, usize, usize)> = Vec::new();
+		for (slot, &end) in max_end.iter().enumerate().take(self.n_slots) {
+			if end == 0 {
+				continue;
+			}
+			if let Some((old, new)) = self.kv.prepare(slot, end)? {
+				page_uploads.push((slot, old, new));
+			}
+		}
 
 		// The bf16 push counter is one per rank but the recv counter is per row: a forward
 		// with fewer rows leaves the unused rows' recv counters stale, so a later wider
@@ -1028,11 +1094,20 @@ impl QwenEngine {
 
 		for r in &self.ranks {
 			hip::set_device(r.dev);
-			// SAFETY: `tok_i32`, `pos_i32`, and `ple_ids` remain live until `hip::sync(r.s)`
-			// completes near the end of `forward_inner`.
+			// SAFETY: `tok_i32`, `pos_i32`, `slot_i32`, `ple_ids`, and the page table slices in
+			// `self.kv` remain live and unmodified until `hip::sync(r.s)` completes near the end
+			// of this function.
 			unsafe {
 				r.tok_buf.upload(&tok_i32, r.s);
 				r.pos_buf.upload(&pos_i32, r.s);
+				r.slot_buf.upload(&slot_i32, r.s);
+				for &(slot, old, new) in &page_uploads {
+					r.kv_page_table.upload_at(
+						slot * self.kv.pages_per_slot + old,
+						&self.kv.slot_pages[slot][old..new],
+						r.s,
+					);
+				}
 				if let Some(ids) = &ple_ids {
 					r.ple_row_ids.upload(ids, r.s);
 				}
@@ -1044,7 +1119,8 @@ impl QwenEngine {
 			&& ((!commit && b <= VERIFY_MAX_BATCH) || (commit && (b == 1 || (b <= 8 && head_b == b))));
 
 		if can_graph {
-			let key = GraphKey { b, head_b, row_off, sample_k, commit, capture_taps, qsa_sparse };
+			let key =
+				GraphKey { b, head_b, row_off, sample_k, commit, capture_taps, qsa_sparse, contiguous };
 			if !self.graphs.contains_key(&key) {
 				self.sync_all();
 				let mut per_rank = Vec::with_capacity(self.ranks.len());
@@ -1056,7 +1132,7 @@ impl QwenEngine {
 					// `self.ranks` outlive `self.graphs` (cleared before `stream_destroy` in Drop).
 					let g = unsafe {
 						hip::CapturedGraph::capture(s, |_| {
-							self.launch_rank_full(ri, key);
+							self.launch_rank_full(ri, key, rows[0].slot);
 						})
 					};
 					per_rank.push(g);
@@ -1066,8 +1142,8 @@ impl QwenEngine {
 			let per_rank = &self.graphs[&key];
 			for (r, g) in self.ranks.iter().zip(per_rank.iter()) {
 				hip::set_device(r.dev);
-				// SAFETY: `tok_buf`/`pos_buf`/`ple_row_ids` uploads were queued earlier on `r.s`,
-				// and all captured buffers remain live across the launch.
+				// SAFETY: `tok_buf`/`pos_buf`/`slot_buf`/`ple_row_ids`/page table uploads were queued
+				// earlier on `r.s`, and all captured buffers remain live across the launch.
 				unsafe { g.launch(r.s) };
 			}
 		} else {
@@ -1125,6 +1201,8 @@ impl QwenEngine {
 						false,
 						use_bf16,
 						false,
+						contiguous,
+						rows[0].slot,
 					);
 				}
 				if is_full {

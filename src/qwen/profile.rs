@@ -508,6 +508,8 @@ impl QwenEngine {
 						std::ptr::null_mut(),
 						hip::P2P_DEFAULT_SPIN,
 						std::ptr::null_mut(),
+						std::ptr::null(),
+						0,
 					);
 				}
 			}),

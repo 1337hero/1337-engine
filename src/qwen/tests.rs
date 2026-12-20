@@ -449,7 +449,7 @@ fn qwen4_qsa_decode_latency_flat() {
 	let mut eng = QwenEngine::load(dir, max_ctx, 2, PlePlacement::Vram).unwrap();
 	let mut tps_at = Vec::new();
 	for &ctx in &[1024usize, 8192, 32768, 65536] {
-		let have = eng.pos;
+		let have = eng.pos();
 		if ctx > have {
 			eng.prefill(&ids[have..ctx]).unwrap();
 		}
@@ -830,4 +830,98 @@ fn qwen4_gpu_sampling_parity_and_speed() {
 		"qwen4 8-row sampled verify overhead (top_k=40, top_p=0.9): CPU 1MB DtoH+sort={cpu_ms:.2} ms -> GPU={gpu_ms:.2} ms ({:.1}x faster)",
 		cpu_ms / gpu_ms
 	);
+}
+
+#[test]
+#[ignore = "requires 2x ROCm GPUs and the Qwen3.8-27B-FITQ checkpoint"]
+fn qwen38_27b_batch_decode_parity() {
+	use crate::sched::{SampleTopK, ServeBackend, StepMode};
+	let dir = std::path::PathBuf::from(
+		std::env::var("QWEN38_MODEL_DIR")
+			.unwrap_or_else(|_| "/home/mikekey/models/fitq/qwen/Qwen3.8-27B-FITQ".into()),
+	);
+	let tok = Tokenizer::from_model_dir(&dir).expect("tokenizer");
+	let tmpl = ChatTemplate::from_model_dir(&dir).expect("chat template");
+	let mut kw = serde_json::Map::new();
+	kw.insert("enable_thinking".into(), serde_json::Value::Bool(false));
+	let prompt = |text: &str| {
+		let msgs = serde_json::json!([{"role": "user", "content": text}]);
+		tmpl.encode(&tok, &msgs, None, &kw).expect("encode")
+	};
+	let prompts = [
+		prompt("What is the capital of France? Answer in one word."),
+		prompt("Name three prime numbers under twenty, separated by commas."),
+	];
+	// 12 steps crosses the 16-token KV page boundary at position 32 for both slots.
+	const STEPS: usize = 12;
+
+	let mut reference: Vec<Vec<u32>> = Vec::new();
+	{
+		let mut eng = QwenEngine::load(&dir, 1024, 2, PlePlacement::Vram).expect("load reference");
+		for p in &prompts {
+			eng.reset();
+			let mut seq = vec![eng.prefill(p).expect("reference prefill")];
+			for _ in 0..STEPS {
+				let next = *seq.last().unwrap();
+				let (am, _) = eng.forward_chunk(&[next], false, None).expect("reference decode");
+				seq.push(am[0]);
+			}
+			reference.push(seq);
+		}
+	}
+
+	// One slot of a 2-slot engine decoded alone: exercises the non-identity page table and
+	// per-slot state without batching rows.
+	{
+		let mut eng =
+			QwenEngine::load_with_slots(&dir, 1024, 2, PlePlacement::Vram, 2).expect("load 2-slot");
+		for (i, p) in prompts.iter().enumerate() {
+			ServeBackend::reset(&mut eng, 1);
+			let out =
+				eng.step(&[(1, p.as_slice(), StepMode::PrefillLast(SampleTopK::None))]).expect("slot prefill");
+			let mut seq = vec![out[0].token];
+			for _ in 0..STEPS {
+				let t = *seq.last().unwrap();
+				let out = eng.step(&[(1, &[t], StepMode::DecodeOne(SampleTopK::None))]).expect("slot decode");
+				seq.push(out[0].token);
+			}
+			assert_eq!(
+				&seq, &reference[i],
+				"prompt {i} alone on slot 1 of a 2-slot engine diverged from the reference"
+			);
+		}
+	}
+
+	let mut eng =
+		QwenEngine::load_with_slots(&dir, 1024, 2, PlePlacement::Vram, 2).expect("load 2-slot");
+	let mut seqs: Vec<Vec<u32>> = Vec::new();
+	for (slot, p) in prompts.iter().enumerate() {
+		let out = eng
+			.step(&[(slot, p.as_slice(), StepMode::PrefillLast(SampleTopK::None))])
+			.expect("batched prefill");
+		assert_eq!(out.len(), 1, "PrefillLast scores one row for slot {slot}");
+		seqs.push(vec![out[0].token]);
+	}
+	for step in 0..STEPS {
+		let inputs: Vec<[u32; 1]> = seqs.iter().map(|s| [*s.last().unwrap()]).collect();
+		let groups: Vec<(usize, &[u32], StepMode)> = inputs
+			.iter()
+			.enumerate()
+			.map(|(slot, t)| (slot, t.as_slice(), StepMode::DecodeOne(SampleTopK::None)))
+			.collect();
+		let out = eng.step(&groups).expect("batched decode");
+		assert_eq!(out.len(), 2, "batched decode scores one row per slot");
+		for (slot, row) in out.iter().enumerate() {
+			seqs[slot].push(row.token);
+		}
+		eprintln!("batched step {step}: [{}] / [{}]", seqs[0][step + 1], seqs[1][step + 1]);
+	}
+	for slot in 0..2 {
+		assert_eq!(
+			seqs[slot], reference[slot],
+			"slot {slot} batched decode diverged from the single-slot run: {:?} vs {:?}",
+			seqs[slot], reference[slot]
+		);
+		eprintln!("slot {slot} ({} prompt tokens): {:?}", prompts[slot].len(), tok.decode(&seqs[slot]));
+	}
 }

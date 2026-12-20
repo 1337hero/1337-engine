@@ -565,6 +565,8 @@ fn unpinned_kernels_match_cpu_reference() {
 				ptr::null_mut(),
 				P2P_DEFAULT_SPIN,
 				ptr::null_mut(),
+				std::ptr::null(),
+				0,
 			);
 			fk_gdn_step(
 				s,
@@ -596,6 +598,8 @@ fn unpinned_kernels_match_cpu_reference() {
 				ptr::null_mut(),
 				P2P_DEFAULT_SPIN,
 				ptr::null_mut(),
+				std::ptr::null(),
+				0,
 			);
 		}
 		let mut o_sig = vec![0.0f32; hv * 128];
@@ -976,6 +980,8 @@ fn gpu_gdn_chunked_matches_sequential_exact() {
 						std::ptr::null_mut(),
 						P2P_DEFAULT_SPIN,
 						std::ptr::null_mut(),
+						std::ptr::null(),
+						0,
 					);
 				}
 				// Candidate: single chunked parallel call (B >= 16).
@@ -1009,6 +1015,8 @@ fn gpu_gdn_chunked_matches_sequential_exact() {
 					std::ptr::null_mut(),
 					P2P_DEFAULT_SPIN,
 					std::ptr::null_mut(),
+					std::ptr::null(),
+					0,
 				);
 			}
 
@@ -1262,6 +1270,8 @@ fn gpu_gdn_wy_wmma_matches_sequential() {
 						std::ptr::null_mut(),
 						P2P_DEFAULT_SPIN,
 						std::ptr::null_mut(),
+						std::ptr::null(),
+						0,
 					);
 				}
 				fk_gdn_wy_prefill(
@@ -1371,14 +1381,20 @@ fn gpu_qsa_attn_matches_scalar() {
 		let d_qg = DevBuf::from_slice(&qg_in, s);
 		let d_kc = DevBuf::from_slice(&kc, s);
 		let d_vc = DevBuf::from_slice(&vc, s);
-		let d_pos = DevBuf::<i32>::new(1);
+		let d_pos = DevBuf::<i32>::new(b);
+		let d_slot = DevBuf::<i32>::new(b);
+		let pages = kv_len.div_ceil(16);
+		let page_tbl: Vec<i32> = (0..pages as i32).collect();
+		let d_tbl = DevBuf::from_slice(&page_tbl, s);
 		let d_out_flash = DevBuf::<f32>::new(b * hq * 256);
 		let d_out_split = DevBuf::<f32>::new(b * hq * 256);
 		let d_out_ref = DevBuf::<f32>::new(b * hq * 256);
 
-		let pos_start = [pos0 as i32];
+		let pos_rows: Vec<i32> = (0..b).map(|t| (pos0 + t) as i32).collect();
+		let slot_rows = vec![0i32; b];
 		unsafe {
-			d_pos.upload(&pos_start, s);
+			d_pos.upload(&pos_rows, s);
+			d_slot.upload(&slot_rows, s);
 			fk_qsa_attn(
 				s,
 				d_q.ptr(),
@@ -1392,6 +1408,9 @@ fn gpu_qsa_attn_matches_scalar() {
 				0,
 				kv_group_size as i32,
 				d_pos.ptr(),
+				d_slot.ptr(),
+				d_tbl.ptr(),
+				pages as i32,
 				b as i32,
 			);
 			fk_qsa_attn_split4(
@@ -1407,6 +1426,9 @@ fn gpu_qsa_attn_matches_scalar() {
 				0,
 				kv_group_size as i32,
 				d_pos.ptr(),
+				d_slot.ptr(),
+				d_tbl.ptr(),
+				pages as i32,
 				b as i32,
 			);
 			// Reference: run B=1 scalar k_fitq_qsa_attn for each token t in 0..b.
@@ -1426,6 +1448,9 @@ fn gpu_qsa_attn_matches_scalar() {
 					0,
 					kv_group_size as i32,
 					d_pos.ptr(),
+					d_slot.ptr(),
+					d_tbl.ptr(),
+					pages as i32,
 					1,
 				);
 				sync(s);
@@ -1492,13 +1517,21 @@ fn gpu_qsa_attn_timing() {
 		let d_qg = DevBuf::from_slice(&qg, s);
 		let d_kc = DevBuf::from_slice(&kc, s);
 		let d_vc = DevBuf::from_slice(&vc, s);
-		let d_pos = DevBuf::<i32>::new(1);
+		let d_pos = DevBuf::<i32>::new(max_b);
+		let d_slot = DevBuf::<i32>::new(max_b);
+		let pages = max_kv.div_ceil(16);
+		let page_tbl: Vec<i32> = (0..pages as i32).collect();
+		let d_tbl = DevBuf::from_slice(&page_tbl, s);
 		let d_out = DevBuf::<f32>::new(max_b * hq * 256);
 
 		let time = |b: usize, pos0: usize, iters: usize, split4: bool| -> f64 {
-			let p = [pos0 as i32];
-			// SAFETY: `d_pos` is a one-element device buffer; the stream is synced below.
-			unsafe { d_pos.upload(&p, s) };
+			let p: Vec<i32> = (0..b).map(|r| (pos0 + r) as i32).collect();
+			let slots = vec![0i32; b];
+			// SAFETY: `d_pos` and `d_slot` hold `max_b` entries; the stream is synced below.
+			unsafe {
+				d_pos.upload(&p, s);
+				d_slot.upload(&slots, s);
+			}
 			sync(s);
 			let e0 = event_create();
 			let e1 = event_create();
@@ -1522,6 +1555,9 @@ fn gpu_qsa_attn_timing() {
 								0,
 								kv_group_size as i32,
 								d_pos.ptr(),
+								d_slot.ptr(),
+								d_tbl.ptr(),
+								pages as i32,
 								b as i32,
 							)
 						} else {
@@ -1538,6 +1574,9 @@ fn gpu_qsa_attn_timing() {
 								0,
 								kv_group_size as i32,
 								d_pos.ptr(),
+								d_slot.ptr(),
+								d_tbl.ptr(),
+								pages as i32,
 								b as i32,
 							)
 						}

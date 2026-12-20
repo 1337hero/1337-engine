@@ -22,6 +22,84 @@ use crate::sched::{Error, RowOut, SampleTopK, ServeBackend, StepMode};
 
 pub(crate) const MAX_BATCH: usize = 512;
 pub(crate) const VERIFY_MAX_BATCH: usize = 16;
+/// Concurrent sequence slots the engine can hold. Decode batches one row per slot.
+pub(crate) const MAX_SLOTS: usize = 8;
+/// Tokens per KV cache page.
+const KV_PAGE_TOKENS: usize = 16;
+
+/// One row of a forward batch: a token, the sequence slot that owns it, and its absolute position.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Row {
+	pub(super) token: u32,
+	pub(super) slot: usize,
+	pub(super) pos: usize,
+}
+
+/// Host allocator for the shared 16-token KV page pool and each slot's page table.
+///
+/// A single slot maps page `i` to `i`, so its KV layout is the flat position-indexed buffer the
+/// QSA indexer kernels address directly. With several slots, pages are handed out from the pool
+/// and attention kernels translate through the per-slot page table.
+pub(super) struct KvPool {
+	pub(super) pages_per_slot: usize,
+	pages_total: usize,
+	free: Vec<i32>,
+	pub(super) slot_pages: Vec<Vec<i32>>,
+	/// Pages already uploaded to the device page tables, per slot.
+	uploaded: Vec<usize>,
+}
+
+impl KvPool {
+	fn new(n_slots: usize, max_ctx: usize) -> Self {
+		let pages_per_slot = max_ctx.div_ceil(KV_PAGE_TOKENS) + 1;
+		// One spare page per slot absorbs per-slot rounding against the scheduler's token accounting.
+		let pages_total = max_ctx.div_ceil(KV_PAGE_TOKENS) + n_slots;
+		let mut slot_pages = vec![Vec::new(); n_slots];
+		let mut free: Vec<i32> = Vec::new();
+		if n_slots == 1 {
+			slot_pages[0] = (0..pages_total as i32).collect();
+		} else {
+			free = (0..pages_total as i32).rev().collect();
+		}
+		Self { pages_per_slot, pages_total, free, slot_pages, uploaded: vec![0; n_slots] }
+	}
+
+	/// Make `slot` hold pages covering positions `0..end` (exclusive). Returns the page range added
+	/// since the last upload.
+	pub(super) fn prepare(
+		&mut self, slot: usize, end: usize,
+	) -> Result<Option<(usize, usize)>, String> {
+		let need = end.div_ceil(KV_PAGE_TOKENS);
+		if need > self.pages_per_slot {
+			return Err(format!(
+				"slot {slot} position {end} exceeds the {} token context",
+				self.pages_per_slot * KV_PAGE_TOKENS
+			));
+		}
+		let pages = &mut self.slot_pages[slot];
+		while pages.len() < need {
+			let Some(p) = self.free.pop() else {
+				return Err(format!("KV cache pool exhausted ({} pages)", self.pages_total));
+			};
+			pages.push(p);
+		}
+		let uploaded = &mut self.uploaded[slot];
+		if *uploaded == pages.len() {
+			return Ok(None);
+		}
+		let range = (*uploaded, pages.len());
+		*uploaded = pages.len();
+		Ok(Some(range))
+	}
+
+	fn reset_slot(&mut self, slot: usize) {
+		if self.slot_pages.len() == 1 {
+			return;
+		}
+		self.free.extend(std::mem::take(&mut self.slot_pages[slot]));
+		self.uploaded[slot] = 0;
+	}
+}
 /// Per-tile wait counters of the fused HC norm+quant+`w_down` launch are indexed
 /// `token * HC_DOWN_MAX_TILES + tile`; must match `HC_DOWN_MAX_TILES` in `kernels/fitq.cpp`.
 pub(crate) const HC_DOWN_MAX_TILES: usize = 64;
@@ -94,7 +172,10 @@ pub(super) struct RankState {
 	pub(super) idx_k_tail: DevBuf<f32>,
 	pub(super) verify_idx_tail_steps: DevBuf<f32>,
 	pub(super) tok_buf: DevBuf<i32>,
+	/// Per-row absolute positions, KV page table, slot ids, and verbatim prompt tokens.
 	pub(super) pos_buf: DevBuf<i32>,
+	pub(super) slot_buf: DevBuf<i32>,
+	pub(super) kv_page_table: DevBuf<i32>,
 	pub(super) commit_meta_buf: DevBuf<i32>,
 	pub(super) host_commit_meta: Box<[i32; 2]>,
 	pub(super) ple_row_ids: DevBuf<i64>,
@@ -230,7 +311,10 @@ pub struct QwenEngine {
 	pub(super) drafter: Option<DFlash2Drafter>,
 	pub(super) last_verify_tokens: Vec<u32>,
 	pub(super) last_scored_rows: usize,
-	pub(super) pos: usize,
+	pub(super) n_slots: usize,
+	/// Tokens whose effects are in each slot's state.
+	pub(super) slot_pos: Vec<usize>,
+	pub(super) kv: KvPool,
 	pub(super) max_ctx: usize,
 	pub(super) prompt_len: Option<usize>,
 	pub(super) pending_taps: Option<(usize, usize, usize)>,
@@ -241,14 +325,31 @@ impl QwenEngine {
 	pub fn load(
 		model_dir: &Path, max_ctx: usize, tp: usize, ple_placement: PlePlacement,
 	) -> Result<Self, String> {
-		Self::load_with_moe_override(model_dir, max_ctx, tp, ple_placement, None)
+		Self::load_config(model_dir, max_ctx, tp, ple_placement, None, 1)
 	}
 
+	#[cfg(test)]
 	pub fn load_with_moe_override(
 		model_dir: &Path, max_ctx: usize, tp: usize, ple_placement: PlePlacement,
 		moe_override: Option<MoeShardMode>,
 	) -> Result<Self, String> {
+		Self::load_config(model_dir, max_ctx, tp, ple_placement, moe_override, 1)
+	}
+
+	pub fn load_with_slots(
+		model_dir: &Path, max_ctx: usize, tp: usize, ple_placement: PlePlacement, n_slots: usize,
+	) -> Result<Self, String> {
+		Self::load_config(model_dir, max_ctx, tp, ple_placement, None, n_slots)
+	}
+
+	fn load_config(
+		model_dir: &Path, max_ctx: usize, tp: usize, ple_placement: PlePlacement,
+		moe_override: Option<MoeShardMode>, n_slots: usize,
+	) -> Result<Self, String> {
 		let t0 = Instant::now();
+		if !(1..=MAX_SLOTS).contains(&n_slots) {
+			return Err(format!("--slots {n_slots} out of range (expected 1..={MAX_SLOTS})"));
+		}
 		let n_dev = hip::init();
 		if !(1..=3).contains(&tp) {
 			return Err(format!("TP={tp} unsupported (expected 1, 2, or 3)"));
@@ -261,6 +362,18 @@ impl QwenEngine {
 
 		let fq = Fitq::open(model_dir)?;
 		let geom = QwenGeom::from_config_and_fitq(model_dir, &fq, ple_placement)?;
+		if n_slots > 1 {
+			if geom.ple.is_some() {
+				return Err(format!("--slots {n_slots}: per-slot PLE state is not implemented yet"));
+			}
+			if matches!(geom.attn, AttnKind::Qsa { .. }) {
+				return Err(format!(
+					"--slots {n_slots}: QSA indexer KV is single-slot; batching needs dense GQA"
+				));
+			}
+		}
+		let kv = KvPool::new(n_slots, max_ctx);
+		let kv_pool_tokens = kv.pages_total * KV_PAGE_TOKENS;
 		let plans: Vec<ShardPlan> = (0..tp)
 			.map(|rank| match moe_override {
 				Some(mode) => ShardPlan::with_moe_mode(&geom, tp, rank, mode),
@@ -316,8 +429,8 @@ impl QwenEngine {
 			let mut idx_sel_n = Vec::new();
 			for l in 0..geom.n_layers {
 				if geom.is_full_attn(l) {
-					qsa_kc.push(DevBuf::zeroed(max_ctx * plan.hkv_local * geom.head_dim, s));
-					qsa_vc.push(DevBuf::zeroed(max_ctx * plan.hkv_local * geom.head_dim, s));
+					qsa_kc.push(DevBuf::zeroed(kv_pool_tokens * plan.hkv_local * geom.head_dim, s));
+					qsa_vc.push(DevBuf::zeroed(kv_pool_tokens * plan.hkv_local * geom.head_dim, s));
 					if has_idx {
 						n_qsa_layers += 1;
 						idx_kc.push(DevBuf::zeroed(max_groups * idx_dim, s));
@@ -331,8 +444,9 @@ impl QwenEngine {
 			let gdn_conv_dim = plan.gdn_conv_dim(&geom);
 			let gdn_state_elems = plan.gdn_hv_local * geom.gdn_d * geom.gdn_d;
 			let idx_tail_elems = if has_idx { idx_group * idx_dim } else { 0 };
-			let gdn_conv_states = DevBuf::zeroed(n_gdn_layers * (geom.gdn_conv_k - 1) * gdn_conv_dim, s);
-			let gdn_states = DevBuf::zeroed(n_gdn_layers * gdn_state_elems, s);
+			let gdn_conv_states =
+				DevBuf::zeroed(n_gdn_layers * n_slots * (geom.gdn_conv_k - 1) * gdn_conv_dim, s);
+			let gdn_states = DevBuf::zeroed(n_gdn_layers * n_slots * gdn_state_elems, s);
 			let verify_gdn_conv_in = DevBuf::new(n_gdn_layers * VERIFY_MAX_BATCH * gdn_conv_dim);
 			let verify_gdn_k = DevBuf::new(n_gdn_layers * VERIFY_MAX_BATCH * plan.gdn_hk_local * geom.gdn_d);
 			let verify_gdn_v = DevBuf::new(n_gdn_layers * VERIFY_MAX_BATCH * plan.gdn_hv_local * geom.gdn_d);
@@ -376,7 +490,9 @@ impl QwenEngine {
 				idx_k_tail,
 				verify_idx_tail_steps,
 				tok_buf: DevBuf::new(MAX_BATCH),
-				pos_buf: DevBuf::new(1),
+				pos_buf: DevBuf::new(MAX_BATCH),
+				slot_buf: DevBuf::new(MAX_BATCH),
+				kv_page_table: DevBuf::new(n_slots * kv.pages_per_slot),
 				commit_meta_buf: DevBuf::new(2),
 				host_commit_meta: Box::new([0, 0]),
 				ple_row_ids: DevBuf::new(MAX_BATCH * ple_heads),
@@ -575,7 +691,9 @@ impl QwenEngine {
 			drafter: None,
 			last_verify_tokens: Vec::new(),
 			last_scored_rows: 0,
-			pos: 0,
+			n_slots,
+			slot_pos: vec![0; n_slots],
+			kv,
 			max_ctx,
 			prompt_len: None,
 			pending_taps: None,
@@ -592,6 +710,12 @@ impl QwenEngine {
 	}
 
 	pub fn load_drafter(&mut self, drafter_path: &Path) -> Result<(), String> {
+		if self.n_slots > 1 {
+			return Err(format!(
+				"drafter context is single-slot; serve with --no-draft or --slots 1 (--slots {})",
+				self.n_slots
+			));
+		}
 		self.draft_graphs.clear();
 		let devs_and_streams: Vec<(usize, Stream)> = self.ranks.iter().map(|r| (r.dev, r.s)).collect();
 		let dr = DFlash2Drafter::load(drafter_path, &devs_and_streams, &self.geom)?;
@@ -640,7 +764,47 @@ impl QwenEngine {
 		self.prompt_len = None;
 		self.sample_cache.clear();
 		self.last_scored_rows = 0;
-		self.pos = 0;
+		for slot in 0..self.n_slots {
+			self.kv.reset_slot(slot);
+			self.slot_pos[slot] = 0;
+		}
+	}
+
+	/// Clear one slot's sequence state so a new request can reuse it, leaving other slots live.
+	fn reset_slot_state(&mut self, slot: usize) {
+		assert!(slot < self.n_slots, "slot {slot} out of range for {} slots", self.n_slots);
+		self.sync_all();
+		let conv_ring = self.geom.gdn_conv_k - 1;
+		for r in &self.ranks {
+			hip::set_device(r.dev);
+			let conv_slot = conv_ring * r.gdn_conv_dim;
+			for l in 0..r.n_gdn_layers {
+				r.gdn_conv_states.zero_at((l * self.n_slots + slot) * conv_slot, conv_slot, r.s);
+				r.gdn_states.zero_at((l * self.n_slots + slot) * r.gdn_state_elems, r.gdn_state_elems, r.s);
+			}
+			if slot == 0 {
+				r.ple_conv_state.zero(r.s);
+				r.idx_k_tail.zero(r.s);
+			}
+		}
+		if slot == 0 {
+			if let Some(h) = &mut self.ple_hasher {
+				h.reset();
+			}
+			self.pending_taps = None;
+			self.prompt_len = None;
+		}
+		self.kv.reset_slot(slot);
+		self.slot_pos[slot] = 0;
+		self.sample_cache.clear();
+		self.last_scored_rows = 0;
+		self.sync_all();
+	}
+
+	/// Tokens whose effects are in slot 0's state (the single-slot position).
+	#[cfg(test)]
+	pub fn pos(&self) -> usize {
+		self.slot_pos[0]
 	}
 
 	pub(super) fn sync_all(&self) {
@@ -1477,13 +1641,14 @@ impl QwenEngine {
 		let Some(p) = self.prompt_len else {
 			return Some((0, b));
 		};
-		let end = self.pos + b;
+		let pos = self.slot_pos[0];
+		let end = pos + b;
 		let start = p.saturating_sub(DF2_WINDOW);
 		if end <= start {
 			return None;
 		}
-		let row_off = start.saturating_sub(self.pos);
-		Some((row_off, end - start.max(self.pos)))
+		let row_off = start.saturating_sub(pos);
+		Some((row_off, end - start.max(pos)))
 	}
 
 	/// Store the taps captured by the previous committed forward into the drafter's context
@@ -1512,7 +1677,7 @@ impl QwenEngine {
 	}
 
 	fn prefill_chunks(
-		&mut self, tokens: &[u32], score_last: bool, sample_k: SampleTopK,
+		&mut self, slot: usize, tokens: &[u32], score_last: bool, sample_k: SampleTopK,
 	) -> Result<Vec<u32>, String> {
 		if tokens.is_empty() {
 			return Err("prefill requires at least 1 token".into());
@@ -1522,12 +1687,12 @@ impl QwenEngine {
 		for (ci, chunk) in tokens.chunks(MAX_BATCH).enumerate() {
 			let head =
 				if score_last && ci + 1 == n_chunks { HeadMode::LastRow { sample_k } } else { HeadMode::None };
-			let (am, _) = self.forward_chunk_with_head(chunk, head, None)?;
+			let (am, _) = self.forward_chunk_slot(slot, chunk, head, None)?;
 			if score_last && ci + 1 == n_chunks {
 				last_am = am;
 			}
 		}
-		if score_last {
+		if score_last && slot == 0 {
 			self.prompt_len = None;
 		}
 		Ok(last_am)
@@ -1535,7 +1700,7 @@ impl QwenEngine {
 
 	pub fn prefill(&mut self, tokens: &[u32]) -> Result<u32, String> {
 		self.prompt_len = Some(tokens.len());
-		let am = self.prefill_chunks(tokens, true, SampleTopK::None)?;
+		let am = self.prefill_chunks(0, tokens, true, SampleTopK::None)?;
 		am.last().copied().ok_or_else(|| "empty argmax from final prefill chunk".into())
 	}
 
@@ -1574,6 +1739,21 @@ impl QwenEngine {
 	fn decode_one(&mut self, token: u32, sample_k: SampleTopK) -> Result<u32, String> {
 		let (am, _) = self.forward_chunk_with_head(&[token], HeadMode::LastRow { sample_k }, None)?;
 		am.first().copied().ok_or_else(|| "decode step scored no rows".to_string())
+	}
+
+	/// Batched decode: one row per slot, committed in-kernel, returning the argmax per row.
+	fn decode_rows(&mut self, rows: &[Row], sample_k: SampleTopK) -> Result<Vec<u32>, String> {
+		let (am, _) = self.forward_rows(
+			rows,
+			HeadMode::AllRows { want_logits: false, sample_k },
+			true,
+			false,
+			None,
+		)?;
+		for r in rows {
+			self.slot_pos[r.slot] += 1;
+		}
+		Ok(am)
 	}
 
 	/// Sample one token for `row` from the per-rank top-K candidates downloaded with the last
@@ -1688,8 +1868,8 @@ impl QwenEngine {
 }
 
 impl ServeBackend for QwenEngine {
-	fn reset(&mut self, _slot: usize) {
-		QwenEngine::reset(self);
+	fn reset(&mut self, slot: usize) {
+		self.reset_slot_state(slot);
 	}
 
 	fn prefill_len(&mut self, prompt_len: usize) {
@@ -1697,31 +1877,76 @@ impl ServeBackend for QwenEngine {
 	}
 
 	fn step(&mut self, groups: &[(usize, &[u32], StepMode)]) -> Result<Vec<RowOut>, Error> {
-		assert_eq!(groups.len(), 1, "QwenEngine serve currently supports n_slots = 1");
-		let (_, tokens, mode) = groups[0];
+		if groups.is_empty() {
+			return Ok(Vec::new());
+		}
+		let mode = groups[0].2;
+		if groups.len() > 1 && !matches!(mode, StepMode::DecodeOne(_)) {
+			return Err(Error::Device(format!("batched step supports DecodeOne only, got {mode:?}")));
+		}
 		match mode {
 			StepMode::PrefillOnly => {
-				self.prefill_chunks(tokens, false, SampleTopK::None).map_err(Error::Device)?;
+				assert_eq!(groups.len(), 1, "PrefillOnly runs one slot at a time");
+				let (slot, tokens, _) = groups[0];
+				assert!(slot < self.n_slots, "slot {slot} out of range for {} slots", self.n_slots);
+				self.prefill_chunks(slot, tokens, false, SampleTopK::None).map_err(Error::Device)?;
 				Ok(Vec::new())
 			}
-			StepMode::PrefillLast(sample_k) => Ok(
-				self
-					.prefill_chunks(tokens, true, sample_k)
-					.map_err(Error::Device)?
-					.into_iter()
-					.map(|token| RowOut { token })
-					.collect(),
-			),
+			StepMode::PrefillLast(sample_k) => {
+				assert_eq!(groups.len(), 1, "PrefillLast runs one slot at a time");
+				let (slot, tokens, _) = groups[0];
+				assert!(slot < self.n_slots, "slot {slot} out of range for {} slots", self.n_slots);
+				Ok(
+					self
+						.prefill_chunks(slot, tokens, true, sample_k)
+						.map_err(Error::Device)?
+						.into_iter()
+						.map(|token| RowOut { token })
+						.collect(),
+				)
+			}
 			StepMode::VerifyAll(sample_k) => {
+				assert_eq!(groups.len(), 1, "VerifyAll runs one slot at a time");
+				let (slot, tokens, _) = groups[0];
+				if slot != 0 {
+					return Err(Error::Device(format!(
+						"verify requires slot 0 (drafter is single-slot), got slot {slot}"
+					)));
+				}
 				self.last_verify_tokens.clear();
 				self.last_verify_tokens.extend_from_slice(tokens);
 				let am = self.verify_block_with_sample(tokens, sample_k).map_err(Error::Device)?;
 				Ok(am.into_iter().map(|token| RowOut { token }).collect())
 			}
 			StepMode::DecodeOne(sample_k) => {
-				assert_eq!(tokens.len(), 1, "DecodeOne scores exactly one row");
-				let token = self.decode_one(tokens[0], sample_k).map_err(Error::Device)?;
-				Ok(vec![RowOut { token }])
+				let (slot, tokens, _) = groups[0];
+				if groups.len() == 1 && tokens.len() == 1 {
+					assert!(slot < self.n_slots, "slot {slot} out of range for {} slots", self.n_slots);
+					let token = if slot == 0 {
+						self.decode_one(tokens[0], sample_k).map_err(Error::Device)?
+					} else {
+						self
+							.decode_rows(&[Row { token: tokens[0], slot, pos: self.slot_pos[slot] }], sample_k)
+							.map_err(Error::Device)?[0]
+					};
+					return Ok(vec![RowOut { token }]);
+				}
+				let mut rows = Vec::with_capacity(groups.len());
+				let mut total = 0usize;
+				for &(slot, tokens, _) in groups {
+					assert!(slot < self.n_slots, "slot {slot} out of range for {} slots", self.n_slots);
+					if tokens.len() != 1 {
+						return Err(Error::Device(format!(
+							"DecodeOne row for slot {slot} has {} tokens (expected 1)",
+							tokens.len()
+						)));
+					}
+					rows.push(Row { token: tokens[0], slot, pos: self.slot_pos[slot] });
+					total += 1;
+				}
+				let am = self.decode_rows(&rows, sample_k).map_err(Error::Device)?;
+				assert_eq!(am.len(), total, "decode scored {} rows for {total} groups", am.len());
+				Ok(am.into_iter().map(|token| RowOut { token }).collect())
 			}
 		}
 	}

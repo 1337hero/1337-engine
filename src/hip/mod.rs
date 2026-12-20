@@ -317,6 +317,17 @@ impl<T> DevBuf<T> {
 		}
 	}
 
+	/// Zero `len` elements starting at element `offset`.
+	pub fn zero_at(&self, offset: usize, len: usize, s: Stream) {
+		assert!(offset + len <= self.len, "zero_at range exceeds device allocation");
+		let bytes = len * size_of::<T>();
+		if bytes > 0 {
+			// SAFETY: bounds checked above; `offset` is an element count of a live allocation.
+			let p = unsafe { self.ptr.add(offset) };
+			unsafe { ck(hipMemsetAsync(p as *mut c_void, 0, bytes, s)) }
+		}
+	}
+
 	/// # Safety
 	/// The stream must belong to this buffer's device and order conflicting device accesses.
 	/// Both allocations must remain live and `data` must stay unmodified until completion.
@@ -329,6 +340,27 @@ impl<T> DevBuf<T> {
 		unsafe {
 			ck(hipMemcpyAsync(
 				self.ptr as *mut c_void,
+				data.as_ptr() as *const c_void,
+				size_of_val(data),
+				HOST_TO_DEVICE,
+				s,
+			))
+		}
+	}
+
+	/// # Safety
+	/// The stream must belong to this buffer's device and order conflicting device accesses.
+	/// `data` must stay unmodified until completion.
+	pub unsafe fn upload_at(&self, offset: usize, data: &[T], s: Stream)
+	where
+		T: DeviceScalar,
+	{
+		assert!(offset + data.len() <= self.len, "upload_at range exceeds device allocation");
+		// SAFETY: bounds are checked above; caller guarantees lifetime and stream ordering.
+		unsafe {
+			let p = self.ptr.add(offset);
+			ck(hipMemcpyAsync(
+				p as *mut c_void,
 				data.as_ptr() as *const c_void,
 				size_of_val(data),
 				HOST_TO_DEVICE,
