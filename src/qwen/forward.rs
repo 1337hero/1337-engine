@@ -123,7 +123,9 @@ impl QwenEngine {
 		ple.needs_allreduce
 	}
 
-	fn launch_rank_ple_rest(&self, rank_idx: usize, l: usize, b: usize, commit: bool) {
+	fn launch_rank_ple_rest(
+		&self, rank_idx: usize, l: usize, b: usize, commit: bool, contiguous: bool,
+	) {
 		let r = &self.ranks[rank_idx];
 		let hidden = self.geom.hidden;
 		let hc_dim = self.geom.hc_dim();
@@ -149,6 +151,7 @@ impl QwenEngine {
 				eps,
 			);
 			let verify_ple = if commit { std::ptr::null_mut() } else { r.verify_ple_gvn.ptr() };
+			let ple_ring = 9 * hc_dim;
 			hip::fk_ple_conv_add(
 				r.s,
 				r.ple_gv.ptr(),
@@ -160,6 +163,9 @@ impl QwenEngine {
 				hc_dim as i32,
 				b as i32,
 				r.pos_buf.ptr(),
+				r.slot_buf.ptr(),
+				i32::try_from(ple_ring).expect("PLE conv state stride overflow"),
+				i32::from(contiguous),
 				i32::from(commit),
 			);
 		}
@@ -404,11 +410,13 @@ impl QwenEngine {
 							r.pos_buf.ptr(),
 							b as i32,
 						);
+						let idx_groups = i32::try_from(r.idx_groups).expect("indexer group count overflow");
+						let idx_tail_stride = i32::try_from(r.idx_tail_elems).expect("indexer tail stride overflow");
 						hip::fk_qsa_idx_finalize(
 							r.s,
 							r.idx_k_raw.ptr(),
 							idx.k_norm.ptr(),
-							r.idx_k_tail.ptr().add(qsa_idx * r.idx_tail_elems),
+							r.idx_k_tail.ptr().add(qsa_idx * self.n_slots * r.idx_tail_elems),
 							if commit {
 								std::ptr::null_mut()
 							} else {
@@ -416,6 +424,9 @@ impl QwenEngine {
 							},
 							r.idx_kc[qsa_idx].ptr(),
 							r.pos_buf.ptr(),
+							r.slot_buf.ptr(),
+							idx_groups,
+							idx_tail_stride,
 							b as i32,
 							i32::from(commit),
 						);
@@ -427,6 +438,8 @@ impl QwenEngine {
 								r.idx_kc[qsa_idx].ptr(),
 								r.idx_scores.ptr(),
 								r.pos_buf.ptr(),
+								r.slot_buf.ptr(),
+								idx_groups,
 								b as i32,
 								r.idx_score_stride as i32,
 							);
@@ -455,6 +468,9 @@ impl QwenEngine {
 								attn.kv_head_start as i32,
 								attn.kv_group_size as i32,
 								r.pos_buf.ptr(),
+								r.slot_buf.ptr(),
+								r.kv_page_table.ptr(),
+								pages_per_slot,
 								b as i32,
 							);
 							hip::fk_qsa_attn_merge(
@@ -940,7 +956,7 @@ impl QwenEngine {
 				if needs_ar {
 					self.allreduce_ple_inplace_rank(rank_idx, key.b);
 				}
-				self.launch_rank_ple_rest(rank_idx, l, key.b, key.commit);
+				self.launch_rank_ple_rest(rank_idx, l, key.b, key.commit, key.contiguous);
 			}
 			let is_full = self.geom.is_full_attn(l);
 			let defer_push = use_bf16
@@ -1061,8 +1077,22 @@ impl QwenEngine {
 			rows.iter().map(|r| i32::try_from(r.pos).expect("pos overflow")).collect();
 		let slot_i32: Vec<i32> =
 			rows.iter().map(|r| i32::try_from(r.slot).expect("slot overflow")).collect();
-		let ple_tokens: Vec<u32> = rows.iter().map(|r| r.token).collect();
-		let ple_ids = self.ple_hasher.as_mut().map(|h| h.hash_tokens(&ple_tokens, commit));
+		// Hash each row through its own slot's n-gram state; contiguous rows of one slot are one
+		// run, so they hash in order exactly as a single-sequence chunk does.
+		let ple_ids = self.ple_hasher.as_mut().map(|hashers| {
+			let mut ids: Vec<i64> = Vec::with_capacity(b * crate::qwen::PLE_HEADS);
+			let mut i = 0;
+			while i < b {
+				let slot = rows[i].slot;
+				let start = i;
+				while i < b && rows[i].slot == slot && rows[i].pos == rows[start].pos + (i - start) {
+					i += 1;
+				}
+				let run: Vec<u32> = rows[start..i].iter().map(|r| r.token).collect();
+				hashers[slot].hash_tokens_into(&run, commit, &mut ids);
+			}
+			ids
+		});
 
 		// Allocate KV pages for every written row position before the kernels read the tables.
 		let mut max_end = [0usize; MAX_SLOTS];
@@ -1176,7 +1206,7 @@ impl QwenEngine {
 						self.allreduce_ple_inplace(b);
 					}
 					for ri in 0..n_ranks {
-						self.launch_rank_ple_rest(ri, l, b, commit);
+						self.launch_rank_ple_rest(ri, l, b, commit, contiguous);
 					}
 					if let Some(d) = dumps.as_deref_mut() {
 						d.insert(
