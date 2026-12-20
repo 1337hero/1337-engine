@@ -516,7 +516,8 @@ impl QwenEngine {
 				let n_pairs = (b * top_k) as i32;
 				let gu_rows = (2 * moe.inter_local) as i32;
 				let xs = i32::try_from((b * top_k).max(b)).expect("MoE xs overflow");
-				let merged_route = n_experts == 256 && top_k <= 16 && b > 1;
+				let merged_route =
+					n_experts == 256 && top_k <= 16 && b > 1 && n_pairs as usize <= r.moe_pair_grp.len();
 				// SAFETY: all MoE weight, routing, and scratch buffers live on `r.dev`.
 				unsafe {
 					hip::fk_bf16_gemm(

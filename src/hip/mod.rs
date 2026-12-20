@@ -306,6 +306,10 @@ impl<T> DevBuf<T> {
 		self.ptr
 	}
 
+	pub fn len(&self) -> usize {
+		self.len
+	}
+
 	pub fn zero(&self, s: Stream) {
 		let bytes = self.len * size_of::<T>();
 		if bytes > 0 {
