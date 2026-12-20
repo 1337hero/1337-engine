@@ -39,8 +39,8 @@ impl QwenEngine {
 		assert!((1..=tokens.len().min(VERIFY_MAX_BATCH)).contains(&n_accept));
 		assert_eq!(self.n_slots, 1, "verify snapshots and commit are single-slot");
 		let pos0 = self.slot_pos[0];
-		if let Some(h) = &mut self.ple_hasher {
-			let _ = h.hash_tokens(&tokens[..n_accept], true);
+		if let Some(hashers) = &mut self.ple_hasher {
+			let _ = hashers[0].hash_tokens(&tokens[..n_accept], true);
 		}
 		let has_ple = self.geom.ple.is_some();
 		let hc_dim = if has_ple { self.geom.hc_dim() as i32 } else { 0 };

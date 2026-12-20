@@ -1261,37 +1261,39 @@ __global__ void k_fitq_ple_gate(const float * __restrict__ key_raw, const float 
     }
 }
 
+// Same row model as `k_fitq_gdn_conv`: consecutive tokens of one sequence chain taps through
+// the batch, independent rows of a batched decode read their own slot's ring.
 __global__ void k_fitq_ple_conv_add(const float * __restrict__ gated_val, const float * __restrict__ gv_norm,
                                     const uint16_t * __restrict__ conv_w, float * __restrict__ conv_state,
                                     float * __restrict__ verify_dst, float * __restrict__ hidden, int hc_dim, int B,
-                                    const int32_t * __restrict__ state_pos_ptr, int commit) {
+                                    const int32_t * __restrict__ pos_ptr,
+                                    const int32_t * __restrict__ slot_ptr, int slot_stride,
+                                    int contiguous, int commit) {
     const int c = blockIdx.x * 256 + threadIdx.x;
     if (c >= hc_dim) return;
-    const int state_pos = *state_pos_ptr;
     const float w0 = bf16_to_f32(conv_w[c * 4 + 0]);
     const float w1 = bf16_to_f32(conv_w[c * 4 + 1]);
     const float w2 = bf16_to_f32(conv_w[c * 4 + 2]);
     const float w3 = bf16_to_f32(conv_w[c * 4 + 3]);
 
-    auto read_tap = [&](int b, int shift) -> float {
-        if (b >= shift) return gv_norm[(int64_t) (b - shift) * hc_dim + c];
-        const int gpos = state_pos + b - shift;
-        if (gpos >= 0) return conv_state[(int64_t) (gpos % 9) * hc_dim + c];
-        return 0.0f;
-    };
-
     for (int b = 0; b < B; b++) {
+        const int pos = pos_ptr[b];
+        const int slot = slot_ptr[b];
+        float * ring = conv_state + (int64_t) slot * slot_stride;
+        auto read_tap = [&](int shift) -> float {
+            if (contiguous && b >= shift) return gv_norm[(int64_t) (b - shift) * hc_dim + c];
+            const int gpos = pos - shift;
+            if (gpos >= 0) return ring[(int64_t) (gpos % 9) * hc_dim + c];
+            return 0.0f;
+        };
         const float cur = gv_norm[(int64_t) b * hc_dim + c];
         if (!commit && verify_dst) {
             verify_dst[(int64_t) b * hc_dim + c] = cur;
         }
-        const float acc = read_tap(b, 9) * w0 + read_tap(b, 6) * w1 + read_tap(b, 3) * w2 + cur * w3;
+        const float acc = read_tap(9) * w0 + read_tap(6) * w1 + read_tap(3) * w2 + cur * w3;
         hidden[(int64_t) b * hc_dim + c] += gated_val[(int64_t) b * hc_dim + c] + silu_f(acc);
-    }
-    if (commit) {
-        const int b0 = B > 9 ? B - 9 : 0;
-        for (int b = b0; b < B; b++) {
-            conv_state[(int64_t) ((state_pos + b) % 9) * hc_dim + c] = gv_norm[(int64_t) b * hc_dim + c];
+        if (commit) {
+            ring[(int64_t) (pos % 9) * hc_dim + c] = cur;
         }
     }
 }
@@ -2549,10 +2551,10 @@ __global__ void k_fitq_qsa_attn_flash(const float * __restrict__ q_in, const flo
 
 __global__ void k_fitq_qsa_idx_qk(const float * __restrict__ qk_in, const uint16_t * __restrict__ q_nw,
                                   float * __restrict__ q_out, float * __restrict__ k_out,
-                                  const int32_t * __restrict__ pos0_ptr, int B) {
-    const int pos0 = *pos0_ptr;
+                                  const int32_t * __restrict__ pos_ptr, int B) {
     const int b = blockIdx.x, unit = blockIdx.y, lane = threadIdx.x;
     if (b >= B) return;
+    const int pos = pos_ptr[b];
     const int d0 = lane * 4;
     float x[4];
     const float * src = qk_in + (int64_t) b * 640 + unit * 128 + d0;
@@ -2575,7 +2577,7 @@ __global__ void k_fitq_qsa_idx_qk(const float * __restrict__ qk_in, const uint16
         const int d = d0 + i;
         const float p = __shfl_xor(x[i], 8, 32);
         const float inv_f = powf(10000000.0f, -((float) (2 * (d & 31)) / 64.0f));
-        const float ang = (float) (pos0 + b) * inv_f;
+        const float ang = (float) pos * inv_f;
         const float cs = cosf(ang), sn = sinf(ang);
         const float rot = d < 32 ? x[i] * cs - p * sn : x[i] * cs + p * sn;
         x[i] = d < 64 ? rot : x[i];
@@ -2585,23 +2587,37 @@ __global__ void k_fitq_qsa_idx_qk(const float * __restrict__ qk_in, const uint16
     for (int i = 0; i < 4; i++) dst[i] = x[i];
 }
 
+// Each row carries its own position and slot: the 4-row partial group (`tail`) and the
+// 4-token-group indexer key cache live per slot. A run of rows on one slot carries `stail`
+// in shared memory and loads/stores the slot's tail only when the slot changes.
 __global__ void k_fitq_qsa_idx_finalize(const float * __restrict__ k_raw, const uint16_t * __restrict__ k_nw,
                                         float * __restrict__ tail, float * __restrict__ tail_steps,
-                                        _Float16 * __restrict__ kc_out, const int32_t * __restrict__ pos0_ptr,
-                                        int B, int commit) {
-    const int pos0 = *pos0_ptr;
+                                        _Float16 * __restrict__ kc_out, const int32_t * __restrict__ pos_ptr,
+                                        const int32_t * __restrict__ slot_ptr, int groups_per_slot,
+                                        int tail_stride, int B, int commit) {
     const int d = threadIdx.x;
     __shared__ float stail[4][128];
     __shared__ float mvals[128];
     __shared__ float sh[4];
-    #pragma unroll
-    for (int s = 0; s < 4; s++) stail[s][d] = tail[s * 128 + d];
-    __syncthreads();
+    int cur_slot = -1;
     for (int i = 0; i < B; i++) {
-        const int p = pos0 + i;
-        const int slot = p & 3;
-        stail[slot][d] = k_raw[(int64_t) i * 128 + d];
-        if (slot == 3) {
+        const int p = pos_ptr[i];
+        const int slot = slot_ptr[i];
+        if (slot != cur_slot) {
+            if (cur_slot >= 0 && commit) {
+                float * tail_c = tail + (int64_t) cur_slot * tail_stride;
+                #pragma unroll
+                for (int s = 0; s < 4; s++) tail_c[s * 128 + d] = stail[s][d];
+            }
+            cur_slot = slot;
+            const float * tail_s = tail + (int64_t) slot * tail_stride;
+            #pragma unroll
+            for (int s = 0; s < 4; s++) stail[s][d] = tail_s[s * 128 + d];
+            __syncthreads();
+        }
+        const int r = p & 3;
+        stail[r][d] = k_raw[(int64_t) i * 128 + d];
+        if (r == 3) {
             const float mean = (stail[0][d] + stail[1][d] + stail[2][d] + stail[3][d]) * 0.25f;
             float sq = mean * mean;
             sq = fsum_wave(sq);
@@ -2618,7 +2634,7 @@ __global__ void k_fitq_qsa_idx_finalize(const float * __restrict__ k_raw, const 
                 const float partner = d < 32 ? -mvals[d + 32] : mvals[d - 32];
                 y = mvals[d] * cs + partner * sn;
             }
-            kc_out[(int64_t) (p >> 2) * 128 + d] = (_Float16) y;
+            kc_out[((int64_t) slot * groups_per_slot + (p >> 2)) * 128 + d] = (_Float16) y;
             #pragma unroll
             for (int s = 0; s < 4; s++) stail[s][d] = 0.0f;
         }
@@ -2628,26 +2644,28 @@ __global__ void k_fitq_qsa_idx_finalize(const float * __restrict__ k_raw, const 
         }
         __syncthreads();
     }
-    if (commit) {
+    if (cur_slot >= 0 && commit) {
+        float * tail_c = tail + (int64_t) cur_slot * tail_stride;
         #pragma unroll
-        for (int s = 0; s < 4; s++) tail[s * 128 + d] = stail[s][d];
+        for (int s = 0; s < 4; s++) tail_c[s * 128 + d] = stail[s][d];
     }
 }
 
 __global__ void k_fitq_qsa_idx_score(const float * __restrict__ idx_q, const _Float16 * __restrict__ kc,
-                                     float * __restrict__ scores, const int32_t * __restrict__ pos0_ptr,
+                                     float * __restrict__ scores, const int32_t * __restrict__ pos_ptr,
+                                     const int32_t * __restrict__ slot_ptr, int groups_per_slot,
                                      int B, int stride) {
-    const int pos0 = *pos0_ptr;
     const int b = blockIdx.y;
     const int t = threadIdx.x;
     const int h = t & 3;
-    const int ncand = (pos0 + b + 1) >> 2;
+    const int ncand = (pos_ptr[b] + 1) >> 2;
+    const int slot = slot_ptr[b];
     const float * qrow = idx_q + ((int64_t) b * 4 + h) * 128;
     for (int base = (int) blockIdx.x * 64; base < ncand; base += (int) gridDim.x * 64) {
         const int g = base + (t >> 2);
         const bool active = g < ncand;
         const int gg = active ? g : 0;
-        const _Float16 * krow = kc + (int64_t) gg * 128;
+        const _Float16 * krow = kc + ((int64_t) slot * groups_per_slot + gg) * 128;
         float dot = 0.0f;
         for (int i = 0; i < 128; i++) dot += qrow[i] * (float) krow[i];
         dot = fmaxf(dot, 0.0f);
@@ -2662,11 +2680,10 @@ __device__ __forceinline__ bool idx_key_better(float va, int ia, float vb, int i
 }
 
 __global__ void k_fitq_qsa_idx_topk(const float * __restrict__ scores, int32_t * __restrict__ sel,
-                                    int32_t * __restrict__ sel_n, const int32_t * __restrict__ pos0_ptr,
+                                    int32_t * __restrict__ sel_n, const int32_t * __restrict__ pos_ptr,
                                     int B, int stride) {
-    const int pos0 = *pos0_ptr;
     const int b = blockIdx.x, t = threadIdx.x;
-    const int ncand = (pos0 + b + 1) >> 2;
+    const int ncand = (pos_ptr[b] + 1) >> 2;
     const int nsel = ncand < 512 ? ncand : 512;
     if (t == 0) sel_n[b] = nsel;
     __shared__ float av[512];
@@ -2755,10 +2772,13 @@ __global__ void k_fitq_qsa_attn_sparse(const float * __restrict__ q_in, const in
                                        const _Float16 * __restrict__ vc, float * __restrict__ pm,
                                        float * __restrict__ pl, float * __restrict__ pacc, int hq, int hkv,
                                        int q_head_start, int kv_head_start, int kv_group_size,
-                                       const int32_t * __restrict__ pos0_ptr, int B) {
-    const int pos0 = *pos0_ptr;
+                                       const int32_t * __restrict__ pos_ptr,
+                                       const int32_t * __restrict__ slot_ptr,
+                                       const int32_t * __restrict__ page_table, int pages_per_slot, int B) {
     const int h = blockIdx.x, s = blockIdx.y, b = blockIdx.z, lane = threadIdx.x;
     if (b >= B) return;
+    const int pos = pos_ptr[b];
+    const int32_t * table = page_table + (int64_t) slot_ptr[b] * pages_per_slot;
     const int kh = (q_head_start + h) / kv_group_size - kv_head_start;
     const int nsel = sel_n[b];
     const int chunk = (nsel + 7) / 8;
@@ -2773,18 +2793,24 @@ __global__ void k_fitq_qsa_attn_sparse(const float * __restrict__ q_in, const in
     const int64_t kv_stride = (int64_t) hkv * 256;
     for (int gi = g_lo; gi < g_hi; gi++) {
         const int g = sel[(int64_t) b * 512 + gi];
+        const int base_pos = g * 4;
+        // A 4-token group never straddles a 16-token KV page.
+        const int64_t row0 = (int64_t) table[base_pos >> 4] * 16 + (base_pos & 15);
         #pragma unroll
         for (int t = 0; t < 4; t++) {
-            const int64_t p = (int64_t) g * 4 + t;
-            qsa_attn_step(kc + p * kv_stride + kh * 256 + d0, vc + p * kv_stride + kh * 256 + d0, qv, m, l, a);
+            const int64_t row = row0 + t;
+            qsa_attn_step(kc + row * kv_stride + kh * 256 + d0, vc + row * kv_stride + kh * 256 + d0,
+                          qv, m, l, a);
         }
     }
     if (s == 0) {
-        const int cg = (pos0 + b + 1) >> 2;
+        const int cg = (pos + 1) >> 2;
         for (int j = 0; j < 3; j++) {
-            const int64_t p = (int64_t) cg * 4 + j;
-            if (p > pos0 + b) break;
-            qsa_attn_step(kc + p * kv_stride + kh * 256 + d0, vc + p * kv_stride + kh * 256 + d0, qv, m, l, a);
+            const int p = cg * 4 + j;
+            if (p > pos) break;
+            const int64_t row = (int64_t) table[p >> 4] * 16 + (p & 15);
+            qsa_attn_step(kc + row * kv_stride + kh * 256 + d0, vc + row * kv_stride + kh * 256 + d0,
+                          qv, m, l, a);
         }
     }
     const int64_t sp = (int64_t) b * hq * 8 + h * 8 + s;
@@ -7388,9 +7414,11 @@ void fk_ple_gate(hipStream_t s, const float * key_raw, const float * val, const 
 
 void fk_ple_conv_add(hipStream_t s, const float * gated_val, const float * gv_norm, const uint16_t * conv_w,
                      float * conv_state, float * verify_dst, float * hidden, int hc_dim, int B,
-                     const int32_t * state_pos_ptr, int commit) {
+                     const int32_t * pos_ptr, const int32_t * slot_ptr, int slot_stride,
+                     int contiguous, int commit) {
     hipLaunchKernelGGL(k_fitq_ple_conv_add, dim3((uint32_t) ((hc_dim + 255) / 256)), dim3(256), 0, s,
-                       gated_val, gv_norm, conv_w, conv_state, verify_dst, hidden, hc_dim, B, state_pos_ptr, commit);
+                       gated_val, gv_norm, conv_w, conv_state, verify_dst, hidden, hc_dim, B,
+                       pos_ptr, slot_ptr, slot_stride, contiguous, commit);
 }
 
 void fk_gdn_conv(hipStream_t s, const float * qkv_in, const uint16_t * conv_w, float * conv_state,
@@ -7682,18 +7710,21 @@ void fk_qsa_idx_qk(hipStream_t s, const float * qk_in, const uint16_t * q_nw, fl
 }
 
 void fk_qsa_idx_finalize(hipStream_t s, const float * k_raw, const uint16_t * k_nw, float * tail,
-                         float * tail_steps, void * kc_out, const int32_t * pos0_ptr, int B, int commit) {
+                         float * tail_steps, void * kc_out, const int32_t * pos_ptr,
+                         const int32_t * slot_ptr, int groups_per_slot, int tail_stride, int B,
+                         int commit) {
     hipLaunchKernelGGL(k_fitq_qsa_idx_finalize, dim3(1), dim3(128), 0, s, k_raw, k_nw, tail, tail_steps,
-                       (_Float16 *) kc_out, pos0_ptr, B, commit);
+                       (_Float16 *) kc_out, pos_ptr, slot_ptr, groups_per_slot, tail_stride, B, commit);
 }
 
 void fk_qsa_idx_score(hipStream_t s, const float * idx_q, const void * kc, float * scores,
-                      const int32_t * pos0_ptr, int B, int stride) {
+                      const int32_t * pos_ptr, const int32_t * slot_ptr, int groups_per_slot,
+                      int B, int stride) {
     if (stride <= 0) return;
     int chunks = (stride + 63) / 64;
     if (chunks > 256) chunks = 256;
     hipLaunchKernelGGL(k_fitq_qsa_idx_score, dim3((uint32_t) chunks, (uint32_t) B), dim3(256), 0, s, idx_q,
-                       (const _Float16 *) kc, scores, pos0_ptr, B, stride);
+                       (const _Float16 *) kc, scores, pos_ptr, slot_ptr, groups_per_slot, B, stride);
 }
 
 void fk_qsa_idx_topk(hipStream_t s, const float * scores, int32_t * sel, int32_t * sel_n,
@@ -7705,10 +7736,12 @@ void fk_qsa_idx_topk(hipStream_t s, const float * scores, int32_t * sel, int32_t
 void fk_qsa_attn_sparse(hipStream_t s, const float * q_in, const int32_t * sel, const int32_t * sel_n,
                         const void * kc, const void * vc, float * pm, float * pl, float * pacc, int hq,
                         int hkv, int q_head_start, int kv_head_start, int kv_group_size,
-                        const int32_t * pos0_ptr, int B) {
+                        const int32_t * pos_ptr, const int32_t * slot_ptr,
+                        const int32_t * page_table, int pages_per_slot, int B) {
     hipLaunchKernelGGL(k_fitq_qsa_attn_sparse, dim3((uint32_t) hq, 8, (uint32_t) B), dim3(32), 0, s, q_in,
                        sel, sel_n, (const _Float16 *) kc, (const _Float16 *) vc, pm, pl, pacc, hq, hkv,
-                       q_head_start, kv_head_start, kv_group_size, pos0_ptr, B);
+                       q_head_start, kv_head_start, kv_group_size, pos_ptr, slot_ptr, page_table,
+                       pages_per_slot, B);
 }
 
 void fk_qsa_attn_merge(hipStream_t s, const float * pm, const float * pl, const float * pacc,

@@ -216,6 +216,7 @@ pub(super) struct RankState {
 	pub(super) idx_pl: DevBuf<f32>,
 	pub(super) idx_pacc: DevBuf<f32>,
 	pub(super) idx_score_stride: usize,
+	pub(super) idx_groups: usize,
 	pub(super) attn_core: DevBuf<f32>,
 	pub(super) own_out: DevBuf<f32>,
 	pub(super) p2p: P2pRank,
@@ -307,7 +308,7 @@ pub struct QwenEngine {
 	pub(super) draft_graphs: Vec<CapturedGraph>,
 	pub(super) ranks: Vec<RankState>,
 	pub(super) geom: QwenGeom,
-	pub(super) ple_hasher: Option<PleHasher>,
+	pub(super) ple_hasher: Option<Vec<PleHasher>>,
 	pub(super) drafter: Option<DFlash2Drafter>,
 	pub(super) last_verify_tokens: Vec<u32>,
 	pub(super) last_scored_rows: usize,
@@ -362,16 +363,6 @@ impl QwenEngine {
 
 		let fq = Fitq::open(model_dir)?;
 		let geom = QwenGeom::from_config_and_fitq(model_dir, &fq, ple_placement)?;
-		if n_slots > 1 {
-			if geom.ple.is_some() {
-				return Err(format!("--slots {n_slots}: per-slot PLE state is not implemented yet"));
-			}
-			if matches!(geom.attn, AttnKind::Qsa { .. }) {
-				return Err(format!(
-					"--slots {n_slots}: QSA indexer KV is single-slot; batching needs dense GQA"
-				));
-			}
-		}
 		let kv = KvPool::new(n_slots, max_ctx);
 		let kv_pool_tokens = kv.pages_total * KV_PAGE_TOKENS;
 		let plans: Vec<ShardPlan> = (0..tp)
@@ -384,7 +375,8 @@ impl QwenEngine {
 		let ple_hasher = match geom.ple {
 			Some(ple) => {
 				let m = load_ple_hash_meta_at(&fq, &geom.tensor_prefix, ple.layer)?;
-				Some(PleHasher::new(m.mult, m.sizes, m.offs, geom.eos_token_id as i64))
+				let eos = geom.eos_token_id as i64;
+				Some((0..n_slots).map(|_| PleHasher::new(m.mult, m.sizes, m.offs, eos)).collect())
 			}
 			None => None,
 		};
@@ -433,7 +425,7 @@ impl QwenEngine {
 					qsa_vc.push(DevBuf::zeroed(kv_pool_tokens * plan.hkv_local * geom.head_dim, s));
 					if has_idx {
 						n_qsa_layers += 1;
-						idx_kc.push(DevBuf::zeroed(max_groups * idx_dim, s));
+						idx_kc.push(DevBuf::zeroed(n_slots * max_groups * idx_dim, s));
 						idx_sel.push(DevBuf::new(MAX_BATCH * IDX_SEL_STRIDE));
 						idx_sel_n.push(DevBuf::new(MAX_BATCH));
 					}
@@ -451,7 +443,7 @@ impl QwenEngine {
 			let verify_gdn_k = DevBuf::new(n_gdn_layers * VERIFY_MAX_BATCH * plan.gdn_hk_local * geom.gdn_d);
 			let verify_gdn_v = DevBuf::new(n_gdn_layers * VERIFY_MAX_BATCH * plan.gdn_hv_local * geom.gdn_d);
 			let verify_gdn_db = DevBuf::new(n_gdn_layers * VERIFY_MAX_BATCH * 2 * plan.gdn_hv_local);
-			let idx_k_tail = DevBuf::zeroed(n_qsa_layers * idx_tail_elems, s);
+			let idx_k_tail = DevBuf::zeroed(n_qsa_layers * n_slots * idx_tail_elems, s);
 			let verify_idx_tail_steps = DevBuf::new(n_qsa_layers * VERIFY_MAX_BATCH * idx_tail_elems);
 			let moe_inter_local = if n_experts == 0 {
 				0
@@ -481,7 +473,7 @@ impl QwenEngine {
 				gdn_conv_dim,
 				gdn_state_elems,
 				idx_tail_elems,
-				ple_conv_state: DevBuf::zeroed(if has_ple { 9 * hc_dim } else { 0 }, s),
+				ple_conv_state: DevBuf::zeroed(if has_ple { n_slots * 9 * hc_dim } else { 0 }, s),
 				gdn_conv_states,
 				gdn_states,
 				qsa_kc,
@@ -532,6 +524,7 @@ impl QwenEngine {
 				idx_pl: DevBuf::new(if has_idx { MAX_BATCH * plan.hq_local * 8 } else { 0 }),
 				idx_pacc: DevBuf::new(if has_idx { MAX_BATCH * plan.hq_local * 8 * geom.head_dim } else { 0 }),
 				idx_score_stride: max_groups,
+				idx_groups: max_groups,
 				attn_core: DevBuf::new(
 					MAX_BATCH * (plan.hq_local * geom.head_dim).max(plan.gdn_hv_local * geom.gdn_d),
 				),
@@ -757,8 +750,10 @@ impl QwenEngine {
 			dr.reset_p2p();
 		}
 		self.sync_all();
-		if let Some(h) = &mut self.ple_hasher {
-			h.reset();
+		if let Some(hashers) = &mut self.ple_hasher {
+			for h in hashers {
+				h.reset();
+			}
 		}
 		self.pending_taps = None;
 		self.prompt_len = None;
@@ -775,6 +770,7 @@ impl QwenEngine {
 		assert!(slot < self.n_slots, "slot {slot} out of range for {} slots", self.n_slots);
 		self.sync_all();
 		let conv_ring = self.geom.gdn_conv_k - 1;
+		let hc_dim = self.geom.hc_dim();
 		for r in &self.ranks {
 			hip::set_device(r.dev);
 			let conv_slot = conv_ring * r.gdn_conv_dim;
@@ -782,15 +778,19 @@ impl QwenEngine {
 				r.gdn_conv_states.zero_at((l * self.n_slots + slot) * conv_slot, conv_slot, r.s);
 				r.gdn_states.zero_at((l * self.n_slots + slot) * r.gdn_state_elems, r.gdn_state_elems, r.s);
 			}
-			if slot == 0 {
-				r.ple_conv_state.zero(r.s);
-				r.idx_k_tail.zero(r.s);
+			if self.geom.ple.is_some() {
+				r.ple_conv_state.zero_at(slot * 9 * hc_dim, 9 * hc_dim, r.s);
+			}
+			for l in 0..r.n_qsa_layers {
+				if r.idx_tail_elems > 0 {
+					r.idx_k_tail.zero_at((l * self.n_slots + slot) * r.idx_tail_elems, r.idx_tail_elems, r.s);
+				}
 			}
 		}
+		if let Some(hashers) = &mut self.ple_hasher {
+			hashers[slot].reset();
+		}
 		if slot == 0 {
-			if let Some(h) = &mut self.ple_hasher {
-				h.reset();
-			}
 			self.pending_taps = None;
 			self.prompt_len = None;
 		}
