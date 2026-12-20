@@ -21,6 +21,7 @@ mod engine {
 		pub last_scored_rows: usize,
 		pub logit_reads: Arc<std::sync::atomic::AtomicUsize>,
 		pub recorded_steps: Arc<Mutex<Vec<(usize, StepMode)>>>,
+		pub recorded_batches: Arc<Mutex<Vec<usize>>>,
 		pub recorded_logit_rows: Arc<Mutex<Vec<usize>>>,
 	}
 	impl Engine {
@@ -30,6 +31,7 @@ mod engine {
 				last_scored_rows: 0,
 				logit_reads,
 				recorded_steps: Arc::new(Mutex::new(Vec::new())),
+				recorded_batches: Arc::new(Mutex::new(Vec::new())),
 				recorded_logit_rows: Arc::new(Mutex::new(Vec::new())),
 			}
 		}
@@ -58,9 +60,28 @@ mod engine {
 			unreachable!()
 		}
 		fn step(&mut self, groups: &[(usize, &[u32], StepMode)]) -> Result<Vec<RowOut>, Error> {
-			assert_eq!(groups.len(), 1);
+			self.recorded_batches.lock().unwrap().push(groups.len());
+			for &(_, tokens, mode) in groups {
+				self.recorded_steps.lock().unwrap().push((tokens.len(), mode));
+			}
+			if groups.len() > 1 {
+				for &(_, tokens, mode) in groups {
+					assert!(matches!(mode, StepMode::DecodeOne(_)), "only decode rows batch: {mode:?}");
+					assert_eq!(tokens.len(), 1, "decode rows carry one token");
+				}
+				self.last_scored_rows = groups.len();
+				return Ok(
+					groups
+						.iter()
+						.map(|_| {
+							let token = 65 + self.calls;
+							self.calls += 1;
+							RowOut { token }
+						})
+						.collect(),
+				);
+			}
 			let (_, tokens, mode) = groups[0];
-			self.recorded_steps.lock().unwrap().push((tokens.len(), mode));
 			Ok(match mode {
 				StepMode::PrefillOnly => {
 					self.last_scored_rows = 0;
@@ -1099,4 +1120,64 @@ fn stream_error_frame_terminates_llama_native() {
 		.unwrap();
 	assert_eq!(last["error"]["type"], "server_error");
 	assert_eq!(last["error"]["message"], "engine is at capacity");
+}
+
+#[test]
+fn concurrent_slots_decode_in_one_batched_step() {
+	let tok = byte_tok();
+	let (tx, rx) = std::sync::mpsc::channel();
+	let (events1, out1) = std::sync::mpsc::channel();
+	let (events2, out2) = std::sync::mpsc::channel();
+	for (events, prompt) in [(events1, vec![1u8 as u32]), (events2, vec![2u8 as u32])] {
+		tx
+			.send(sched::Job {
+				prompt,
+				max_tokens: 3,
+				sampling: defaults(),
+				stop: Vec::new(),
+				logprobs: None,
+				tx: events,
+			})
+			.unwrap();
+	}
+	let logit_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+	let eng = engine::Engine::new(logit_reads.clone());
+	let recorded_steps = eng.recorded_steps.clone();
+	let recorded_batches = eng.recorded_batches.clone();
+	let driver = sched::Driver::new(eng, tok, 2, sched::Config { draft_n: 0, ctx: 64, chunk: 16 });
+	let thread = std::thread::spawn(move || driver.run(rx));
+
+	let collect = |out: std::sync::mpsc::Receiver<sched::Event>| -> String {
+		let mut text = String::new();
+		loop {
+			match out.recv_timeout(std::time::Duration::from_secs(2)).unwrap() {
+				sched::Event::Text(t) => text.push_str(&t),
+				sched::Event::Done(d) => {
+					assert_eq!(d.completion_tokens, 3);
+					break;
+				}
+				sched::Event::Error(e) => panic!("unexpected rejection: {e:?}"),
+				sched::Event::Logprobs(_) => {}
+			}
+		}
+		text
+	};
+	let (text1, text2) = (collect(out1), collect(out2));
+	drop(tx);
+	thread.join().unwrap();
+
+	assert_eq!(text1.len(), 3, "slot 0 produced {}", text1.escape_default());
+	assert_eq!(text2.len(), 3, "slot 1 produced {}", text2.escape_default());
+	assert_ne!(text1, text2, "slots must not share their decode rows");
+	let steps = recorded_steps.lock().unwrap().clone();
+	let prefills = steps.iter().filter(|(_, m)| !matches!(m, sched::StepMode::DecodeOne(_))).count();
+	let decode_rows = steps.iter().filter(|(_, m)| matches!(m, sched::StepMode::DecodeOne(_))).count();
+	assert_eq!(prefills, 2, "two prefills, got {steps:?}");
+	assert_eq!(decode_rows, 4, "two decode tokens per slot, got {steps:?}");
+	assert_eq!(
+		*recorded_batches.lock().unwrap(),
+		vec![1, 1, 2, 2],
+		"each decode step must carry both slots"
+	);
+	assert!(logit_reads.load(std::sync::atomic::Ordering::Relaxed) == 0);
 }
