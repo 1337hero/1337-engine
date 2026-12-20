@@ -56,8 +56,12 @@ mod engine {
 			logits[chosen + 1] = 1.0;
 			logits
 		}
-		fn draft(&mut self, _: &[(usize, u32)], _: usize) -> Result<Vec<Vec<u32>>, Error> {
-			unreachable!()
+		/// Draft `n` tokens after each slot's last token: `last + i`, the same ids the mock's
+		/// verify arm emits for rows that continue the block.
+		fn draft(&mut self, lasts: &[(usize, u32)], n: usize) -> Result<Vec<Vec<u32>>, Error> {
+			Ok(
+				lasts.iter().map(|&(_, last)| (1..=n as u32).map(|i| last.wrapping_add(i)).collect()).collect(),
+			)
 		}
 		fn step(&mut self, groups: &[(usize, &[u32], StepMode)]) -> Result<Vec<RowOut>, Error> {
 			self.recorded_batches.lock().unwrap().push(groups.len());
@@ -65,21 +69,34 @@ mod engine {
 				self.recorded_steps.lock().unwrap().push((tokens.len(), mode));
 			}
 			if groups.len() > 1 {
-				for &(_, tokens, mode) in groups {
-					assert!(matches!(mode, StepMode::DecodeOne(_)), "only decode rows batch: {mode:?}");
-					assert_eq!(tokens.len(), 1, "decode rows carry one token");
-				}
-				self.last_scored_rows = groups.len();
-				return Ok(
-					groups
-						.iter()
-						.map(|_| {
+				let mode = groups[0].2;
+				let mut rows = Vec::new();
+				for &(_, tokens, m) in groups {
+					assert_eq!(m, mode, "batched step mixes modes");
+					match mode {
+						StepMode::DecodeOne(_) => {
+							assert_eq!(tokens.len(), 1, "decode rows carry one token");
 							let token = 65 + self.calls;
 							self.calls += 1;
-							RowOut { token }
-						})
-						.collect(),
-				);
+							rows.push(RowOut { token });
+						}
+						StepMode::VerifyAll(_) => {
+							for j in 0..tokens.len() {
+								let token = if j + 1 < tokens.len() {
+									tokens[j + 1]
+								} else {
+									let t = 65 + self.calls;
+									self.calls += 1;
+									t
+								};
+								rows.push(RowOut { token });
+							}
+						}
+						other => panic!("unsupported batched mode {other:?}"),
+					}
+				}
+				self.last_scored_rows = rows.len();
+				return Ok(rows);
 			}
 			let (_, tokens, mode) = groups[0];
 			Ok(match mode {
@@ -1226,4 +1243,60 @@ fn multi_slot_admission_reserves_the_unprefilled_prompt() {
 	assert_eq!(finish(&mut out2).unwrap(), 3);
 	drop(tx);
 	thread.join().unwrap();
+}
+
+#[test]
+fn multi_slot_spec_decode_batches_verify() {
+	let tok = byte_tok();
+	let (tx, rx) = std::sync::mpsc::channel();
+	let mut outs = Vec::new();
+	for prompt in [vec![1u32], vec![2u32]] {
+		let (events, out) = std::sync::mpsc::channel();
+		tx
+			.send(sched::Job {
+				prompt,
+				max_tokens: 8,
+				sampling: defaults(),
+				stop: Vec::new(),
+				logprobs: None,
+				tx: events,
+			})
+			.unwrap();
+		outs.push(out);
+	}
+	let logit_reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+	let eng = engine::Engine::new(logit_reads);
+	let recorded_steps = eng.recorded_steps.clone();
+	let recorded_batches = eng.recorded_batches.clone();
+	let driver = sched::Driver::new(eng, tok, 2, sched::Config { draft_n: 3, ctx: 64, chunk: 16 });
+	let thread = std::thread::spawn(move || driver.run(rx));
+	let finish = |out: &mut std::sync::mpsc::Receiver<sched::Event>| -> usize {
+		loop {
+			match out.recv_timeout(std::time::Duration::from_secs(2)).unwrap() {
+				sched::Event::Text(_) | sched::Event::Logprobs(_) => {}
+				sched::Event::Done(d) => return d.completion_tokens,
+				sched::Event::Error(e) => panic!("unexpected rejection: {e:?}"),
+			}
+		}
+	};
+	let mut outs = outs.into_iter();
+	let mut a = outs.next().unwrap();
+	let mut b = outs.next().unwrap();
+	assert_eq!(finish(&mut a), 8);
+	assert_eq!(finish(&mut b), 8);
+	drop(tx);
+	thread.join().unwrap();
+
+	let batches = recorded_batches.lock().unwrap().clone();
+	let steps = recorded_steps.lock().unwrap().clone();
+	let verify_rows: Vec<usize> = steps
+		.iter()
+		.filter(|(_, m)| matches!(m, sched::StepMode::VerifyAll(_)))
+		.map(|(n, _)| *n)
+		.collect();
+	assert!(batches.contains(&2), "both slots must verify in one batched step, batches: {batches:?}");
+	assert!(
+		verify_rows.iter().all(|&n| n == 4),
+		"each verify row group is 1 anchor + 3 drafts, got {verify_rows:?}"
+	);
 }

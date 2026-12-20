@@ -4,7 +4,7 @@ use crate::hip;
 use crate::qwen::dflash::{DF2_BLOCK, DF2_DRAFT_K};
 use crate::sched::SampleTopK;
 
-use super::engine::{MAX_BATCH, QwenEngine, Row, VERIFY_MAX_BATCH};
+use super::engine::{MAX_BATCH, MAX_VERIFY_ROWS, QwenEngine, Row, VERIFY_MAX_BATCH, VerifySlot};
 use super::forward::HeadMode;
 
 impl QwenEngine {
@@ -19,11 +19,36 @@ impl QwenEngine {
 		if tokens.is_empty() || tokens.len() > VERIFY_MAX_BATCH {
 			return Err(format!("verify block len {} out of 1..={VERIFY_MAX_BATCH}", tokens.len()));
 		}
-		assert_eq!(self.n_slots, 1, "verify snapshots and commit are single-slot");
+		self.run_verify(&[(0, tokens)], sample_k)
+	}
+
+	/// Run one verify forward over per-slot row runs. Each slot's rows must be its consecutive
+	/// tokens; the returned argmax rows follow the concatenated group order. No position advances
+	/// or state commits here: `accept_verify` / `commit_verify` does that per slot.
+	pub(super) fn run_verify(
+		&mut self, groups: &[(usize, &[u32])], sample_k: SampleTopK,
+	) -> Result<Vec<u32>, String> {
+		let mut rows: Vec<Row> = Vec::new();
+		let mut metas: Vec<VerifySlot> = Vec::with_capacity(groups.len());
+		for &(slot, tokens) in groups {
+			if slot >= self.n_slots {
+				return Err(format!("verify slot {slot} out of range ({} slots)", self.n_slots));
+			}
+			if tokens.is_empty() || tokens.len() > VERIFY_MAX_BATCH {
+				return Err(format!("verify block len {} out of 1..={VERIFY_MAX_BATCH}", tokens.len()));
+			}
+			if metas.iter().any(|m| m.slot == slot) {
+				return Err(format!("verify groups repeat slot {slot}"));
+			}
+			let pos0 = self.slot_pos[slot];
+			metas.push(VerifySlot { slot, pos0, row_base: rows.len(), tokens: tokens.to_vec() });
+			rows.extend(tokens.iter().enumerate().map(|(i, &token)| Row { token, slot, pos: pos0 + i }));
+		}
+		if rows.len() > MAX_VERIFY_ROWS {
+			return Err(format!("verify forward rows {} exceed {MAX_VERIFY_ROWS}", rows.len()));
+		}
+		self.last_verify = metas;
 		let capture_taps = self.drafter.is_some();
-		let pos0 = self.slot_pos[0];
-		let rows: Vec<Row> =
-			tokens.iter().enumerate().map(|(i, &token)| Row { token, slot: 0, pos: pos0 + i }).collect();
 		let (am, _) = self.forward_rows(
 			&rows,
 			HeadMode::AllRows { want_logits: false, sample_k },
@@ -34,21 +59,46 @@ impl QwenEngine {
 		Ok(am)
 	}
 
+	/// Commit the first `n_accept` tokens of `slot`'s rows from the last verify forward.
+	pub(super) fn accept_verify(&mut self, slot: usize, n_accept: usize) {
+		let meta = self
+			.last_verify
+			.iter()
+			.find(|m| m.slot == slot)
+			.unwrap_or_else(|| panic!("no verify rows for slot {slot}"));
+		let (pos0, row_base, tokens) = (meta.pos0, meta.row_base, meta.tokens.clone());
+		self.commit_slot(slot, n_accept, &tokens, pos0, row_base);
+	}
+
 	/// Commit the first `n_accept` (`1..=tokens.len()`) tokens of the last `verify_block` call.
 	pub fn commit_verify(&mut self, tokens: &[u32], n_accept: usize) {
 		assert!((1..=tokens.len().min(VERIFY_MAX_BATCH)).contains(&n_accept));
-		assert_eq!(self.n_slots, 1, "verify snapshots and commit are single-slot");
-		let pos0 = self.slot_pos[0];
+		let meta = self.last_verify.iter().find(|m| m.slot == 0 && m.tokens.len() >= n_accept);
+		let pos0 = meta.map_or(self.slot_pos[0], |m| m.pos0);
+		let row_base = meta.map_or(0, |m| m.row_base);
+		self.commit_slot(0, n_accept, tokens, pos0, row_base);
+	}
+
+	fn commit_slot(
+		&mut self, slot: usize, n_accept: usize, tokens: &[u32], pos0: usize, row_base: usize,
+	) {
+		assert!(slot < self.n_slots, "slot {slot} out of range for {} slots", self.n_slots);
+		assert!((1..=tokens.len()).contains(&n_accept));
 		if let Some(hashers) = &mut self.ple_hasher {
-			let _ = hashers[0].hash_tokens(&tokens[..n_accept], true);
+			let _ = hashers[slot].hash_tokens(&tokens[..n_accept], true);
 		}
 		let has_ple = self.geom.ple.is_some();
 		let hc_dim = if has_ple { self.geom.hc_dim() as i32 } else { 0 };
 		let conv_ring = (self.geom.gdn_conv_k - 1) as i32;
 		let pos0_i32 = i32::try_from(pos0).expect("commit pos0 overflow");
 		let n_acc_i32 = i32::try_from(n_accept).expect("commit n_accept overflow");
+		let row_base_i32 = i32::try_from(row_base).expect("commit row_base overflow");
+		let slot_i32 = i32::try_from(slot).expect("commit slot overflow");
 
 		if self.commit_graphs.is_empty() {
+			self.commit_graphs = (0..self.n_slots).map(|_| Vec::new()).collect();
+		}
+		if self.commit_graphs[slot].is_empty() {
 			self.sync_all();
 			let mut graphs = Vec::with_capacity(self.ranks.len());
 			for r in &self.ranks {
@@ -65,6 +115,8 @@ impl QwenEngine {
 				} else {
 					std::ptr::null()
 				};
+				// SAFETY: `commit_meta_buf` holds `4 * n_slots` ints and `slot < n_slots`.
+				let meta_ptr = unsafe { r.commit_meta_buf.ptr().add(slot * 4) };
 				// SAFETY: `self.sync_all()` above drained `r.s`; all flat rank state and verify
 				// buffers outlive `self.commit_graphs` (cleared before `stream_destroy` in Drop).
 				let g = unsafe {
@@ -81,7 +133,7 @@ impl QwenEngine {
 							verify_ple_ptr,
 							idx_ptr,
 							verify_idx_ptr,
-							r.commit_meta_buf.ptr(),
+							meta_ptr,
 							r.n_gdn_layers as i32,
 							r.gdn_hk_local as i32,
 							r.gdn_hv_local as i32,
@@ -90,25 +142,29 @@ impl QwenEngine {
 							hc_dim,
 							r.n_qsa_layers as i32,
 							r.idx_tail_elems as i32,
-							VERIFY_MAX_BATCH as i32,
+							MAX_VERIFY_ROWS as i32,
+							self.n_slots as i32,
 						);
 					})
 				};
 				graphs.push(g);
 			}
-			self.commit_graphs = graphs;
+			self.commit_graphs[slot] = graphs;
 		}
 
-		for (r, g) in self.ranks.iter_mut().zip(self.commit_graphs.iter()) {
+		for (ri, r) in self.ranks.iter_mut().enumerate() {
 			hip::set_device(r.dev);
-			r.host_commit_meta[0] = pos0_i32;
-			r.host_commit_meta[1] = n_acc_i32;
-			// SAFETY: `r.host_commit_meta` is heap-pinned on `r`; the preceding `verify_block`
-			// synchronized `r.s`, so no prior upload from `host_commit_meta` is in flight, and
-			// `g` only references rank buffers that outlive `self.commit_graphs`.
+			let base = slot * 4;
+			r.host_commit_meta[base] = pos0_i32;
+			r.host_commit_meta[base + 1] = n_acc_i32;
+			r.host_commit_meta[base + 2] = row_base_i32;
+			r.host_commit_meta[base + 3] = slot_i32;
+			// SAFETY: each slot owns its own 4-int host and device meta region, so back-to-back
+			// accepts for different slots never overwrite an in-flight copy; the same slot's next
+			// upload happens after the next forward synchronizes `r.s`.
 			unsafe {
-				r.commit_meta_buf.upload(r.host_commit_meta.as_slice(), r.s);
-				g.launch(r.s);
+				r.commit_meta_buf.upload_at(base, &r.host_commit_meta[base..base + 4], r.s);
+				self.commit_graphs[slot][ri].launch(r.s);
 			}
 		}
 		if let Some(dr) = &mut self.drafter {
@@ -116,7 +172,7 @@ impl QwenEngine {
 				dr.store_context_rank(ri, r.tap_buf.ptr(), MAX_BATCH, n_accept, pos0, false);
 			}
 		}
-		self.slot_pos[0] += n_accept;
+		self.slot_pos[slot] += n_accept;
 	}
 
 	pub fn draft_tokens(&mut self, anchor: u32, n: usize) -> Vec<u32> {

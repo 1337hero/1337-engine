@@ -743,7 +743,7 @@ static __device__ __forceinline__ float4 p2p_rank_ordered_sum(int my_rank, float
 }
 
 static constexpr uint32_t P2P_SALT = 0x9e3779b9u;
-static constexpr int P2P_BF16_MAX_B = 16;
+static constexpr int P2P_BF16_MAX_B = 64;
 
 static __device__ __forceinline__ uint32_t p2p_mix(uint32_t x, uint32_t idx) {
     uint32_t h = x ^ (idx * P2P_SALT);
@@ -786,15 +786,16 @@ static __device__ __forceinline__ void p2p_bf16_finish_block(
         }
     }
     __syncthreads();
-    if (is_last_sh && (int) threadIdx.x < B) {
-        const int b = (int) threadIdx.x;
-        const uint32_t rh = __hip_atomic_exchange(
-            &local_row_hash[slot * P2P_BF16_MAX_B + b], 0u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
-        const uint64_t msg = ((uint64_t) rh << 32) | (uint64_t) seq;
-        const int fidx = (slot * TP + my_rank) * P2P_BF16_MAX_B + b;
-        __hip_atomic_store(&peer0_flags[fidx], msg, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-        if constexpr (TP == 3) {
-            __hip_atomic_store(&peer1_flags[fidx], msg, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    if (is_last_sh) {
+        for (int b = (int) threadIdx.x; b < B; b += (int) blockDim.x) {
+            const uint32_t rh = __hip_atomic_exchange(
+                &local_row_hash[slot * P2P_BF16_MAX_B + b], 0u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+            const uint64_t msg = ((uint64_t) rh << 32) | (uint64_t) seq;
+            const int fidx = (slot * TP + my_rank) * P2P_BF16_MAX_B + b;
+            __hip_atomic_store(&peer0_flags[fidx], msg, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            if constexpr (TP == 3) {
+                __hip_atomic_store(&peer1_flags[fidx], msg, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            }
         }
     }
 }
@@ -1261,14 +1262,13 @@ __global__ void k_fitq_ple_gate(const float * __restrict__ key_raw, const float 
     }
 }
 
-// Same row model as `k_fitq_gdn_conv`: consecutive tokens of one sequence chain taps through
-// the batch, independent rows of a batched decode read their own slot's ring.
+// Same row model as `k_fitq_gdn_conv`: taps chain through earlier rows of the same slot.
 __global__ void k_fitq_ple_conv_add(const float * __restrict__ gated_val, const float * __restrict__ gv_norm,
                                     const uint16_t * __restrict__ conv_w, float * __restrict__ conv_state,
                                     float * __restrict__ verify_dst, float * __restrict__ hidden, int hc_dim, int B,
                                     const int32_t * __restrict__ pos_ptr,
                                     const int32_t * __restrict__ slot_ptr, int slot_stride,
-                                    int contiguous, int commit) {
+                                    int commit) {
     const int c = blockIdx.x * 256 + threadIdx.x;
     if (c >= hc_dim) return;
     const float w0 = bf16_to_f32(conv_w[c * 4 + 0]);
@@ -1281,7 +1281,9 @@ __global__ void k_fitq_ple_conv_add(const float * __restrict__ gated_val, const 
         const int slot = slot_ptr[b];
         float * ring = conv_state + (int64_t) slot * slot_stride;
         auto read_tap = [&](int shift) -> float {
-            if (contiguous && b >= shift) return gv_norm[(int64_t) (b - shift) * hc_dim + c];
+            if (b >= shift && slot_ptr[b - shift] == slot && pos_ptr[b - shift] == pos - shift) {
+                return gv_norm[(int64_t) (b - shift) * hc_dim + c];
+            }
             const int gpos = pos - shift;
             if (gpos >= 0) return ring[(int64_t) (gpos % 9) * hc_dim + c];
             return 0.0f;
@@ -1298,14 +1300,14 @@ __global__ void k_fitq_ple_conv_add(const float * __restrict__ gated_val, const 
     }
 }
 
-// Rows are either consecutive tokens of one sequence (`contiguous`, taps chain through the
-// batch) or independent slots of a batched decode (`pos_ptr`/`slot_ptr` per row).
+// Taps chain through earlier rows of the same slot (consecutive positions in this batch) and
+// read the slot's ring otherwise, so one launch serves prefill, verify blocks and batched decode.
 __global__ void k_fitq_gdn_conv(const float * __restrict__ qkv_in, const uint16_t * __restrict__ conv_w,
                                 float * __restrict__ conv_state, float * __restrict__ verify_dst,
                                 float * __restrict__ qkv_out, int conv_dim, int in_stride, int B,
                                 const int32_t * __restrict__ pos_ptr,
                                 const int32_t * __restrict__ slot_ptr, int slot_stride,
-                                int contiguous, int commit) {
+                                int commit) {
     const int c = blockIdx.x * 256 + threadIdx.x;
     if (c >= conv_dim) return;
     const float w0 = bf16_to_f32(conv_w[c * 4 + 0]);
@@ -1318,7 +1320,9 @@ __global__ void k_fitq_gdn_conv(const float * __restrict__ qkv_in, const uint16_
         const int slot = slot_ptr[b];
         float * ring = conv_state + (int64_t) slot * slot_stride;
         auto read_tap = [&](int shift) -> float {
-            if (contiguous && b >= shift) return qkv_in[(int64_t) (b - shift) * in_stride + c];
+            if (b >= shift && slot_ptr[b - shift] == slot && pos_ptr[b - shift] == pos - shift) {
+                return qkv_in[(int64_t) (b - shift) * in_stride + c];
+            }
             const int gpos = pos - shift;
             if (gpos >= 0) return ring[(int64_t) (gpos % 3) * conv_dim + c];
             return 0.0f;
@@ -1479,9 +1483,12 @@ __global__ void k_fitq_commit_verify(_Float16 * __restrict__ gdn_states,
                                      const float * __restrict__ verify_idx_tail_steps,
                                      const int32_t * __restrict__ commit_meta,
                                      int n_gdn_layers, int hk, int hv, int conv_dim, int conv_ring,
-                                     int hc_dim, int n_qsa_layers, int idx_tail_elems, int verify_max_b) {
+                                     int hc_dim, int n_qsa_layers, int idx_tail_elems, int verify_max_b,
+                                     int n_slots) {
     const int pos0 = commit_meta[0];
     const int n_accept = commit_meta[1];
+    const int row_base = commit_meta[2];
+    const int slot = commit_meta[3];
     const int tid = threadIdx.x;
     const int l = blockIdx.y;
 
@@ -1489,8 +1496,9 @@ __global__ void k_fitq_commit_verify(_Float16 * __restrict__ gdn_states,
         const int h = blockIdx.x;
         const int c_stride = (int) gridDim.x * 512;
         const int b0_conv = n_accept > conv_ring ? (n_accept - conv_ring) : 0;
-        float * ring_l = gdn_conv_states + (int64_t) l * conv_ring * conv_dim;
-        const float * conv_src_l = verify_gdn_conv_in + (int64_t) l * verify_max_b * conv_dim;
+        float * ring_l = gdn_conv_states + ((int64_t) l * n_slots + slot) * conv_ring * conv_dim;
+        const float * conv_src_l =
+            verify_gdn_conv_in + ((int64_t) l * verify_max_b + row_base) * conv_dim;
         for (int c = h * 512 + tid; c < conv_dim; c += c_stride) {
             for (int b = b0_conv; b < n_accept; b++) {
                 ring_l[(int64_t) ((pos0 + b) % conv_ring) * conv_dim + c] =
@@ -1505,16 +1513,16 @@ __global__ void k_fitq_commit_verify(_Float16 * __restrict__ gdn_states,
         const int kh = h / (hv / hk);
 
         float s_loc[32];
-        _Float16 * s_head = gdn_states + ((int64_t) l * hv + h) * 16384;
+        _Float16 * s_head = gdn_states + (((int64_t) l * n_slots + slot) * hv + h) * 16384;
         #pragma unroll
         for (int r = 0; r < 32; r++) {
             s_loc[r] = (float) s_head[(i0 + r) * 128 + j];
         }
 
         __shared__ float k_sh[128], red_sh[4][128];
-        const float * vk_l = verify_gdn_k + (int64_t) l * verify_max_b * hk * 128;
-        const float * vv_l = verify_gdn_v + (int64_t) l * verify_max_b * hv * 128;
-        const float * vdb_l = verify_gdn_db + (int64_t) l * verify_max_b * 2 * hv;
+        const float * vk_l = verify_gdn_k + ((int64_t) l * verify_max_b + row_base) * hk * 128;
+        const float * vv_l = verify_gdn_v + ((int64_t) l * verify_max_b + row_base) * hv * 128;
+        const float * vdb_l = verify_gdn_db + ((int64_t) l * verify_max_b + row_base) * 2 * hv;
 
         for (int b = 0; b < n_accept; b++) {
             if (grp == 0) {
@@ -1558,20 +1566,22 @@ __global__ void k_fitq_commit_verify(_Float16 * __restrict__ gdn_states,
     const int gstride = (int) gridDim.x * 512;
     if (ple_conv_state && hc_dim > 0) {
         const int b0_ple = n_accept > 9 ? (n_accept - 9) : 0;
+        float * ple_slot = ple_conv_state + (int64_t) slot * 9 * hc_dim;
         for (int c = gtid; c < hc_dim; c += gstride) {
             for (int b = b0_ple; b < n_accept; b++) {
-                ple_conv_state[(int64_t) ((pos0 + b) % 9) * hc_dim + c] =
-                    verify_ple_gvn[(int64_t) b * hc_dim + c];
+                ple_slot[(int64_t) ((pos0 + b) % 9) * hc_dim + c] =
+                    verify_ple_gvn[(int64_t) (row_base + b) * hc_dim + c];
             }
         }
     }
     if (idx_k_tail && n_qsa_layers > 0 && idx_tail_elems > 0) {
         const int total_tail = n_qsa_layers * idx_tail_elems;
+        const int last_row = row_base + n_accept - 1;
         for (int i = gtid; i < total_tail; i += gstride) {
             const int ql = i / idx_tail_elems;
             const int off = i - ql * idx_tail_elems;
-            idx_k_tail[i] =
-                verify_idx_tail_steps[((int64_t) ql * verify_max_b + (n_accept - 1)) * idx_tail_elems + off];
+            idx_k_tail[(int64_t) (ql * n_slots + slot) * idx_tail_elems + off] =
+                verify_idx_tail_steps[((int64_t) ql * verify_max_b + last_row) * idx_tail_elems + off];
         }
     }
 }
@@ -1981,27 +1991,26 @@ __global__ void k_fitq_gdn_col4(_Float16 * __restrict__ state,
     const int conv_dim = (2 * hk + hv) * 128;
 
     float s_loc[32];
-    // A committed row advances its own slot's state; a verify block evolves one slot's state
-    // across its rows in registers and commits nothing.
-    auto s_head_of = [&](int b) -> _Float16 * {
-        const int slot = commit ? slot_ptr[b] : 0;
+    // A committed row loads and stores its own slot's state. A verify block evolves each slot's
+    // state through that slot's run of rows in registers and commits nothing.
+    auto s_head_of = [&](int slot) -> _Float16 * {
         return state + (int64_t) slot * slot_stride + (int64_t) h * 16384;
     };
-    auto load_state = [&](int b) {
-        _Float16 * s_head = s_head_of(b);
+    auto load_state = [&](int slot) {
+        _Float16 * s_head = s_head_of(slot);
         #pragma unroll
         for (int rr = 0; rr < 32; rr++) {
             s_loc[rr] = (float) s_head[(grp * 32 + rr) * 128 + d_glob];
         }
     };
-    auto store_state = [&](int b) {
-        _Float16 * s_head = s_head_of(b);
+    auto store_state = [&](int slot) {
+        _Float16 * s_head = s_head_of(slot);
         #pragma unroll
         for (int rr = 0; rr < 32; rr++) {
             s_head[(grp * 32 + rr) * 128 + d_glob] = (_Float16) s_loc[rr];
         }
     };
-    if (!commit) load_state(0);
+    int cur_slot = -1;
 
     const float neg_exp_a = -expf(bf16_to_f32(a_log[h]));
     const float dtb = bf16_to_f32(dt_bias[h]);
@@ -2009,7 +2018,13 @@ __global__ void k_fitq_gdn_col4(_Float16 * __restrict__ state,
     __shared__ float q_sh[128], k_sh[128], red_sh[4][33];
 
     for (int b = 0; b < B; b++) {
-        if (commit) load_state(b);
+        const int slot = slot_ptr ? slot_ptr[b] : 0;
+        if (commit) {
+            load_state(slot);
+        } else if (slot != cur_slot) {
+            cur_slot = slot;
+            load_state(slot);
+        }
         const float * qkv_b = qkv + (int64_t) b * conv_dim;
         if (grp == 0) {
             float qv[4], kv[4];
@@ -2081,7 +2096,7 @@ __global__ void k_fitq_gdn_col4(_Float16 * __restrict__ state,
             out[(int64_t) b * hv * 128 + h * 128 + d_glob] =
                 (red_sh[0][d_loc] + red_sh[1][d_loc]) + (red_sh[2][d_loc] + red_sh[3][d_loc]);
         }
-        if (commit) store_state(b);
+        if (commit) store_state(slot);
     }
 }
 
@@ -4785,6 +4800,7 @@ __global__ void k_fitq_shared_down_add_plain8(
         const float gs = gsc[b0 + lo];
         float * odst = own_out + (int64_t) (b0 + lo) * M + tile * 16 + hi * 8;
         if constexpr (PUSH_TP > 1) {
+            const int row = b0 + lo;
             float4 v0 = *(const float4 *) (odst + 0);
             float4 v1 = *(const float4 *) (odst + 4);
             v0.x += gs * acc[0] * (float) sr[0];
@@ -4802,7 +4818,8 @@ __global__ void k_fitq_shared_down_add_plain8(
             const int hidden_vec = M >> 2;
             const int d4_0 = (int) tile * 4 + hi * 2;
             const int d4_1 = d4_0 + 1;
-            const int64_t row_base = ((int64_t) (slot * PUSH_TP + my_rank) * P2P_BF16_MAX_B + lo) * hidden_vec;
+            const int64_t row_base =
+                ((int64_t) (slot * PUSH_TP + my_rank) * P2P_BF16_MAX_B + row) * hidden_vec;
             __hip_atomic_store(&peer0_scratch[row_base + d4_0], pk0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
             __hip_atomic_store(&peer0_scratch[row_base + d4_1], pk1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
             if constexpr (PUSH_TP == 3) {
@@ -4812,7 +4829,7 @@ __global__ void k_fitq_shared_down_add_plain8(
             const uint32_t rh = p2p_mix_u64(pk0, (uint32_t) d4_0) + p2p_mix_u64(pk1, (uint32_t) d4_1);
             const uint32_t rh_pair = rh + __shfl_xor(rh, 16, 32);
             if (hi == 0) {
-                __hip_atomic_fetch_add(&local_row_hash[slot * P2P_BF16_MAX_B + lo], rh_pair,
+                __hip_atomic_fetch_add(&local_row_hash[slot * P2P_BF16_MAX_B + row], rh_pair,
                                        __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
             }
         } else {
@@ -4823,7 +4840,7 @@ __global__ void k_fitq_shared_down_add_plain8(
         }
     }
     if constexpr (PUSH_TP > 1) {
-        p2p_bf16_finish_block<PUSH_TP>(seq, slot, (int) gridDim.x, B, my_rank,
+        p2p_bf16_finish_block<PUSH_TP>(seq, slot, (int) gridDim.x * (int) gridDim.y, B, my_rank,
                                        push_seq, arrival_cnt, local_row_hash, peer0_flags, peer1_flags);
     }
 }
@@ -7414,20 +7431,18 @@ void fk_ple_gate(hipStream_t s, const float * key_raw, const float * val, const 
 
 void fk_ple_conv_add(hipStream_t s, const float * gated_val, const float * gv_norm, const uint16_t * conv_w,
                      float * conv_state, float * verify_dst, float * hidden, int hc_dim, int B,
-                     const int32_t * pos_ptr, const int32_t * slot_ptr, int slot_stride,
-                     int contiguous, int commit) {
+                     const int32_t * pos_ptr, const int32_t * slot_ptr, int slot_stride, int commit) {
     hipLaunchKernelGGL(k_fitq_ple_conv_add, dim3((uint32_t) ((hc_dim + 255) / 256)), dim3(256), 0, s,
                        gated_val, gv_norm, conv_w, conv_state, verify_dst, hidden, hc_dim, B,
-                       pos_ptr, slot_ptr, slot_stride, contiguous, commit);
+                       pos_ptr, slot_ptr, slot_stride, commit);
 }
 
 void fk_gdn_conv(hipStream_t s, const float * qkv_in, const uint16_t * conv_w, float * conv_state,
                  float * verify_dst, float * qkv_out, int conv_dim, int in_stride, int B,
-                 const int32_t * pos_ptr, const int32_t * slot_ptr, int slot_stride, int contiguous,
-                 int commit) {
+                 const int32_t * pos_ptr, const int32_t * slot_ptr, int slot_stride, int commit) {
     hipLaunchKernelGGL(k_fitq_gdn_conv, dim3((uint32_t) ((conv_dim + 255) / 256)), dim3(256), 0, s,
                        qkv_in, conv_w, conv_state, verify_dst, qkv_out, conv_dim, in_stride, B,
-                       pos_ptr, slot_ptr, slot_stride, contiguous, commit);
+                       pos_ptr, slot_ptr, slot_stride, commit);
 }
 
 void fk_gdn_wy_prefill(hipStream_t s, void * state, const float * qkv, const float * z,
@@ -7480,7 +7495,8 @@ void fk_commit_verify(hipStream_t s, void * gdn_states, float * gdn_conv_states,
                       float * idx_k_tail, const float * verify_idx_tail_steps,
                       const int32_t * commit_meta,
                       int n_gdn_layers, int hk, int hv, int conv_dim, int conv_ring,
-                      int hc_dim, int n_qsa_layers, int idx_tail_elems, int verify_max_b) {
+                      int hc_dim, int n_qsa_layers, int idx_tail_elems, int verify_max_b,
+                      int n_slots) {
     const uint32_t gx = (uint32_t) (hv > 16 ? hv : 16);
     const uint32_t gy = (uint32_t) (n_gdn_layers + 1);
     hipLaunchKernelGGL(k_fitq_commit_verify, dim3(gx, gy), dim3(512), 0, s,
@@ -7489,7 +7505,7 @@ void fk_commit_verify(hipStream_t s, void * gdn_states, float * gdn_conv_states,
                        ple_conv_state, verify_ple_gvn,
                        idx_k_tail, verify_idx_tail_steps, commit_meta,
                        n_gdn_layers, hk, hv, conv_dim, conv_ring,
-                       hc_dim, n_qsa_layers, idx_tail_elems, verify_max_b);
+                       hc_dim, n_qsa_layers, idx_tail_elems, verify_max_b, n_slots);
 }
 
 void fk_commit_conv_ring(hipStream_t s, float * ring, const float * src,
@@ -8230,13 +8246,13 @@ void fk_shared_down_add_plain8(hipStream_t s, const uint8_t * down_u8, const voi
                                uint64_t * peer0_scratch, uint64_t * peer0_flags,
                                uint64_t * peer1_scratch, uint64_t * peer1_flags) {
     const dim3 grid((uint32_t) (M / 16), (uint32_t) ((B + 15) / 16));
-    if (push_tp == 2 && B <= 16) {
+    if (push_tp == 2 && B <= P2P_BF16_MAX_B) {
         hipLaunchKernelGGL((k_fitq_shared_down_add_plain8<2>), grid, dim3(128), 0, s,
                            (const uint4 *) down_u8, (const _Float16 *) down_srow,
                            act, gsc, own_out, M, sh_local, B, rot_in_128,
                            push_seq, arrival_cnt, local_row_hash,
                            peer0_scratch, peer0_flags, peer1_scratch, peer1_flags, my_rank);
-    } else if (push_tp == 3 && B <= 16) {
+    } else if (push_tp == 3 && B <= P2P_BF16_MAX_B) {
         hipLaunchKernelGGL((k_fitq_shared_down_add_plain8<3>), grid, dim3(128), 0, s,
                            (const uint4 *) down_u8, (const _Float16 *) down_srow,
                            act, gsc, own_out, M, sh_local, B, rot_in_128,

@@ -10,7 +10,7 @@ use crate::qwen::weights::{AttnWeights, FfnWeights, FinalNormWeights, ResidualWe
 use crate::sched::SampleTopK;
 
 use super::engine::{
-	MAX_BATCH, MAX_SLOTS, QwenEngine, RankTopK, Row, SAMPLE_K_MAX, SAMPLE_ROWS_MAX, VERIFY_MAX_BATCH,
+	MAX_BATCH, MAX_SLOTS, MAX_VERIFY_ROWS, QwenEngine, RankTopK, Row, SAMPLE_K_MAX, SAMPLE_ROWS_MAX,
 };
 
 /// Controls which rows run through final norm, `lm_head`, and `fk_argmax`.
@@ -123,9 +123,7 @@ impl QwenEngine {
 		ple.needs_allreduce
 	}
 
-	fn launch_rank_ple_rest(
-		&self, rank_idx: usize, l: usize, b: usize, commit: bool, contiguous: bool,
-	) {
+	fn launch_rank_ple_rest(&self, rank_idx: usize, l: usize, b: usize, commit: bool) {
 		let r = &self.ranks[rank_idx];
 		let hidden = self.geom.hidden;
 		let hc_dim = self.geom.hc_dim();
@@ -165,7 +163,6 @@ impl QwenEngine {
 				r.pos_buf.ptr(),
 				r.slot_buf.ptr(),
 				i32::try_from(ple_ring).expect("PLE conv state stride overflow"),
-				i32::from(contiguous),
 				i32::from(commit),
 			);
 		}
@@ -224,7 +221,7 @@ impl QwenEngine {
 					let verify_conv_dst = if commit {
 						std::ptr::null_mut()
 					} else {
-						r.verify_gdn_conv_in.ptr().add(gdn_idx * VERIFY_MAX_BATCH * conv_dim)
+						r.verify_gdn_conv_in.ptr().add(gdn_idx * MAX_VERIFY_ROWS * conv_dim)
 					};
 					hip::fk_bf16_gemm(
 						r.s,
@@ -249,7 +246,6 @@ impl QwenEngine {
 						r.pos_buf.ptr(),
 						r.slot_buf.ptr(),
 						i32::try_from(gdn_conv_slot).expect("conv state stride overflow"),
-						i32::from(contiguous),
 						i32::from(commit),
 					);
 					if b >= 64 && commit {
@@ -284,9 +280,9 @@ impl QwenEngine {
 							(std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
 						} else {
 							(
-								r.verify_gdn_k.ptr().add(gdn_idx * VERIFY_MAX_BATCH * gdn.hk_local * gdn_d),
-								r.verify_gdn_v.ptr().add(gdn_idx * VERIFY_MAX_BATCH * gdn.hv_local * gdn_d),
-								r.verify_gdn_db.ptr().add(gdn_idx * VERIFY_MAX_BATCH * 2 * gdn.hv_local),
+								r.verify_gdn_k.ptr().add(gdn_idx * MAX_VERIFY_ROWS * gdn.hk_local * gdn_d),
+								r.verify_gdn_v.ptr().add(gdn_idx * MAX_VERIFY_ROWS * gdn.hv_local * gdn_d),
+								r.verify_gdn_db.ptr().add(gdn_idx * MAX_VERIFY_ROWS * 2 * gdn.hv_local),
 							)
 						};
 						let qx = Self::next_quant_for(&gdn.out_proj, b);
@@ -420,7 +416,7 @@ impl QwenEngine {
 							if commit {
 								std::ptr::null_mut()
 							} else {
-								r.verify_idx_tail_steps.ptr().add(qsa_idx * VERIFY_MAX_BATCH * r.idx_tail_elems)
+								r.verify_idx_tail_steps.ptr().add(qsa_idx * MAX_VERIFY_ROWS * r.idx_tail_elems)
 							},
 							r.idx_kc[qsa_idx].ptr(),
 							r.pos_buf.ptr(),
@@ -488,8 +484,9 @@ impl QwenEngine {
 					}
 					if !ran_sparse {
 						// Below 64 rows is the decode path: four warps a kernel split the KV loop.
-						// `fk_qsa_attn` keeps the serial kernel and flips to flash at 64 and up.
-						let launch = if b < 64 { hip::fk_qsa_attn_split4 } else { hip::fk_qsa_attn };
+						// `fk_qsa_attn` keeps the serial kernel and flips to flash at 64 and up, which
+						// covers one contiguous slot's rows only.
+						let launch = if b < 64 || !contiguous { hip::fk_qsa_attn_split4 } else { hip::fk_qsa_attn };
 						launch(
 							r.s,
 							r.q_rot.ptr(),
@@ -938,8 +935,8 @@ impl QwenEngine {
 
 	fn launch_rank_full(&self, rank_idx: usize, key: GraphKey, first_slot: usize) {
 		self.launch_rank_embed(rank_idx, key.b);
-		let use_bf16 = self.can_use_p2p_bf16(key.b);
-		let fuse_hc = self.can_fuse_hc_recv(key.b);
+		let use_bf16 = self.can_use_p2p_bf16(key.b, key.commit);
+		let fuse_hc = self.can_fuse_hc_recv(key.b, key.commit);
 		let ple_layer = self.geom.ple.map(|p| p.layer);
 		let mut pending_p2p = false;
 		let mut gdn_idx = 0usize;
@@ -956,11 +953,12 @@ impl QwenEngine {
 				if needs_ar {
 					self.allreduce_ple_inplace_rank(rank_idx, key.b);
 				}
-				self.launch_rank_ple_rest(rank_idx, l, key.b, key.commit, key.contiguous);
+				self.launch_rank_ple_rest(rank_idx, l, key.b, key.commit);
 			}
 			let is_full = self.geom.is_full_attn(l);
 			let defer_push = use_bf16
 				&& fuse_hc
+				&& key.b < 64
 				&& matches!(&self.ranks[rank_idx].w.layers[l].mlp_res,
 					ResidualWeights::HyperConn(hc) if hc.w_down.rot_in == 8192);
 			let deferred_push = self.launch_rank_attn_core(
@@ -1017,7 +1015,7 @@ impl QwenEngine {
 	fn p2p_bf16_counters(&self) -> (Vec<u32>, Vec<Vec<u32>>) {
 		let n = self.ranks.len();
 		let mut pushes = vec![0u32; n];
-		let mut recvs = vec![vec![0u32; VERIFY_MAX_BATCH]; n];
+		let mut recvs = vec![vec![0u32; MAX_VERIFY_ROWS]; n];
 		for (ri, r) in self.ranks.iter().enumerate() {
 			hip::set_device(r.dev);
 			// SAFETY: `pushes`/`recvs` stay live and unaccessed until `hip::sync(r.s)` below;
@@ -1055,9 +1053,34 @@ impl QwenEngine {
 		}
 		let contiguous =
 			rows.iter().enumerate().all(|(i, r)| r.pos == rows[0].pos + i && r.slot == rows[0].slot);
-		if !commit && !contiguous {
-			// Verify snapshots hold one sequence's rows.
-			return Err("uncommitted forward requires one contiguous slot".into());
+		if !commit {
+			// A verify forward may carry runs of several slots, but each slot's rows must be its
+			// consecutive tokens, a slot may appear once, and snapshots hold MAX_VERIFY_ROWS.
+			if b > MAX_VERIFY_ROWS {
+				return Err(format!("verify forward rows {b} exceed {MAX_VERIFY_ROWS}"));
+			}
+			let mut seen = 0u32;
+			let mut i = 0usize;
+			while i < b {
+				let slot = rows[i].slot;
+				let start_pos = rows[i].pos;
+				if seen & (1 << slot) != 0 {
+					return Err(format!("verify rows repeat slot {slot}"));
+				}
+				seen |= 1 << slot;
+				let mut j = i + 1;
+				while j < b && rows[j].slot == slot {
+					if rows[j].pos != start_pos + (j - i) {
+						return Err(format!(
+							"verify rows of slot {slot} are not consecutive positions ({} after {})",
+							rows[j].pos,
+							rows[j - 1].pos
+						));
+					}
+					j += 1;
+				}
+				i = j;
+			}
 		}
 
 		let hidden = self.geom.hidden;
@@ -1067,8 +1090,10 @@ impl QwenEngine {
 			HeadMode::LastRow { sample_k } => (1, (b - 1) * hc_dim, false, sample_k),
 			HeadMode::AllRows { want_logits, sample_k } => (b, 0, want_logits, sample_k),
 		};
+		// Any row past the QSA budget switches the whole batch to the sparse path: below-budget
+		// rows select all their groups, which is exactly the dense attention result.
 		let qsa_sparse = match self.geom.attn {
-			AttnKind::Qsa { budget, .. } => rows[b - 1].pos + 1 > budget,
+			AttnKind::Qsa { budget, .. } => rows.iter().any(|r| r.pos + 1 > budget),
 			AttnKind::DenseGqa => false,
 		};
 
@@ -1114,7 +1139,7 @@ impl QwenEngine {
 		// with fewer rows leaves the unused rows' recv counters stale, so a later wider
 		// forward would wait forever on seq values the peer never writes. Rebase both
 		// counters at the start of every bf16 forward so seq runs 1..N within it.
-		if self.can_use_p2p_bf16(b) {
+		if self.can_use_p2p_bf16(b, commit) {
 			for r in &self.ranks {
 				hip::set_device(r.dev);
 				r.p2p.bf16_push_seq.zero(r.s);
@@ -1146,7 +1171,7 @@ impl QwenEngine {
 
 		let can_graph = dumps.is_none()
 			&& head_b > 0
-			&& ((!commit && b <= VERIFY_MAX_BATCH) || (commit && (b == 1 || (b <= 8 && head_b == b))));
+			&& ((!commit && b <= MAX_VERIFY_ROWS) || (commit && (b == 1 || (b <= 8 && head_b == b))));
 
 		if can_graph {
 			let key =
@@ -1206,7 +1231,7 @@ impl QwenEngine {
 						self.allreduce_ple_inplace(b);
 					}
 					for ri in 0..n_ranks {
-						self.launch_rank_ple_rest(ri, l, b, commit, contiguous);
+						self.launch_rank_ple_rest(ri, l, b, commit);
 					}
 					if let Some(d) = dumps.as_deref_mut() {
 						d.insert(
@@ -1217,7 +1242,7 @@ impl QwenEngine {
 				}
 
 				let is_full = self.geom.is_full_attn(l);
-				let use_bf16 = self.can_use_p2p_bf16(b);
+				let use_bf16 = self.can_use_p2p_bf16(b, commit);
 				for ri in 0..n_ranks {
 					self.launch_rank_attn_core(
 						ri,
@@ -1341,7 +1366,7 @@ impl QwenEngine {
 			));
 		}
 
-		if std::env::var_os("LEET_P2P_CHECK").is_some() && self.can_use_p2p_bf16(b) {
+		if std::env::var_os("LEET_P2P_CHECK").is_some() && self.can_use_p2p_bf16(b, commit) {
 			let (pushes, recvs) = self.p2p_bf16_counters();
 			for row in 0..b {
 				for (ri, push) in pushes.iter().enumerate() {

@@ -21,7 +21,11 @@ use crate::sampler::{Rng, SampleParams, sample_from_top_candidates};
 use crate::sched::{Error, RowOut, SampleTopK, ServeBackend, StepMode};
 
 pub(crate) const MAX_BATCH: usize = 512;
+/// Rows one sequence's verify block may carry (single-slot speculative decode).
 pub(crate) const VERIFY_MAX_BATCH: usize = 16;
+/// Verify rows across all slots in one forward: MAX_SLOTS slots x (1 anchor + 7 drafts).
+/// Must cover the scheduler's per-step row cap (`BMAX` in sched.rs).
+pub(crate) const MAX_VERIFY_ROWS: usize = 64;
 /// Concurrent sequence slots the engine can hold. Decode batches one row per slot.
 pub(crate) const MAX_SLOTS: usize = 8;
 /// Tokens per KV cache page.
@@ -33,6 +37,15 @@ pub(super) struct Row {
 	pub(super) token: u32,
 	pub(super) slot: usize,
 	pub(super) pos: usize,
+}
+
+/// One slot's rows from the last verify forward, kept until each slot's accept arrives.
+pub(super) struct VerifySlot {
+	pub(super) slot: usize,
+	pub(super) pos0: usize,
+	/// First index of this slot's rows in the verify snapshot buffers.
+	pub(super) row_base: usize,
+	pub(super) tokens: Vec<u32>,
 }
 
 /// Host allocator for the shared 16-token KV page pool and each slot's page table.
@@ -108,7 +121,7 @@ pub(crate) const HC_DOWN_MAX_TILES: usize = 64;
 pub(crate) const MOE_FUSE_MAX_BATCH: usize = 8;
 const SAMPLE_PARTS: usize = 64;
 pub(super) const SAMPLE_K_MAX: usize = 256;
-pub(super) const SAMPLE_ROWS_MAX: usize = VERIFY_MAX_BATCH;
+pub(super) const SAMPLE_ROWS_MAX: usize = MAX_VERIFY_ROWS;
 
 /// Per-rank top-K candidates downloaded alongside `best` after each scored forward.
 pub(super) struct RankTopK {
@@ -177,7 +190,7 @@ pub(super) struct RankState {
 	pub(super) slot_buf: DevBuf<i32>,
 	pub(super) kv_page_table: DevBuf<i32>,
 	pub(super) commit_meta_buf: DevBuf<i32>,
-	pub(super) host_commit_meta: Box<[i32; 2]>,
+	pub(super) host_commit_meta: Box<[i32; 4 * MAX_SLOTS]>,
 	pub(super) ple_row_ids: DevBuf<i64>,
 	pub(super) h4: DevBuf<f32>,
 	pub(super) hc_normed: DevBuf<f32>,
@@ -304,13 +317,15 @@ impl Drop for QwenEngine {
 
 pub struct QwenEngine {
 	pub(super) graphs: HashMap<GraphKey, Vec<CapturedGraph>>,
-	pub(super) commit_graphs: Vec<CapturedGraph>,
+	/// Lazily captured commit-verify graphs, one per slot and rank (each slot's graph reads its
+	/// own commit-meta region so back-to-back accepts for different slots never race).
+	pub(super) commit_graphs: Vec<Vec<CapturedGraph>>,
 	pub(super) draft_graphs: Vec<CapturedGraph>,
 	pub(super) ranks: Vec<RankState>,
 	pub(super) geom: QwenGeom,
 	pub(super) ple_hasher: Option<Vec<PleHasher>>,
 	pub(super) drafter: Option<DFlash2Drafter>,
-	pub(super) last_verify_tokens: Vec<u32>,
+	pub(super) last_verify: Vec<VerifySlot>,
 	pub(super) last_scored_rows: usize,
 	pub(super) n_slots: usize,
 	/// Tokens whose effects are in each slot's state.
@@ -439,12 +454,12 @@ impl QwenEngine {
 			let gdn_conv_states =
 				DevBuf::zeroed(n_gdn_layers * n_slots * (geom.gdn_conv_k - 1) * gdn_conv_dim, s);
 			let gdn_states = DevBuf::zeroed(n_gdn_layers * n_slots * gdn_state_elems, s);
-			let verify_gdn_conv_in = DevBuf::new(n_gdn_layers * VERIFY_MAX_BATCH * gdn_conv_dim);
-			let verify_gdn_k = DevBuf::new(n_gdn_layers * VERIFY_MAX_BATCH * plan.gdn_hk_local * geom.gdn_d);
-			let verify_gdn_v = DevBuf::new(n_gdn_layers * VERIFY_MAX_BATCH * plan.gdn_hv_local * geom.gdn_d);
-			let verify_gdn_db = DevBuf::new(n_gdn_layers * VERIFY_MAX_BATCH * 2 * plan.gdn_hv_local);
+			let verify_gdn_conv_in = DevBuf::new(n_gdn_layers * MAX_VERIFY_ROWS * gdn_conv_dim);
+			let verify_gdn_k = DevBuf::new(n_gdn_layers * MAX_VERIFY_ROWS * plan.gdn_hk_local * geom.gdn_d);
+			let verify_gdn_v = DevBuf::new(n_gdn_layers * MAX_VERIFY_ROWS * plan.gdn_hv_local * geom.gdn_d);
+			let verify_gdn_db = DevBuf::new(n_gdn_layers * MAX_VERIFY_ROWS * 2 * plan.gdn_hv_local);
 			let idx_k_tail = DevBuf::zeroed(n_qsa_layers * n_slots * idx_tail_elems, s);
-			let verify_idx_tail_steps = DevBuf::new(n_qsa_layers * VERIFY_MAX_BATCH * idx_tail_elems);
+			let verify_idx_tail_steps = DevBuf::new(n_qsa_layers * MAX_VERIFY_ROWS * idx_tail_elems);
 			let moe_inter_local = if n_experts == 0 {
 				0
 			} else if plan.moe_mode == MoeShardMode::OwnedExperts {
@@ -485,8 +500,8 @@ impl QwenEngine {
 				pos_buf: DevBuf::new(MAX_BATCH),
 				slot_buf: DevBuf::new(MAX_BATCH),
 				kv_page_table: DevBuf::new(n_slots * kv.pages_per_slot),
-				commit_meta_buf: DevBuf::new(2),
-				host_commit_meta: Box::new([0, 0]),
+				commit_meta_buf: DevBuf::new(4 * n_slots),
+				host_commit_meta: Box::new([0; 4 * MAX_SLOTS]),
 				ple_row_ids: DevBuf::new(MAX_BATCH * ple_heads),
 				h4: DevBuf::new(MAX_BATCH * hc_dim),
 				hc_normed: DevBuf::new(if has_hc { MAX_BATCH * hc_dim } else { 0 }),
@@ -536,14 +551,14 @@ impl QwenEngine {
 					peer_scratch: [ptr::null_mut(); 2],
 					peer_flags: [ptr::null_mut(); 2],
 					bf16_scratch: FinegrainedBuf::zeroed(
-						if tp > 1 { 2 * tp * VERIFY_MAX_BATCH * (hidden / 4) } else { 0 },
+						if tp > 1 { 2 * tp * MAX_VERIFY_ROWS * (hidden / 4) } else { 0 },
 						s,
 					),
-					bf16_flags: FinegrainedBuf::zeroed(if tp > 1 { 2 * tp * VERIFY_MAX_BATCH } else { 0 }, s),
+					bf16_flags: FinegrainedBuf::zeroed(if tp > 1 { 2 * tp * MAX_VERIFY_ROWS } else { 0 }, s),
 					bf16_push_seq: DevBuf::zeroed(usize::from(tp > 1), s),
-					bf16_recv_seq: DevBuf::zeroed(if tp > 1 { VERIFY_MAX_BATCH } else { 0 }, s),
+					bf16_recv_seq: DevBuf::zeroed(if tp > 1 { MAX_VERIFY_ROWS } else { 0 }, s),
 					bf16_arrival: DevBuf::zeroed(usize::from(tp > 1), s),
-					bf16_row_hash: DevBuf::zeroed(if tp > 1 { 2 * VERIFY_MAX_BATCH } else { 0 }, s),
+					bf16_row_hash: DevBuf::zeroed(if tp > 1 { 2 * MAX_VERIFY_ROWS } else { 0 }, s),
 					peer_bf16_scratch: [ptr::null_mut(); 2],
 					peer_bf16_flags: [ptr::null_mut(); 2],
 				},
@@ -578,7 +593,7 @@ impl QwenEngine {
 				logits: DevBuf::new(MAX_BATCH * vocab_n),
 				best: DevBuf::new(MAX_BATCH * 2),
 				err: DevBuf::zeroed(1, s),
-				verify_ple_gvn: DevBuf::new(if has_ple { VERIFY_MAX_BATCH * hc_dim } else { 0 }),
+				verify_ple_gvn: DevBuf::new(if has_ple { MAX_VERIFY_ROWS * hc_dim } else { 0 }),
 				verify_gdn_conv_in,
 				verify_gdn_k,
 				verify_gdn_v,
@@ -682,7 +697,7 @@ impl QwenEngine {
 			geom,
 			ple_hasher,
 			drafter: None,
-			last_verify_tokens: Vec::new(),
+			last_verify: Vec::new(),
 			last_scored_rows: 0,
 			n_slots,
 			slot_pos: vec![0; n_slots],
@@ -842,12 +857,16 @@ impl QwenEngine {
 		self.sync_all();
 	}
 
-	pub(super) fn can_use_p2p_bf16(&self, b: usize) -> bool {
-		self.ranks.len() > 1 && b <= VERIFY_MAX_BATCH && self.geom.hidden.is_multiple_of(128)
+	/// The bf16 push path carries up to MAX_VERIFY_ROWS rows for a verify forward; committed
+	/// prefill/decode keeps its 16-row window so chunk numerics stay unchanged, and wider
+	/// prefill chunks keep the FP16 SDMA exchange.
+	pub(super) fn can_use_p2p_bf16(&self, b: usize, commit: bool) -> bool {
+		let cap = if commit { VERIFY_MAX_BATCH } else { MAX_VERIFY_ROWS };
+		self.ranks.len() > 1 && b <= cap && self.geom.hidden.is_multiple_of(128)
 	}
 
-	pub(super) fn can_fuse_hc_recv(&self, b: usize) -> bool {
-		self.can_use_p2p_bf16(b)
+	pub(super) fn can_fuse_hc_recv(&self, b: usize, commit: bool) -> bool {
+		self.can_use_p2p_bf16(b, commit)
 			&& matches!(self.geom.residual, ResidualKind::HyperConn4 { .. })
 			&& self.geom.hidden == 2048
 	}
@@ -1881,8 +1900,10 @@ impl ServeBackend for QwenEngine {
 			return Ok(Vec::new());
 		}
 		let mode = groups[0].2;
-		if groups.len() > 1 && !matches!(mode, StepMode::DecodeOne(_)) {
-			return Err(Error::Device(format!("batched step supports DecodeOne only, got {mode:?}")));
+		if groups.len() > 1 && !matches!(mode, StepMode::DecodeOne(_) | StepMode::VerifyAll(_)) {
+			return Err(Error::Device(format!(
+				"batched step supports DecodeOne and VerifyAll only, got {mode:?}"
+			)));
 		}
 		match mode {
 			StepMode::PrefillOnly => {
@@ -1906,16 +1927,20 @@ impl ServeBackend for QwenEngine {
 				)
 			}
 			StepMode::VerifyAll(sample_k) => {
-				assert_eq!(groups.len(), 1, "VerifyAll runs one slot at a time");
-				let (slot, tokens, _) = groups[0];
-				if slot != 0 {
+				let mut verifies: Vec<(usize, &[u32])> = Vec::with_capacity(groups.len());
+				let mut total = 0usize;
+				for &(slot, tokens, _) in groups {
+					assert!(slot < self.n_slots, "slot {slot} out of range for {} slots", self.n_slots);
+					total += tokens.len();
+					verifies.push((slot, tokens));
+				}
+				if total > MAX_VERIFY_ROWS {
 					return Err(Error::Device(format!(
-						"verify requires slot 0 (drafter is single-slot), got slot {slot}"
+						"verify step has {total} rows across {} slots (max {MAX_VERIFY_ROWS})",
+						groups.len()
 					)));
 				}
-				self.last_verify_tokens.clear();
-				self.last_verify_tokens.extend_from_slice(tokens);
-				let am = self.verify_block_with_sample(tokens, sample_k).map_err(Error::Device)?;
+				let am = self.run_verify(&verifies, sample_k).map_err(Error::Device)?;
 				Ok(am.into_iter().map(|token| RowOut { token }).collect())
 			}
 			StepMode::DecodeOne(sample_k) => {
@@ -1956,9 +1981,8 @@ impl ServeBackend for QwenEngine {
 		Ok(vec![self.draft_tokens(lasts[0].1, n)])
 	}
 
-	fn accept(&mut self, _slot: usize, n: usize) {
-		let toks = std::mem::take(&mut self.last_verify_tokens);
-		self.commit_verify(&toks, n);
+	fn accept(&mut self, slot: usize, n: usize) {
+		self.accept_verify(slot, n);
 	}
 
 	fn logits(&self, row: usize) -> Vec<f32> {
