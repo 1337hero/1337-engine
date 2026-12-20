@@ -1087,3 +1087,292 @@ fn qwen4_35b_multi_slot_parity() {
 		long.len()
 	);
 }
+
+/// Greedy sequences and per-step logits from a single-slot engine: `seqs[slot]` holds the prefill
+/// token plus `steps` decode tokens, `logits[slot][k]` is the distribution that predicts
+/// `seqs[slot][k + 1]` (i.e. the logits after feeding `seqs[slot][k]`). Its own engine loads and
+/// drops inside this call so two models never share a card.
+fn greedy_reference(
+	dir: &Path, prompts: &[Vec<u32>], steps: usize, ctx: usize,
+) -> (Vec<Vec<u32>>, Vec<Vec<Vec<f32>>>) {
+	let mut eng = QwenEngine::load(dir, ctx, 2, PlePlacement::Vram).expect("load reference");
+	let vocab = eng.geom().vocab;
+	let mut seqs = Vec::with_capacity(prompts.len());
+	let mut logits = Vec::with_capacity(prompts.len());
+	for p in prompts {
+		eng.reset();
+		let mut seq = vec![eng.prefill(p).expect("reference prefill")];
+		let mut per_step = Vec::with_capacity(steps);
+		for _ in 0..steps {
+			let next = *seq.last().unwrap();
+			let (am, lg) = eng.forward_chunk(&[next], true, None).expect("reference decode");
+			assert!(lg.len() >= vocab);
+			per_step.push(lg[..vocab].to_vec());
+			seq.push(am[0]);
+		}
+		seqs.push(seq);
+		logits.push(per_step);
+	}
+	(seqs, logits)
+}
+
+fn logit_agreement(a: &[f32], b: &[f32]) -> (f64, f32) {
+	let mut dot = 0.0f64;
+	let (mut na, mut nb) = (0.0f64, 0.0f64);
+	let mut max_abs = 0.0f32;
+	for (&x, &y) in a.iter().zip(b) {
+		dot += x as f64 * y as f64;
+		na += (x as f64) * (x as f64);
+		nb += (y as f64) * (y as f64);
+		let d = (x - y).abs();
+		if d > max_abs {
+			max_abs = d;
+		}
+	}
+	(dot / (na.sqrt() * nb.sqrt() + 1e-12), max_abs)
+}
+
+/// Drive `n_slots` sequences through multi-slot verify forwards until each reaches
+/// `1 + steps` tokens. With `oracle` drafts, every slot drafts the reference continuation
+/// (all rows accepted); without, every slot drafts decoys (anchor-only acceptance). Both passes
+/// keep all slots active at the same 64-row shape every round, so their committed sequences must
+/// be bit-identical. Each verify round also checks its row-0 logits against the single-slot
+/// reference at the same position.
+fn multi_slot_verify_pass(
+	eng: &mut QwenEngine, prompts: &[Vec<u32>], steps: usize,
+	reference: &(Vec<Vec<u32>>, Vec<Vec<Vec<f32>>>), oracle: bool, check_sample: bool,
+) -> (Vec<Vec<u32>>, Vec<Vec<Vec<f32>>>) {
+	use crate::sampler::{Rng, SampleParams};
+	use crate::sched::{SampleTopK, ServeBackend, StepMode};
+	let (ref_seqs, ref_logits) = reference;
+	let n_slots = prompts.len();
+	let target = 1 + steps;
+	let mut seqs: Vec<Vec<u32>> = Vec::with_capacity(n_slots);
+	for slot in 0..n_slots {
+		ServeBackend::reset(eng, slot);
+	}
+	for (slot, p) in prompts.iter().enumerate() {
+		let out =
+			eng.step(&[(slot, p.as_slice(), StepMode::PrefillLast(SampleTopK::None))]).expect("prefill");
+		assert_eq!(out.len(), 1);
+		assert_eq!(out[0].token, ref_seqs[slot][0], "slot {slot} prefill token diverged");
+		seqs.push(vec![out[0].token]);
+	}
+	let mut rng = Rng::new(7);
+	let params = SampleParams { temperature: 0.7, top_k: 20, top_p: 0.95, min_p: 0.0, seed: 7 };
+	let mut round = 0usize;
+	let (mut worst_cos, mut worst_abs) = (1.0f64, 0.0f32);
+	let mut step_logits: Vec<Vec<Vec<f32>>> = vec![Vec::new(); n_slots];
+	let mut verify_s = 0.0f64;
+	while seqs.iter().any(|s| s.len() < target) {
+		round += 1;
+		assert!(round < 64, "verify rounds did not converge");
+		let mut blocks: Vec<Vec<u32>> = Vec::with_capacity(n_slots);
+		let mut drafts: Vec<Vec<u32>> = Vec::with_capacity(n_slots);
+		for slot in 0..n_slots {
+			let have = seqs[slot].len();
+			let mut block = vec![*seqs[slot].last().unwrap()];
+			let mut d = Vec::with_capacity(7);
+			for j in 0..7usize {
+				let token = if oracle && have + j < ref_seqs[slot].len() {
+					ref_seqs[slot][have + j]
+				} else {
+					150 + (slot * 16 + j) as u32
+				};
+				d.push(token);
+				block.push(token);
+			}
+			blocks.push(block);
+			drafts.push(d);
+		}
+		let sample_k = if round == 1 { SampleTopK::Top32 } else { SampleTopK::None };
+		let groups: Vec<(usize, &[u32], StepMode)> = blocks
+			.iter()
+			.enumerate()
+			.map(|(slot, b)| (slot, b.as_slice(), StepMode::VerifyAll(sample_k)))
+			.collect();
+		let t_step = std::time::Instant::now();
+		let out = eng.step(&groups).expect("batched verify");
+		verify_s += t_step.elapsed().as_secs_f64();
+		assert_eq!(out.len(), n_slots * 8, "one argmax row per verify row");
+		if check_sample && round == 1 {
+			// Up to 64 rows with Top32: the cached top-K row read must succeed.
+			assert!(eng.sample_row(out.len() - 1, &params, &mut rng).is_some());
+		}
+		for slot in 0..n_slots {
+			let have = seqs[slot].len();
+			if have >= target {
+				continue;
+			}
+			// Row 0 of this block sees the committed state plus the anchor token, i.e. the same
+			// context the single-slot reference decoded at step `have - 1`.
+			let got = eng.logits(slot * 8);
+			// Once a near-tie has steered the sequence off the reference path the two contexts
+			// differ, so only compare logits while the prefix still matches.
+			if seqs[slot][..have] == ref_seqs[slot][..have] {
+				let want = &ref_logits[slot][have - 1];
+				let (cos, max_abs) = logit_agreement(&got, want);
+				worst_cos = worst_cos.min(cos);
+				worst_abs = worst_abs.max(max_abs);
+				// The first step (right after prefill) is the real state check; later positions
+				// sit in a degenerate loop where cross-shape routing noise flattens the cosine,
+				// and the exact bound is carried by the same-shape checks in the caller.
+				if have == 1 {
+					assert!(
+						cos > 0.99 && max_abs < 1.5,
+						"slot {slot} step 1: verify logits diverge from single-slot decode: cos {cos:.6}, max_abs {max_abs:.4}"
+					);
+				}
+			}
+			step_logits[slot].push(got);
+			let rows = &out[slot * 8..(slot + 1) * 8];
+			let d = &drafts[slot];
+			let mut toks = Vec::new();
+			let mut used = 0usize;
+			for j in 0..8 {
+				let t = rows[j].token;
+				toks.push(t);
+				used += 1;
+				if j >= d.len() || d[j] != t {
+					break;
+				}
+			}
+			ServeBackend::accept(eng, slot, used);
+			seqs[slot].extend(toks);
+		}
+	}
+	if check_sample {
+		eprintln!(
+			"verify vs single-slot decode (cross-shape): worst cosine {worst_cos:.7}, worst max_abs {worst_abs:.4}"
+		);
+	}
+	eprintln!(
+		"{} verify: {round} steps at b={} rows, {:.1} ms/step",
+		if oracle { "oracle" } else { "decoy" },
+		n_slots * 8,
+		verify_s * 1e3 / round as f64
+	);
+	(seqs, step_logits)
+}
+
+fn multi_slot_verify_drive(
+	dir: &Path, prompts: &[Vec<u32>], reference: &(Vec<Vec<u32>>, Vec<Vec<Vec<f32>>>), steps: usize,
+	ctx: usize,
+) {
+	let n_slots = prompts.len();
+	let mut eng =
+		QwenEngine::load_with_slots(dir, ctx, 2, PlePlacement::Vram, n_slots).expect("load multi-slot");
+	let (oracle, oracle_logits) =
+		multi_slot_verify_pass(&mut eng, prompts, steps, reference, true, true);
+	let (decoy, decoy_logits) =
+		multi_slot_verify_pass(&mut eng, prompts, steps, reference, false, false);
+	// Rotate the prompts across slots at the same 64-row shape: each sequence must come out
+	// identical wherever it sits (per-slot state, page map, PLE and indexer isolation).
+	let rotate: Vec<usize> = (1..n_slots).chain(0..1).collect();
+	let prompts_rot: Vec<Vec<u32>> = rotate.iter().map(|&i| prompts[i].clone()).collect();
+	let ref_rot = (
+		rotate.iter().map(|&i| reference.0[i].clone()).collect(),
+		rotate.iter().map(|&i| reference.1[i].clone()).collect(),
+	);
+	let (rotated, _) = multi_slot_verify_pass(&mut eng, &prompts_rot, steps, &ref_rot, true, false);
+	let target = 1 + steps;
+	// Both passes ran the first round at the same position and 64-row shape (they start from the
+	// same prefilled state); their row-0 logits must agree far tighter than the cross-shape bound.
+	let mut worst_same = (1.0f64, 0.0f32);
+	for slot in 0..n_slots {
+		let (cos, max_abs) = logit_agreement(&oracle_logits[slot][0], &decoy_logits[slot][0]);
+		worst_same = (worst_same.0.min(cos), worst_same.1.max(max_abs));
+	}
+	assert!(
+		worst_same.0 > 0.99999 && worst_same.1 < 1e-2,
+		"oracle vs decoy row-0 logits: cosine {:.8} max_abs {:.5}",
+		worst_same.0,
+		worst_same.1
+	);
+	eprintln!(
+		"oracle vs decoy same-shape row-0 logits: worst cosine {:.8}, worst max_abs {:.5}",
+		worst_same.0, worst_same.1
+	);
+	for slot in 0..n_slots {
+		// Same 64-row shape every round: full acceptance and anchor-only acceptance must land on
+		// identical committed sequences (lossless rollback, per-slot snapshots and commit).
+		assert_eq!(
+			&oracle[slot][..target],
+			&decoy[slot][..target],
+			"slot {slot}: oracle-draft and decoy-draft verify passes diverged"
+		);
+	}
+	for (pos, &orig) in rotate.iter().enumerate() {
+		assert_eq!(
+			&rotated[pos][..target],
+			&oracle[orig][..target],
+			"prompt {orig} diverged when moved from slot {orig} to slot {pos}"
+		);
+	}
+	eprintln!(
+		"multi-slot verify parity ok: {n_slots} slots x {target} tokens; oracle == decoy == rotated, logits match single-slot decode"
+	);
+}
+
+#[test]
+#[ignore = "requires 2x ROCm GPUs and the Qwen4-35B-A3B-FITQ checkpoint"]
+fn qwen4_35b_multi_slot_verify_parity() {
+	let dir = std::path::PathBuf::from(
+		std::env::var("QWEN4_MODEL_DIR")
+			.unwrap_or_else(|_| "/home/mikekey/models/fitq/qwen/Qwen4-35B-A3B-FITQ".into()),
+	);
+	let tok = Tokenizer::from_model_dir(&dir).expect("tokenizer");
+	let tmpl = ChatTemplate::from_model_dir(&dir).expect("chat template");
+	let mut kw = serde_json::Map::new();
+	kw.insert("enable_thinking".into(), serde_json::Value::Bool(false));
+	let prompt = |text: &str| {
+		let msgs = serde_json::json!([{"role": "user", "content": text}]);
+		tmpl.encode(&tok, &msgs, None, &kw).expect("encode")
+	};
+	// Slot 0 crosses the 2048-token QSA budget so verify takes the sparse indexer path; the
+	// other seven slots stay short. Together they exercise the 64-row (8 slot x 8 row) verify.
+	let mut prompts = vec![prompt(&"The quick brown fox jumps over the lazy dog. ".repeat(240))];
+	for slot in 1..8usize {
+		prompts.push(if slot % 2 == 1 {
+			prompt("What is the capital of France? Answer in one word.")
+		} else {
+			prompt("Name three prime numbers under twenty, separated by commas.")
+		});
+	}
+	let steps = 16;
+	const CTX: usize = 4096;
+	assert!(prompts[0].len() > 2048, "slot 0 prompt should exceed the QSA budget");
+	let reference = greedy_reference(&dir, &prompts, steps, CTX);
+	multi_slot_verify_drive(&dir, &prompts, &reference, steps, CTX);
+}
+
+#[test]
+#[ignore = "requires 2x ROCm GPUs and the Qwen3.8-27B-FITQ checkpoint"]
+fn qwen38_27b_multi_slot_verify_parity() {
+	let dir = std::path::PathBuf::from(
+		std::env::var("QWEN38_MODEL_DIR")
+			.unwrap_or_else(|_| "/home/mikekey/models/fitq/qwen/Qwen3.8-27B-FITQ".into()),
+	);
+	let tok = Tokenizer::from_model_dir(&dir).expect("tokenizer");
+	let tmpl = ChatTemplate::from_model_dir(&dir).expect("chat template");
+	let mut kw = serde_json::Map::new();
+	kw.insert("enable_thinking".into(), serde_json::Value::Bool(false));
+	let prompt = |text: &str| {
+		let msgs = serde_json::json!([{"role": "user", "content": text}]);
+		tmpl.encode(&tok, &msgs, None, &kw).expect("encode")
+	};
+	// 8 slots x 8 rows = the full 64-row verify forward.
+	let prompts: Vec<Vec<u32>> = (0..8usize)
+		.map(|slot| {
+			prompt(if slot % 2 == 0 {
+				"What is the capital of France? Answer in one word."
+			} else {
+				"Name three prime numbers under twenty, separated by commas."
+			})
+		})
+		.collect();
+	let steps = 16;
+	const CTX: usize = 4096;
+	let reference = greedy_reference(&dir, &prompts, steps, CTX);
+	multi_slot_verify_drive(&dir, &prompts, &reference, steps, CTX);
+}

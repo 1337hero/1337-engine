@@ -1642,7 +1642,8 @@ fn verify_p2p_bf16_tp(devs: &[usize]) {
 	let tp = devs.len();
 	enable_peer_mesh(devs).expect("enable_peer_mesh");
 
-	const MAX_B: usize = 16;
+	// Must match P2P_BF16_MAX_B in kernels/fitq.cpp (the scratch/flag/row-hash stride).
+	const MAX_B: usize = 64;
 	const MAX_H: usize = 2560;
 
 	struct WireRank {
@@ -1699,7 +1700,8 @@ fn verify_p2p_bf16_tp(devs: &[usize]) {
 		}
 	}
 
-	let shapes: [(usize, usize, i32); 4] = [(1, 2048, 0), (8, 2048, 1), (16, 2560, 0), (2, 2560, 1)];
+	let shapes: [(usize, usize, i32); 5] =
+		[(1, 2048, 0), (8, 2048, 1), (16, 2560, 0), (2, 2560, 1), (64, 2048, 0)];
 
 	for iter in 0..12usize {
 		let (b, h, inject) = shapes[iter % shapes.len()];

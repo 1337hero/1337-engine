@@ -177,12 +177,12 @@ unsafe extern "C" {
 	pub fn fk_ple_conv_add(
 		s: Stream, gated_val: *const f32, gv_norm: *const f32, conv_w: *const u16, conv_state: *mut f32,
 		verify_dst: *mut f32, hidden: *mut f32, hc_dim: i32, b: i32, pos_ptr: *const i32,
-		slot_ptr: *const i32, slot_stride: i32, contiguous: i32, commit: i32,
+		slot_ptr: *const i32, slot_stride: i32, commit: i32,
 	);
 	pub fn fk_gdn_conv(
 		s: Stream, qkv_in: *const f32, conv_w: *const u16, conv_state: *mut f32, verify_dst: *mut f32,
 		qkv_out: *mut f32, conv_dim: i32, in_stride: i32, b: i32, pos_ptr: *const i32,
-		slot_ptr: *const i32, slot_stride: i32, contiguous: i32, commit: i32,
+		slot_ptr: *const i32, slot_stride: i32, commit: i32,
 	);
 	pub fn fk_gdn_wy_prefill(
 		s: Stream, state: *mut u16, qkv: *const f32, z: *const f32, a_in: *const f32, b_in: *const f32,
@@ -207,7 +207,7 @@ unsafe extern "C" {
 		ple_conv_state: *mut f32, verify_ple_gvn: *const f32, idx_k_tail: *mut f32,
 		verify_idx_tail_steps: *const f32, commit_meta: *const i32, n_gdn_layers: i32, hk: i32, hv: i32,
 		conv_dim: i32, conv_ring: i32, hc_dim: i32, n_qsa_layers: i32, idx_tail_elems: i32,
-		verify_max_b: i32,
+		verify_max_b: i32, n_slots: i32,
 	);
 	#[allow(dead_code)]
 	pub fn fk_commit_conv_ring(
