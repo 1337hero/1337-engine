@@ -116,9 +116,11 @@ impl KvPool {
 /// Per-tile wait counters of the fused HC norm+quant+`w_down` launch are indexed
 /// `token * HC_DOWN_MAX_TILES + tile`; must match `HC_DOWN_MAX_TILES` in `kernels/fitq.cpp`.
 pub(crate) const HC_DOWN_MAX_TILES: usize = 64;
-/// Batch ceiling of the fused gate_up + swiglu launch. Only the routed grouped path runs it, so
-/// its quantized-activation output buffer is sized for this many rows of pairs.
-pub(crate) const MOE_FUSE_MAX_BATCH: usize = 8;
+/// Batch ceiling of the fused routed-MoE launches (`k_fitq_moe_back_half` and
+/// `k_fitq_moe_grouped_gu_swiglu`). Both index their release counters by pair `p < b * top_k`
+/// and the reduce ack by token `tok < b`, so the counters below are sized from this constant.
+/// Must equal `MOE_FUSE_MAX_BATCH` in `kernels/fitq.cpp`.
+pub(crate) const MOE_FUSE_MAX_BATCH: usize = 64;
 const SAMPLE_PARTS: usize = 64;
 pub(super) const SAMPLE_K_MAX: usize = 256;
 pub(super) const SAMPLE_ROWS_MAX: usize = MAX_VERIFY_ROWS;

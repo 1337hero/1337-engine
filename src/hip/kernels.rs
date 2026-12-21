@@ -72,6 +72,10 @@ unsafe extern "C" {
 		sh_up_u8: *const u8, sh_up_srow: *const u16, sh_w_gsc: *const u16, x_raw: *const f32,
 		sh_act: *mut f32, sh_gsc: *mut f32, sh_local: i32, spin_limit: i32, err: *mut i32,
 	);
+	/// Batch ceiling of the fused routed-MoE kernels. Must equal `engine::MOE_FUSE_MAX_BATCH`,
+	/// which sizes the release counters those kernels index.
+	#[allow(dead_code)]
+	pub fn fk_moe_fuse_max_batch() -> i32;
 	pub fn fk_embed_int8row(
 		s: Stream, u8_w: *const u8, scale: *const u16, tokens: *const i32, out: *mut f32, d: i32, b: i32,
 		n_streams: i32,
