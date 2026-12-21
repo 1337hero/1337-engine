@@ -711,7 +711,10 @@ mod tests {
 
 	#[test]
 	fn conformance_vectors_match_bit_exact() {
-		let vec_dir = Path::new("/home/mikekey/Experiments/fitq/vectors");
+		let Some(vec_dir) = crate::testsupport::fixture_dir("FITQ_VECTORS_DIR") else {
+			eprintln!("skipping: set $FITQ_VECTORS_DIR to the FITQ conformance vectors directory");
+			return;
+		};
 		let exp_path = vec_dir.join("EXPECTED.json");
 		if !exp_path.exists() {
 			return;
@@ -791,27 +794,24 @@ mod tests {
 
 	#[test]
 	fn opens_qwen4_fitq_checkpoints() {
-		let trunk = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
-		if trunk.exists() {
-			let fq = Fitq::open(trunk).expect("open trunk folder");
+		if let Some(trunk) = crate::testsupport::fixture_dir("QWEN4_MODEL_DIR") {
+			let fq = Fitq::open(&trunk).expect("open trunk folder");
 			assert_eq!(fq.tensors.len(), 32357);
 		}
-		let draft = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-DFlash2-FITQ-t6");
-		if draft.exists() {
-			let fq = Fitq::open(draft).expect("open drafter folder");
+		if let Some(draft) = crate::testsupport::fixture_dir("DFLASH_DIR") {
+			let fq = Fitq::open(&draft).expect("open drafter folder");
 			assert_eq!(fq.tensors.len(), 117);
 		}
 	}
 
 	#[test]
+	#[ignore = "requires a ROCm GPU and the Qwen4-35B-A3B-FITQ checkpoint ($QWEN4_MODEL_DIR)"]
 	fn gpu_fitq_kernels_match_cpu_reference_and_bench() {
 		use crate::hip::{self, DevBuf};
 		use std::time::Instant;
 
-		let trunk = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
-		if !trunk.exists() {
-			return;
-		}
+		let trunk =
+			crate::testsupport::require_fixture("QWEN4_MODEL_DIR", "the Qwen4-35B-A3B-FITQ directory");
 		let n_dev = hip::init();
 		if n_dev == 0 {
 			return;
