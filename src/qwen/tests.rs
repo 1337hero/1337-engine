@@ -1517,3 +1517,82 @@ fn qwen4_35b_multi_slot_dflash_parity() {
 	);
 	assert!(accepted > 0, "no drafted token survived the target verify");
 }
+
+/// Bit-for-bit equality of two logit rows, reporting the drift when they differ.
+fn assert_bit_identical(a: &[f32], b: &[f32], what: &str) {
+	assert_eq!(a.len(), b.len(), "{what}: lengths differ ({} vs {})", a.len(), b.len());
+	let max_abs = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+	let differing = a.iter().zip(b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+	assert!(
+		differing == 0,
+		"{what}: {differing} of {} elements differ, max_abs {max_abs:.3e}",
+		a.len()
+	);
+}
+
+/// A snapshot taken at a position must restore the slot's decode state exactly: the greedy
+/// tokens, the row logits and the committed QSA indexer groups must be bit-identical to the run
+/// that never moved, and so must the drafter's drafts, which are the only observable of the
+/// restored context rings. Two cuts past the 2048-token QSA budget (so the sparse indexer path
+/// runs) cover the whole-page restore (4992) and the partial 16-token page plus partial 4-token
+/// indexer group one (5021).
+#[test]
+#[ignore = "requires 2x ROCm GPUs, Qwen4-35B-A3B-FITQ and DFlash2-FITQ-t6 checkpoints on disk"]
+fn qwen4_snapshot_restore_is_lossless() {
+	use crate::qwen::forward::HeadMode;
+	use crate::sched::{SampleTopK, ServeBackend, StepMode};
+
+	let dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
+	let dr_dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-DFlash2-FITQ-t6");
+	let ids = synthetic_ids(5124);
+	let mut eng =
+		QwenEngine::load_with_slots(dir, 5120, 2, PlePlacement::Vram, 2).expect("load multi-slot");
+	let head = HeadMode::AllRows { want_logits: true, sample_k: SampleTopK::None };
+
+	let round = |eng: &mut QwenEngine, cut: usize| {
+		// Reference: prefill the prefix and continue 8 tokens in place.
+		ServeBackend::reset(eng, 0);
+		eng.step(&[(0, &ids[..cut], StepMode::PrefillOnly)]).expect("reference prefix prefill");
+		let (ref_am, ref_lg) =
+			eng.forward_chunk_slot(0, &ids[cut..cut + 8], head, None).expect("reference continuation");
+		let ref_kc = eng.qsa_idx_kc_debug(3, (cut + 8) / IDX_GROUP);
+
+		// Snapshot at `cut`, run the continuation (moving the slot past it), restore, repeat.
+		ServeBackend::reset(eng, 0);
+		eng.step(&[(0, &ids[..cut], StepMode::PrefillOnly)]).expect("snapshot prefix prefill");
+		let id = eng.snapshot_slot(0, cut).expect("snapshot pool entry");
+		eng.forward_chunk_slot(0, &ids[cut..cut + 8], head, None).expect("continuation to discard");
+		assert!(eng.restore_snapshot(0, id), "restore must find a KV page for the tail page");
+		assert_eq!(eng.pos(), cut, "restore must rewind the slot position");
+		let (got_am, got_lg) =
+			eng.forward_chunk_slot(0, &ids[cut..cut + 8], head, None).expect("restored continuation");
+		let got_kc = eng.qsa_idx_kc_debug(3, (cut + 8) / IDX_GROUP);
+		eng.release_snapshot(id);
+
+		assert_eq!(got_am, ref_am, "cut {cut}: greedy tokens diverged after restore");
+		assert_bit_identical(&got_lg, &ref_lg, &format!("cut {cut}: row logits"));
+		assert_eq!(got_kc, ref_kc, "cut {cut}: committed QSA indexer groups diverged after restore");
+		eprintln!("snapshot restore at cut {cut}: tokens, row logits and idx_kc bit-identical");
+	};
+	// 4992 = 312 whole 16-token pages = 1248 whole 4-token indexer groups.
+	round(&mut eng, 4992);
+	// 5021 has 5 rows in the partial KV page and 1 row in a partial indexer group.
+	round(&mut eng, 5021);
+
+	// Drafter context rings: drafts after a restore must match the drafts at the cut.
+	eng.load_drafter(dr_dir).expect("load drafter");
+	let cut = 5021;
+	let anchor = ids[cut - 1];
+	ServeBackend::reset(&mut eng, 0);
+	eng.step(&[(0, &ids[..cut], StepMode::PrefillOnly)]).expect("prefix prefill");
+	let want = eng.draft_tokens_slots(&[(0, anchor)], 7);
+	let id = eng.snapshot_slot(0, cut).expect("snapshot pool entry with rings");
+	eng.forward_chunk_slot(0, &ids[cut..cut + 8], head, None).expect("continuation to discard");
+	// Store the continuation's taps into the moved-on rings, then restore the snapshot.
+	let _ = eng.draft_tokens_slots(&[(0, anchor)], 7);
+	assert!(eng.restore_snapshot(0, id), "restore must find a KV page for the tail page");
+	let got = eng.draft_tokens_slots(&[(0, anchor)], 7);
+	eng.release_snapshot(id);
+	assert_eq!(got, want, "drafter context rings were not restored from the snapshot");
+	eprintln!("snapshot restore at cut {cut}: drafts {got:?} match the un-restored run");
+}
