@@ -110,7 +110,7 @@ Close the remaining `12.40 ms` -> `~9.5 ms` served DFlash2 update p50 (~80.6 -> 
 Increase accepted tokens per target pass and support checkpoints without external drafter files.
 
 - Upgrade DFlash2 from a linear `B=8` chain to a 16-row `K=15` candidate tree verified in a single target pass via a `u16` ancestor bitmask in QSA/GQA and tree-aware GDN state advancement.
-- Load built-in 1-layer `mtp.*` weights directly from `.fitq` checkpoints so `Qwen3.8-27B` and `Qwen3.8-Flash-Next` run speculative decoding from a single file.
+- Load built-in 1-layer `mtp.*` weights directly from `.fitq` checkpoints so `Qwen3.8-27B` and `Qwen3.8-Flash-Next` run speculative decoding from a single file. **Loader landed** (2026-12-21): `mtp.fc.weight` presence probe, target-anchor check, shard-plan-driven shapes and rotation validation, and the 15-tensor block uploaded per rank — validated against the real `Qwen3.8-27B-FITQ` header (15 `mtp.*` tensors and the 5 shared `MTP.in.*` sign records); a checkpoint with no `mtp.*` tensors still loads exactly as before. The decode wiring is still open: `mtp.fc` needs `concat(pre_fc_norm_embedding, pre_fc_norm_hidden)` materialised on device (rot_in 2048 over 10240 columns), then one dense layer and the target's shared `lm_head`, so nothing is drafted from it yet.
 
 ## Stage 4: paged KV and agentic serving
 
