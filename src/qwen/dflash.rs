@@ -22,6 +22,12 @@ pub const DF2_MASK_ID: i32 = 248_077;
 pub const DF2_TAP_LAYERS: [usize; 5] = [20, 24, 28, 32, 36];
 pub const DF2_XS: usize = 256;
 
+/// Drafter KV rows (fp16) per rank's context ring: the drafter's 2 KV heads split over `tp`
+/// ranks. A drafter only loads at `tp` 1 or 2, so a wider TP reserves none.
+pub fn drafter_kv_rows(tp: usize) -> usize {
+	if tp <= 2 { (2 / tp) * 128 } else { 0 }
+}
+
 struct PackedDev {
 	is_t6: i32,
 	streams: DevBuf<u32>,
@@ -294,7 +300,7 @@ impl DFlash2Drafter {
 		let hkv_local = 2 / tp;
 		let ff_local = DF2_FF / tp;
 		let q_rows = hq_local * 128;
-		let kv_rows = hkv_local * 128;
+		let kv_rows = drafter_kv_rows(tp);
 
 		let t0 = Instant::now();
 		let target = geom.target_anchor.as_ref().ok_or_else(|| {
@@ -606,6 +612,53 @@ impl DFlash2Drafter {
 				);
 				hip::fk_df2_ring_write(r.s, r.ck.ptr(), kr, m as i32, kv_dim as i32, ctx_pos_ptr);
 				hip::fk_df2_ring_write(r.s, r.cv.ptr(), vr, m as i32, kv_dim as i32, ctx_pos_ptr);
+			}
+		}
+	}
+
+	/// Copy `slot`'s five context KV rings of `rank_idx` into snapshot region `region` of `pool`.
+	///
+	/// Region `region` is laid out `[layer][kr, vr]`, each ring `DF2_WINDOW * kv_rows` fp16 rows.
+	pub fn save_slot_rings(
+		&self, rank_idx: usize, slot: usize, pool: &DevBuf<u16>, region: usize, s: Stream,
+	) {
+		self.copy_slot_rings(rank_idx, slot, pool, region, s, true);
+	}
+
+	/// Copy snapshot region `region` of `pool` back over `slot`'s context KV rings of `rank_idx`.
+	pub fn restore_slot_rings(
+		&self, rank_idx: usize, slot: usize, pool: &DevBuf<u16>, region: usize, s: Stream,
+	) {
+		self.copy_slot_rings(rank_idx, slot, pool, region, s, false);
+	}
+
+	fn copy_slot_rings(
+		&self, rank_idx: usize, slot: usize, pool: &DevBuf<u16>, region: usize, s: Stream, save: bool,
+	) {
+		assert!(slot < self.n_slots, "drafter slot {slot} out of range for {} slots", self.n_slots);
+		let ring = DF2_WINDOW * self.kv_rows;
+		let per_region = DF2_LAYERS * 2 * ring;
+		let base = region * per_region;
+		assert!(
+			base + per_region <= pool.len(),
+			"drafter snapshot region {region} exceeds the pool buffer ({} fp16 elements)",
+			pool.len()
+		);
+		let r = &self.ranks[rank_idx];
+		hip::set_device(r.dev);
+		for i in 0..DF2_LAYERS {
+			for (half, live) in [(0usize, &r.kr[i]), (1usize, &r.vr[i])] {
+				let pool_off = base + (i * 2 + half) * ring;
+				let live_off = slot * ring;
+				// SAFETY: both ranges are `ring` fp16 elements inside live allocations on `r.dev`,
+				// and `s` orders the copy against the slot's context stores and draft passes.
+				unsafe {
+					if save {
+						hip::copy_d2d(pool.ptr().add(pool_off), live.ptr().add(live_off), ring, s);
+					} else {
+						hip::copy_d2d(live.ptr().add(live_off), pool.ptr().add(pool_off), ring, s);
+					}
+				}
 			}
 		}
 	}

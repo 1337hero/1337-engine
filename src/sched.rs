@@ -81,6 +81,47 @@ pub trait ServeBackend {
 	fn sample_row(&self, _row: usize, _params: &SampleParams, _rng: &mut Rng) -> Option<u32> {
 		None
 	}
+
+	/// Bytes one snapshot reserves in the backend's snapshot pool; 0 disables snapshots.
+	fn snapshot_bytes(&self) -> usize {
+		0
+	}
+
+	/// Total bytes the snapshot pool may hold across every snapshot.
+	fn snapshot_budget(&self) -> usize {
+		0
+	}
+
+	/// KV tokens snapshots monopolise: pages they pin that no live slot's page list also covers,
+	/// so a slot's own cached tokens do not already account for them.
+	fn pinned_tokens(&self) -> usize {
+		0
+	}
+
+	/// KV tokens dropping pool entry `id` would return right now. Zero when a live slot still
+	/// holds every page that entry pins or another entry pins them too: losing such a snapshot
+	/// costs a re-prefill and frees nothing.
+	fn snapshot_free_tokens(&self, _id: usize) -> usize {
+		0
+	}
+
+	/// Capture `slot`'s decode state into a free pool entry and return its id.
+	///
+	/// `pos` is the committed prefix length the scheduler expects the slot to hold; the backend
+	/// asserts it matches its own position before recording the snapshot. Entry ids are valid
+	/// only until the backend's next full reset.
+	fn snapshot(&mut self, _slot: usize, _pos: usize) -> Option<usize> {
+		None
+	}
+
+	/// Restore `slot` from pool entry `id`. Returns `false`, leaving the slot untouched, when the
+	/// backend cannot materialise the snapshot or `id` is stale (for example after a full reset).
+	fn restore(&mut self, _slot: usize, _id: usize) -> bool {
+		false
+	}
+
+	/// Release pool entry `id` and the resources it pinned. A stale `id` is a no-op.
+	fn drop_snapshot(&mut self, _id: usize) {}
 }
 
 #[derive(Default, Clone, Copy)]
@@ -222,6 +263,18 @@ struct Slot {
 	active: Option<Active>,
 }
 
+/// A slot snapshot held in the engine's pool, with the prefix it restores and its LRU stamp.
+struct Snapshot {
+	/// Backend pool entry.
+	id: usize,
+	/// Cached prefix the snapshot restores.
+	tokens: Vec<u32>,
+	/// Bytes the backend charges for it.
+	bytes: usize,
+	/// Last-use stamp; the lowest is evicted first.
+	used: u64,
+}
+
 /// Prefill rows per step while another slot is decoding.
 const SHARED_CHUNK: usize = 256;
 
@@ -236,6 +289,9 @@ pub struct Driver<E: ServeBackend> {
 	eng: E,
 	tok: Tokenizer,
 	slots: Vec<Slot>,
+	/// Snapshots of finished slots, least recently used first to go.
+	snaps: Vec<Snapshot>,
+	snap_clock: u64,
 	cfg: Config,
 	stop_ids: Vec<u32>,
 	prefill_turn: bool,
@@ -248,6 +304,8 @@ impl<E: ServeBackend> Driver<E> {
 			eng,
 			tok,
 			slots: (0..n_slots).map(|_| Slot::default()).collect(),
+			snaps: Vec::new(),
+			snap_clock: 0,
 			cfg,
 			stop_ids,
 			prefill_turn: false,
@@ -294,9 +352,10 @@ impl<E: ServeBackend> Driver<E> {
 		}
 	}
 
-	/// Place a job on an idle slot, reusing the slot's state when it is a prefix of the prompt.
-	/// The KV pool is shared, so other idle slots give up their cached prefix if the prompt
-	/// would not fit otherwise.
+	/// Place a job on an idle slot: reuse the longest cached prefix an idle slot holds, else
+	/// restore the longest snapshot that is a prefix of the prompt, else clear the idle slot.
+	/// The KV pool is shared, so snapshots and other idle slots give up their state if the
+	/// prompt would not fit otherwise.
 	fn admit(&mut self, job: Job) {
 		if job.max_tokens == 0 {
 			let _ = job.tx.send(Event::Done(Done {
@@ -324,18 +383,60 @@ impl<E: ServeBackend> Driver<E> {
 			return;
 		}
 		let reusable = |s: &Slot| s.cached.len() < job.prompt.len() && job.prompt.starts_with(&s.cached);
-		let idle = || self.slots.iter().enumerate().filter(|(_, s)| s.active.is_none());
-		// Longest reusable prefix first; otherwise evict the idle slot holding the least.
-		let pick = idle()
-			.filter(|(_, s)| reusable(s))
-			.max_by_key(|(_, s)| s.cached.len())
-			.or_else(|| idle().min_by_key(|(_, s)| s.cached.len()));
-		let (i, slot) = pick.expect("admit called without an idle slot");
-		let keep = if reusable(slot) { slot.cached.len() } else { 0 };
-		if keep == 0 {
+		// The idle slot holding the least, which is the one to clear or restore into.
+		let idle_least = |slots: &[Slot]| {
+			slots
+				.iter()
+				.enumerate()
+				.filter(|(_, s)| s.active.is_none())
+				.map(|(i, s)| (i, s.cached.len()))
+				.min_by_key(|&(_, len)| len)
+		};
+		let slot_pick = self
+			.slots
+			.iter()
+			.enumerate()
+			.filter(|(_, s)| s.active.is_none() && reusable(s))
+			.map(|(i, s)| (i, s.cached.len()))
+			.max_by_key(|&(_, len)| len);
+		let snap_pick = self
+			.snaps
+			.iter()
+			.enumerate()
+			.filter(|(_, s)| {
+				!s.tokens.is_empty() && s.tokens.len() < job.prompt.len() && job.prompt.starts_with(&s.tokens)
+			})
+			.map(|(k, s)| (k, s.tokens.len()))
+			.max_by_key(|&(_, len)| len);
+		// A snapshot is only worth its copy when it reaches further than the best idle slot.
+		let restore_snap = match (slot_pick, snap_pick) {
+			(Some((_, have)), Some((_, want))) => want > have,
+			(None, Some(_)) => true,
+			_ => false,
+		};
+		let (i, keep) = if restore_snap {
+			let (k, snap_len) = snap_pick.expect("restore_snap is set only by a snapshot pick");
+			let (i, _) = idle_least(&self.slots).expect("admit called without an idle slot");
+			self.snap_clock += 1;
+			self.snaps[k].used = self.snap_clock;
+			let (id, tokens) = (self.snaps[k].id, self.snaps[k].tokens.clone());
+			if self.eng.restore(i, id) {
+				self.slots[i].cached = tokens;
+				(i, snap_len)
+			} else {
+				// The backend could not materialise the snapshot: start the slot clean.
+				self.eng.reset(i);
+				self.slots[i].cached.clear();
+				(i, 0)
+			}
+		} else if let Some((i, len)) = slot_pick.filter(|&(_, len)| len > 0) {
+			(i, len)
+		} else {
+			let (i, _) = idle_least(&self.slots).expect("admit called without an idle slot");
 			self.eng.reset(i);
 			self.slots[i].cached.clear();
-		}
+			(i, 0)
+		};
 		// The prompt (beyond what the slot already holds) and one generated row must fit.
 		let need = job.prompt.len() - keep + 1;
 		if self.make_room(need, Some(i)) < need {
@@ -480,11 +581,14 @@ impl<E: ServeBackend> Driver<E> {
 				}
 			}
 			a.drafted += d.len();
-			let n = self.emit(i, &toks, logprobs, if n_draft == 0 { 0 } else { r.len() });
 			if n_draft == 0 {
 				// The single row committed inside the step; its input token still joins the cache.
+				// Pushing it before `emit` is a prerequisite of snapshots: `finish` takes one and
+				// must record every token the engine has already committed. Without snapshots
+				// nothing read `cached` here, so the order would be unobservable.
 				self.slots[i].cached.push(r[0]);
 			}
+			let n = self.emit(i, &toks, logprobs, if n_draft == 0 { 0 } else { r.len() });
 			if let Some(a) = self.slots[i].active.as_mut() {
 				a.accepted += n - 1;
 			}
@@ -571,7 +675,8 @@ impl<E: ServeBackend> Driver<E> {
 		used
 	}
 
-	/// End slot `i`'s request and report its totals. The slot keeps its cached state.
+	/// End slot `i`'s request and report its totals. The slot keeps its cached state, which is
+	/// also snapshotted so a later prompt can branch from it.
 	fn finish(&mut self, i: usize, reason: &'static str) {
 		let Some(mut a) = self.slots[i].active.take() else {
 			return;
@@ -601,6 +706,42 @@ impl<E: ServeBackend> Driver<E> {
 			drafted: a.drafted,
 			accepted: a.accepted,
 		}));
+		self.snapshot_slot(i);
+	}
+
+	/// Snapshot `i`'s cached sequence when the backend's pool can hold it, evicting least
+	/// recently used snapshots for the bytes first.
+	fn snapshot_slot(&mut self, i: usize) {
+		let cost = self.eng.snapshot_bytes();
+		let budget = self.eng.snapshot_budget();
+		if cost == 0 || cost > budget || self.slots[i].cached.is_empty() {
+			return;
+		}
+		self.evict_snapshots(budget - cost);
+		let pos = self.slots[i].cached.len();
+		let Some(id) = self.eng.snapshot(i, pos) else {
+			return;
+		};
+		self.snap_clock += 1;
+		self.snaps.push(Snapshot {
+			id,
+			tokens: self.slots[i].cached.clone(),
+			bytes: cost,
+			used: self.snap_clock,
+		});
+	}
+
+	/// Drop least recently used snapshots until at most `keep_bytes` of the pool is in use.
+	fn evict_snapshots(&mut self, keep_bytes: usize) {
+		let mut total: usize = self.snaps.iter().map(|s| s.bytes).sum();
+		while total > keep_bytes {
+			let Some(k) = self.snaps.iter().enumerate().min_by_key(|(_, s)| s.used).map(|(k, _)| k) else {
+				break;
+			};
+			let gone = self.snaps.remove(k);
+			total -= gone.bytes;
+			self.eng.drop_snapshot(gone.id);
+		}
 	}
 
 	/// Tokens promised to sequences: what their state holds plus the still-unfed prompt of a
@@ -620,14 +761,18 @@ impl<E: ServeBackend> Driver<E> {
 			.sum()
 	}
 
-	/// Free KV slots: the pool is one, shared by every sequence.
+	/// Free KV slots: the pool is one, shared by every sequence and by the pages only
+	/// snapshots hold.
 	fn free(&self) -> usize {
-		self.cfg.ctx.saturating_sub(self.reserved())
+		self.cfg.ctx.saturating_sub(self.reserved() + self.eng.pinned_tokens())
 	}
 
-	/// Try to have `rows` free KV slots by dropping the cached state of idle sequences
-	/// (largest first, never `keep`). Returns what is free afterwards.
+	/// Try to have `rows` free KV slots by giving up state: snapshots that pin pages nothing else
+	/// holds, then the cached state of idle sequences (largest first, never `keep`), then the
+	/// snapshots that only became freeable once those sequences gave up their pages. Returns what
+	/// is free afterwards.
 	fn make_room(&mut self, rows: usize, keep: Option<usize>) -> usize {
+		self.drop_snapshots(rows);
 		while self.free() < rows {
 			let idle = (0..self.slots.len()).filter(|&j| {
 				Some(j) != keep && self.slots[j].active.is_none() && !self.slots[j].cached.is_empty()
@@ -638,7 +783,29 @@ impl<E: ServeBackend> Driver<E> {
 			self.eng.reset(j);
 			self.slots[j].cached.clear();
 		}
+		self.drop_snapshots(rows);
 		self.free()
+	}
+
+	/// Drop least-recently-used snapshots that actually return room, while `free()` is short of
+	/// `rows`. A snapshot whose pages a live slot still covers is left in place: evicting it
+	/// would cost its sequence a re-prefill and buy nothing, so only the slots that hold those
+	/// pages can give way first.
+	fn drop_snapshots(&mut self, rows: usize) {
+		while self.free() < rows {
+			let k = self
+				.snaps
+				.iter()
+				.enumerate()
+				.filter(|(_, s)| self.eng.snapshot_free_tokens(s.id) > 0)
+				.min_by_key(|(_, s)| s.used)
+				.map(|(k, _)| k);
+			let Some(k) = k else {
+				break;
+			};
+			let gone = self.snaps.remove(k);
+			self.eng.drop_snapshot(gone.id);
+		}
 	}
 }
 
