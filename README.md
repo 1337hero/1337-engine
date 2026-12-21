@@ -3,14 +3,14 @@
 > **DO NOT USE IN PRODUCTION. USE AT YOUR OWN RISK.**
 >
 > - Only tested on AMD Radeon AI PRO R9700 (`gfx1201`) GPUs
-> - Only Qwen4-35B-A3B, Qwen3.8-27B, and Qwen3.8-Flash-Next are supported
+> - Only Qwen4-35B-A3B, Qwen3.8-27B, and Qwen3.8-Flash-Next are currently supported
 > - No support for any other hardware or models
 
 # 1337 Engine
 
 > 1337 (leet) speak for elite.
 
-1337 Engine is a high-performance FITQ-native Rust + HIP local inference engine for **AMD Radeon AI PRO R9700** (RDNA4, gfx1201, ROCm 7.2) GPUs.  It's built for agentic work and long sessions.
+1337 Engine is a high-performance FITQ-native Rust + HIP local inference engine for **AMD Radeon AI PRO R9700** (RDNA4, gfx1201, ROCm 10.2) GPUs.  It's built for agentic work and long sessions.
 
 1337 Engine implements the whole model as a single HIP kernel hand-tuned for this GPU.  There are no fallback paths or portability layers.
 
