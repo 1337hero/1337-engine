@@ -1,10 +1,6 @@
-# 1337 Engine roadmap
-
-FITQ-native inference server for hybrid Qwen models on AMD Radeon AI PRO R9700 (`gfx1201`) GPUs.
-
 ## Framing
 
-Saber Engine and Radiance beat this engine on the same local Qwen4-35B-A3B-FITQ checkpoint: Saber 123.76 tokens/s (14.11 ms update p50), Radiance 234.37 tok/s (7.45 ms update p50) vs 1337's 80.6 tok/s (12.40 ms). The goal is not to match those numbers on one machine — it is the right engine for 1–4 users on RDNA4. Every stage below is scoped to what those users need, not to a leaderboard.
+Saber Engine beats this engine on the same local Qwen4-35B-A3B-FITQ checkpoint. Same protocol (BetterBench `--quick`, T=0.7, thinking off, TP=2, same pack and same drafter), 2026-12-21: Saber `472.5 tok/s` at `9.2 ms` update p50 against 1337's `334.4 tok/s` at `13.1 ms` — 1.42x the step time at equal acceptance (`4.19` vs `4.08` tok/update). Radiance's `319-381 tok/s` is not a same-checkpoint number: it cannot read `.fitq`, so its Qwen4 arms are IQ8R `.rad` files and never belong in a same-protocol row. The goal is not to match those numbers on one machine — it is the right engine for 1–4 users on RDNA4. Every stage below is scoped to what those users need, not to a leaderboard.
 
 ## Guardrails
 
@@ -21,12 +17,12 @@ All benchmarks target ArchBox (3x R9700, 96 GB total VRAM, 128 GB DDR4) using lo
 | Tier | Model | Arch (`3 GDN : 1 Attn`) | Target TP | Current `1337` | Radiance / Saber baseline | Goal |
 |---|---|---|---|---|---|---|
 | Dense | `Qwen3.8-27B` | 64L (`qwen3_5`), 1-stream RMS, dense GQA, SwiGLU | `TP=1, 2, 3` | Parity verified (`0.99998` cos vs CPU oracle); `plain8` `serve`: `36.4 tok/s` B=1 (`28.3 ms`), `1,708 tok/s` prefill (`TP=2`, HIP graphs) | Radiance `59-74 tok/s` (TP=2) | Match or beat Radiance on TP=2; scale to TP=3 |
-| Mid MoE | `Qwen4-35B-A3B` | 40L (`qwen4_moe`), 4-stream HC, QSA, 256 exp, L1 PLE | `TP=2` | `129.6 tok/s` B=1 (`7.72 ms`), `310.4 tok/s` greedy DFlash2 (`11.94 ms/step`), `serve` `T=0.7`: `12.40 ms` update p50 (Gate 2, ~80.6 tok/s), `3,859 tok/s` prefill `@2k` -> `3,377` `@64k` | Radiance `319-381 tok/s`; Saber FITQ `440 tok/s` (`9.4 ms` upd, `11.4k-15.1k` prefill); Same-protocol: Radiance `234.37 tok/s`, Saber `123.76 tok/s` | `110+ tok/s` B=1, `440+ tok/s` tree spec, `11k+ tok/s` prefill |
+| Mid MoE | `Qwen4-35B-A3B` | 40L (`qwen4_moe`), 4-stream HC, QSA, 256 exp, L1 PLE | `TP=2` | `129.6 tok/s` B=1 (`7.72 ms`), `310.4 tok/s` greedy DFlash2 (`11.94 ms/step`), `serve` `T=0.7`: `12.40 ms` update p50 B=8 (Gate 2, `198.5 tok/s`/stream), `3,859 tok/s` prefill `@2k` -> `3,377` `@64k`; same-protocol `334.4 tok/s` @ `13.1 ms` (2026-12-21) | Radiance `319-381 tok/s` (IQ8R, not same checkpoint); Saber FITQ `440-472 tok/s` (`9.2 ms` upd, `9.4k-12.7k` prefill); same-protocol (2026-12-21): Saber `472.5 tok/s` @ `9.2 ms` | `110+ tok/s` B=1, `440+ tok/s` tree spec, `11k+ tok/s` prefill |
 | Big MoE | `Qwen3.8-Flash-Next` | 48L (`qwen4_exp`), 4-stream HC, QSA, 512 exp, L1 PLE | `TP=3` | Engine/planner ready (`qwen4_exp`, `TP=3`, host PLE); no local checkpoint yet | Radiance `203.8 tok/s` (TP=2, PCIe-bound) | 100% VRAM experts on TP=3 (`~21 GiB/card`), host-pinned L1 PLE, `250+ tok/s` |
 
 ### Reading these numbers
 
-Three protocols, never mixed. **Bench:** `.auto/e2e.sh` (greedy, B=1 and DFlash2, `target/fast`). **Same-protocol vs Saber:** BetterBench `--quick`, temp 0.7, thinking off, TP=2, same checkpoint and drafter. **Served gate:** `.auto/served_bench.sh` (`--no-think`, T=0.7, cold prompts, streaming TTFT, 128 max tokens, ctx 65536). A number without its protocol means nothing.
+Three protocols, never mixed. **Bench:** `.auto/e2e.sh` (greedy, B=1 and DFlash2, `target/fast`). **Same-protocol vs Saber:** BetterBench `--quick`, temp 0.7, thinking off, TP=2, same checkpoint and drafter — Saber only, since Radiance has no FITQ reader and its Qwen4 numbers are cross-quant. **Served gate:** `.auto/served_bench.sh` (`--no-think`, T=0.7, cold prompts, streaming TTFT, 128 max tokens, ctx 65536). A number without its protocol means nothing.
 
 GPU numbers name their devices. The gates run on the compute cards only (GPUs 1+2, `HIP_VISIBLE_DEVICES` from `gpu-order.sh export --compute-only`) through `.auto/isolated.sh <cmd>` or `.auto/served_bench.sh`, which eject the co-tenant off those cards and restore it on exit. A profile that lands on card 0 (the desktop card) reads ~2.9 ms/step slow and invents a rank desync that does not exist. Scoreboard numbers are current as of 2026-12-20 @ `3ecb8c6`; `HANDOFF.md` holds the full tables and the protocol caveats.
 
@@ -90,11 +86,22 @@ Hit Radiance-class raw step latency and prefill throughput across all three mode
 
 ## Stage 2.5: Saber-class step latency and long-context prefill
 
-> **Status (2026-12-20 @ `3ecb8c6`):** Phase A (serve plumbing) and Phase B (kernel sprint) landed, plus the 2026-12-18 launch-bubble session (6 commits, ~1086 -> ~660 launches/step). Phase C (prefill) is **not started**. Exits measured on GPUs 1+2: **Gate 2 `12.40 ms` served B=8 DFlash2 update p50** (target `<= 10.5`, 1.18x off; was 14.41) and **Gate 1 `3,859 / 3,823 / 3,701 / 3,577 / 3,377 tok/s`** at 2k / 8k / 16k / 32k / 64k depth (target `10k+`, 2.8-4.3x off); greedy chain decode `310.4 tok/s` against the gate's `330+`.
+> **Status (2026-12-21 @ `bbe43ed`):** Phase A (serve plumbing) and Phase B (kernel sprint) landed, plus the 2026-12-18 launch-bubble session and the 2026-12-20 fusion batch: the B=8 verify trace is **489.7 launches/rank** (down from 1086; ~660 with the drafter's share). Phase C (prefill) is **not started**. Exits measured on GPUs 1+2: **Gate 2 `12.40 ms` served B=8 DFlash2 update p50**, single-stream weighted `13.1 ms` (target `<= 10.5`, 1.18x off; was 14.41), **Gate 1 `3,859 / 3,823 / 3,701 / 3,577 / 3,377 tok/s`** at 2k / 8k / 16k / 32k / 64k depth (target `10k+`, 2.8-4.3x off; same-protocol BetterBench prefill `3,797 -> 3,331` against Saber's `9,357 -> 12,092`); greedy chain decode `310.4 tok/s` against the gate's `330+`.
 >
-> What the remaining decode gap is: **the launch bubble** — 2.67 ms of a 10.71 ms traced verify step (active 8.04 ms), ~660 launches against Saber's ~480 at the same 3.76 us/dispatch floor. Routed MoE, GDN and the drafter are at parity on busy time. Every bullet below except the QSA prefill item has landed; `HANDOFF.md` Part 10 lists what is left.
+> **Where the decode gap is, both engines under `rocprofv3` on the same pack, TP=2, w=8** (`.auto/1337_census_*`, `.auto/saber_census_*`, 2026-12-21): 1337 runs **668 verify kernels/rank** at a `4.0 us` per-node dispatch floor (`2.67 ms` bubble) against Saber's **~400**, and **9.40 ms active against their ~7.3**, measured as `12.28 ms` / `10.17 ms` spans. Saber's own served ledger agrees: `7.64 ms` target device span + `0.96 ms` drafter = `9.26 ms` wall, against our `10.98 + 2.03 = 13.01 ms`. Acceptance is already at parity (`4.19` vs `4.08` tok/update), so the whole 1.42x is step time. It decomposes:
+>
+> | role | 1337 (kernels, ms) | Saber (kernels, ms) | gap |
+> |---|---|---|---|
+> | HC chain (down + up, per side) | 158, `2.40` (`20.0` + `10.5 us`) | 78, `1.06` (`13.6 us`, one `*_du_combine` launch) | **1.34 ms + 80 nodes** |
+> | GDN update (conv, recur, norm) | 90, `0.69` (3 launches/layer) | 30, `0.48` (`*_gdn_fused_update`, 1 launch) | **0.21 ms + 60 nodes** |
+> | routed + shared MoE | 120, `3.47` (`back_half` 69.9 us) | ~80, `3.16` (`front` 9.5 + `back` 60 us) | 0.31 ms + 40 nodes |
+> | dense projections | 83, `1.53` (`18.4 us`) | 80, `1.90` | -0.37 ms (we win) |
+> | drafter | 144, `1.45` | ~25, `0.55` | **0.90 ms + 120 nodes** |
+> | small singles (`had_out128` 42, `had_quant_2048` 12, `gdn_conv` 30, `sample_topk` 2, `commit_verify` 1) | 87, `0.48` | - | 0.35 ms of dispatch |
+>
+> Ordered lever list, all of it a copy of what Saber already runs: (1) fuse the HC down+up into one cooperative launch per side (`-1.34 ms`, `-80` nodes), (2) fuse the GDN conv+recurrent update (`-0.21 ms`, `-60` nodes), (3) slim the drafter from 144 to ~25 launches (`-0.90 ms`, `-120` nodes), (4) fold `shared_down_add` into `moe_back_half` and `moe_route` into the front (`-0.31 ms`, `-40` nodes), (5) fold the small singles into their neighbours (`-0.35 ms`, `-84` nodes). That sums to `~3.6 ms` and lands the served step at `~9.4 ms`. Every bullet below except the QSA prefill item has landed.
 
-Close the remaining `12.40 ms` -> `~9.5 ms` served DFlash2 update p50 (~80.6 -> ~105 tok/s) and `1.6k` -> `11k+ tok/s` above-budget QSA prefill gap against Saber Engine on the same `Qwen4-35B-A3B-FITQ` checkpoint before adding tree speculation.
+Close the remaining `12.40 ms` -> `~9.5 ms` served DFlash2 update p50 (`198 tok/s`/stream) and `1.6k` -> `11k+ tok/s` above-budget QSA prefill gap against Saber Engine on the same `Qwen4-35B-A3B-FITQ` checkpoint before adding tree speculation.
 
 - Store GDN recurrent state in FP16 (`31.5 MB` across two cards so it fits inside RDNA4's 64 MB Infinity Cache) and replace the `504 MB/step` 8-row FP32 verify snapshots and 30-layer `hipMemcpyAsync` commit copies with a single multi-layer state-advance or base+replay launch (`~1.3 ms/step`).
 - Shard the 5-layer DFlash2 drafter across `TP=2`, fuse `conv + quant`, `silu + quant`, and `qkv + table RoPE`, and merge the `top16` candidate seam on-card over BAR1 P2P so drafting runs as one `TP=2` graph with a single `28-byte` DtoH readback (`~2.2 ms/step`).
