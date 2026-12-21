@@ -715,6 +715,8 @@ fn added_tokens_from_json(root: &Value, cfg: &Value) -> Result<Vec<(u32, Value)>
 mod tests {
 	use super::*;
 
+	use crate::testsupport::{qwen38_tok_golden_path, require_fixture};
+
 	#[test]
 	fn split_words_and_space() {
 		assert_eq!(pretokenise("Hello, world!"), ["Hello", ",", " world", "!"]);
@@ -928,11 +930,11 @@ mod tests {
 	}
 
 	#[test]
-	#[ignore = "requires local Signal-3.8-27B weights and /tmp/qwen38_tok_golden.json"]
+	#[ignore = "requires the HF Signal-3.8-27B directory ($QWEN38_HF_DIR) and the golden file ($QWEN38_TOK_GOLDEN, default /tmp/qwen38_tok_golden.json)"]
 	fn qwen38_tokenizer_matches_hf_oracle() {
-		let dir = std::path::Path::new("/home/mikekey/models/hf/Signal-3.8-27B");
+		let dir = require_fixture("QWEN38_HF_DIR", "the HF Signal-3.8-27B directory");
 		assert!(dir.join("tokenizer.json").exists(), "missing local Signal-3.8-27B tokenizer.json");
-		let tok = Tokenizer::from_model_dir(dir).expect("load qwen3.8 tokenizer");
+		let tok = Tokenizer::from_model_dir(&dir).expect("load qwen3.8 tokenizer");
 		assert_eq!(tok.vocab_size(), 248_077);
 		assert_eq!(tok.eos, 248_046);
 		assert_eq!(tok.bos, 248_044);
@@ -947,8 +949,9 @@ mod tests {
 		assert_eq!(tok.encode("俱乐部", false), vec![98112, 96404, 95938]);
 		assert_eq!(tok.encode("cafe\u{0301}", false), tok.encode("caf\u{00e9}", false));
 
-		let golden_text = std::fs::read_to_string("/tmp/qwen38_tok_golden.json")
-			.expect("missing /tmp/qwen38_tok_golden.json");
+		let golden_path = qwen38_tok_golden_path();
+		let golden_text = std::fs::read_to_string(&golden_path)
+			.expect("golden file missing; set $QWEN38_TOK_GOLDEN (default /tmp/qwen38_tok_golden.json) and rerun with --ignored");
 		let golden: Value = serde_json::from_str(&golden_text).expect("parse golden");
 		let cases = golden.get("encode").and_then(Value::as_object).expect("encode cases");
 		for (text, expect) in cases {
@@ -963,11 +966,11 @@ mod tests {
 	}
 
 	#[test]
-	#[ignore = "requires local Signal-3.8-27B weights"]
+	#[ignore = "requires the HF Signal-3.8-27B directory ($QWEN38_HF_DIR)"]
 	fn qwen38_specials_and_injection() {
-		let dir = std::path::Path::new("/home/mikekey/models/hf/Signal-3.8-27B");
+		let dir = require_fixture("QWEN38_HF_DIR", "the HF Signal-3.8-27B directory");
 		assert!(dir.join("tokenizer.json").exists(), "missing local Signal-3.8-27B tokenizer.json");
-		let tok = Tokenizer::from_model_dir(dir).expect("load qwen3.8 tokenizer");
+		let tok = Tokenizer::from_model_dir(&dir).expect("load qwen3.8 tokenizer");
 		assert_eq!(tok.encode("<|im_start|>", true), vec![248_045]);
 		assert_eq!(tok.encode("<|im_end|>", true), vec![248_046]);
 		assert_eq!(tok.encode("<think>", true), vec![248_068]);
@@ -977,18 +980,19 @@ mod tests {
 	}
 
 	#[test]
-	#[ignore = "requires local Signal-3.8-27B and Qwen4 weights"]
+	#[ignore = "requires the HF Signal-3.8-27B directory ($QWEN38_HF_DIR) and the Qwen4-35B-A3B-FITQ directory ($QWEN4_MODEL_DIR)"]
 	fn qwen38_and_qwen4_pretokenizer_regex_agree() {
-		let dir = std::path::Path::new("/home/mikekey/models/hf/Signal-3.8-27B");
+		let dir = require_fixture("QWEN38_HF_DIR", "the HF Signal-3.8-27B directory");
 		assert!(dir.join("tokenizer.json").exists(), "missing local Signal-3.8-27B tokenizer.json");
 		let raw: Value =
 			serde_json::from_str(&std::fs::read_to_string(dir.join("tokenizer.json")).unwrap()).unwrap();
 		let regex =
 			raw["pre_tokenizer"]["pretokenizers"][0]["pattern"]["Regex"].as_str().expect("split regex");
 		let qwen4_cfg = std::fs::read_to_string(
-			"/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ/tokenizer_config.json",
+			require_fixture("QWEN4_MODEL_DIR", "the Qwen4-35B-A3B-FITQ directory")
+				.join("tokenizer_config.json"),
 		)
-		.expect("missing local Qwen4 tokenizer_config.json");
+		.expect("Qwen4 tokenizer_config.json missing in $QWEN4_MODEL_DIR");
 		let q4 = serde_json::from_str::<Value>(&qwen4_cfg).unwrap()["pretokenize_regex"]
 			.as_str()
 			.expect("qwen4 pretokenize_regex")

@@ -259,6 +259,7 @@ fn verify_p2p_tp(devs: &[usize]) {
 }
 
 #[test]
+#[ignore = "requires ROCm GPU"]
 fn p2p_allreduce_tp1_tp2_tp3_bit_exact() {
 	let n_dev = init();
 	if n_dev == 0 {
@@ -274,6 +275,7 @@ fn p2p_allreduce_tp1_tp2_tp3_bit_exact() {
 }
 
 #[test]
+#[ignore = "requires ROCm GPU"]
 fn p2p_allreduce_timeout_sets_error_flag() {
 	let n_dev = init();
 	if n_dev == 0 {
@@ -343,6 +345,7 @@ fn bf16_to_f32(u: u16) -> f32 {
 }
 
 #[test]
+#[ignore = "requires ROCm GPU"]
 fn unpinned_kernels_match_cpu_reference() {
 	let n_dev = init();
 	if n_dev == 0 {
@@ -1865,6 +1868,7 @@ fn verify_p2p_bf16_tp(devs: &[usize]) {
 }
 
 #[test]
+#[ignore = "requires ROCm GPU"]
 fn p2p_bf16_push_recv_tp2_tp3_bit_exact() {
 	let n_dev = init();
 	if n_dev < 2 {
