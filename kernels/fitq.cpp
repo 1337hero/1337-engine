@@ -8362,8 +8362,14 @@ void fk_moe_down_unrot_reduce(hipStream_t s, const float * down_y, const uint32_
 
 // The routed MoE back half in one launch when the batch is in the fused window, the reduce is the
 // top-8 form and the whole persistent grid fits resident; otherwise the same sequence of separate
-// launches. `MOE_FUSE_MAX_BATCH` must match `engine.rs`'s choice of counter allocation.
-constexpr int MOE_FUSE_MAX_BATCH = 8;
+// launches. `MOE_FUSE_MAX_BATCH` must match `engine.rs`'s choice of counter allocation, which
+// sizes the per-pair release counters by this window x top_k and the per-token reduce ack by this
+// window; the kernel indexes pair counters p < b*top_k and token counters tok < b, so raising
+// this past the Rust constant would index them out of bounds. The CPU contract test in
+// geom_tests.rs asserts the two constants agree through `fk_moe_fuse_max_batch`.
+constexpr int MOE_FUSE_MAX_BATCH = 64;
+
+int fk_moe_fuse_max_batch(void) { return MOE_FUSE_MAX_BATCH; }
 
 void fk_shared_gate_up_swiglu_plain8(hipStream_t s, const uint8_t * gate_u8, const void * gate_srow,
                                      const uint8_t * up_u8, const void * up_srow,
