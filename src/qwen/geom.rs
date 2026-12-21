@@ -22,6 +22,43 @@ pub(crate) fn anchor_model_type(cfg: &Value, derived: &str) -> String {
 	cfg.get("model_type").and_then(Value::as_str).unwrap_or(derived).to_string()
 }
 
+/// Read a checkpoint anchor from `meta` at `path` (e.g. `["drafter", "target"]`).
+pub(crate) fn declared_anchor(
+	meta: &Value, path: &[&str], origin: &str,
+) -> Result<TargetAnchor, String> {
+	let field = |key: &str| {
+		let mut v = Some(meta);
+		for part in path {
+			v = v.and_then(|m| m.get(*part));
+		}
+		v.and_then(|t| t.get(key))
+			.and_then(Value::as_str)
+			.ok_or_else(|| format!("{origin}: meta.{}.{key} is missing or not a string", path.join(".")))
+			.map(str::to_string)
+	};
+	Ok(TargetAnchor { model_type: field("model_type")?, config_sha256: field("config_sha256")? })
+}
+
+/// Reject a standalone block whose declared anchor names a different checkpoint than the target.
+pub(crate) fn require_matching_anchor(
+	role: &str, declared: &TargetAnchor, target: &TargetAnchor,
+) -> Result<(), String> {
+	if declared.model_type != target.model_type {
+		return Err(format!(
+			"{role} is anchored to model_type {:?}, target is {:?}: wrong {role} for this checkpoint",
+			declared.model_type, target.model_type
+		));
+	}
+	if !declared.config_sha256.eq_ignore_ascii_case(&target.config_sha256) {
+		return Err(format!(
+			"{role} is anchored to target config.json sha256 {}, this checkpoint's config.json is {}: \
+			 {role} and target were not built together",
+			declared.config_sha256, target.config_sha256
+		));
+	}
+	Ok(())
+}
+
 /// Shape contract of the HIP kernels. The kernels trade generality for fixed
 /// shared-memory tiles and warp-wide reductions, so a geometry outside these
 /// limits cannot execute correctly; `validate_kernel_contract` rejects it up front.
