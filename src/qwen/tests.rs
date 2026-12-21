@@ -8,12 +8,13 @@ use crate::qwen::geom::{MoeShardMode, PlePlacement};
 use crate::qwen::{
 	HC_DIM, IDX_BUDGET, IDX_DIM, IDX_GROUP, N_LAYERS, VOCAB, is_parity_layer, is_qsa_layer,
 };
+use crate::testsupport::{fixture_ref, qsa_oracle_dir, require_fixture};
 use crate::tokenizer::Tokenizer;
 
 #[test]
 #[ignore = "requires 2x ROCm GPUs and Qwen4-35B-A3B-FITQ checkpoint on disk"]
 fn qwen4_prefill_vs_decode_state_parity() {
-	let dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
+	let dir = fixture_ref("QWEN4_MODEL_DIR", "the Qwen4-35B-A3B-FITQ directory");
 	let tok = Tokenizer::from_qwen4_dir(dir).unwrap();
 	let tmpl = ChatTemplate::qwen4();
 	let msgs = serde_json::json!([{"role": "user", "content": "What is the capital of France? Answer in one word."}]);
@@ -94,8 +95,8 @@ fn qwen4_prefill_vs_decode_state_parity() {
 #[test]
 #[ignore = "requires 2x ROCm GPUs, Qwen4-35B-A3B-FITQ and DFlash2 drafter on disk"]
 fn qwen4_dflash2_lossless_greedy_parity() {
-	let dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
-	let dr_dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-DFlash2-FITQ-t6");
+	let dir = fixture_ref("QWEN4_MODEL_DIR", "the Qwen4-35B-A3B-FITQ directory");
+	let dr_dir = fixture_ref("DFLASH_DIR", "the Qwen4-35B-A3B-DFlash2-FITQ-t6 directory");
 	let tok = Tokenizer::from_qwen4_dir(dir).unwrap();
 	let tmpl = ChatTemplate::qwen4();
 	let msgs =
@@ -155,23 +156,26 @@ fn dump<'a>(dumps: &'a BTreeMap<String, Vec<f32>>, key: &str) -> &'a [f32] {
 	})
 }
 
-fn read_f32_le(path: &str) -> Vec<f32> {
+fn read_f32_le(path: impl AsRef<std::path::Path>) -> Vec<f32> {
+	let path = path.as_ref();
 	let b = std::fs::read(path).unwrap_or_else(|e| {
-		panic!("read {path}: {e} — run `1337-engine qsa-oracle <model-dir> full 6000` first")
+		panic!("read {}: {e} — run `1337-engine qsa-oracle <model-dir> full 6000` first", path.display())
 	});
 	b.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect()
 }
 
-fn read_i32_le(path: &str) -> Vec<i32> {
+fn read_i32_le(path: impl AsRef<std::path::Path>) -> Vec<i32> {
+	let path = path.as_ref();
 	let b = std::fs::read(path).unwrap_or_else(|e| {
-		panic!("read {path}: {e} — run `1337-engine qsa-oracle <model-dir> full 6000` first")
+		panic!("read {}: {e} — run `1337-engine qsa-oracle <model-dir> full 6000` first", path.display())
 	});
 	b.as_chunks::<4>().0.iter().map(|&c| i32::from_le_bytes(c)).collect()
 }
 
-fn read_u16_le(path: &str) -> Vec<u16> {
+fn read_u16_le(path: impl AsRef<std::path::Path>) -> Vec<u16> {
+	let path = path.as_ref();
 	let b = std::fs::read(path).unwrap_or_else(|e| {
-		panic!("read {path}: {e} — run `1337-engine qsa-oracle <model-dir> full 6000` first")
+		panic!("read {}: {e} — run `1337-engine qsa-oracle <model-dir> full 6000` first", path.display())
 	});
 	b.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect()
 }
@@ -195,11 +199,12 @@ fn synthetic_ids(n: usize) -> Vec<u32> {
 }
 
 #[test]
-#[ignore = "requires 2x ROCm GPUs, Qwen4-35B-A3B-FITQ checkpoint, and /tmp/qsa_oracle dumps from `1337-engine qsa-oracle <model-dir> full 6000`"]
+#[ignore = "requires 2x ROCm GPUs, the Qwen4-35B-A3B-FITQ checkpoint ($QWEN4_MODEL_DIR), and the QSA oracle dumps (run `1337-engine qsa-oracle <model-dir> full 6000`; dumps land in $QSA_ORACLE_DIR, default /tmp/qsa_oracle)"]
 fn qwen4_qsa_indexer_oracle_match() {
-	let dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
+	let dir = fixture_ref("QWEN4_MODEL_DIR", "the Qwen4-35B-A3B-FITQ directory");
+	let oracle_dir = qsa_oracle_dir();
 	let meta: serde_json::Value =
-		serde_json::from_str(&std::fs::read_to_string("/tmp/qsa_oracle/meta.json").unwrap()).unwrap();
+		serde_json::from_str(&std::fs::read_to_string(oracle_dir.join("meta.json")).unwrap()).unwrap();
 	let ids: Vec<u32> =
 		meta["ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap() as u32).collect();
 	let n = ids.len();
@@ -232,7 +237,7 @@ fn qwen4_qsa_indexer_oracle_match() {
 	let mut min_kc_cos = 1.0f64;
 	for l in (0..N_LAYERS).filter(|&l| is_qsa_layer(l)) {
 		let (sel, nsel) = eng.qsa_sel_debug(l, last_len - 1);
-		let orow = read_i32_le(&format!("/tmp/qsa_oracle/layer{l}_topk_groups_last.i32"));
+		let orow = read_i32_le(oracle_dir.join(format!("layer{l}_topk_groups_last.i32")));
 		let mut eng_set: Vec<i32> = sel[..nsel as usize].to_vec();
 		eng_set.sort_unstable();
 		let mut or_set: Vec<i32> = orow.iter().copied().filter(|&g| g >= 0).collect();
@@ -249,14 +254,14 @@ fn qwen4_qsa_indexer_oracle_match() {
 			sel_mismatch_layers.push(l);
 		}
 
-		let or_hidden = read_f32_le(&format!("/tmp/qsa_oracle/layer{l}_after_attn_last.f32"));
+		let or_hidden = read_f32_le(oracle_dir.join(format!("layer{l}_after_attn_last.f32")));
 		let eng_after = &dumps[&format!("layer_{l}_after_attn")];
 		let hidden_cos = cos_sim(&eng_after[(last_len - 1) * HC_DIM..], &or_hidden);
 		min_hidden_cos = min_hidden_cos.min(hidden_cos);
 		eprintln!("qsa oracle: layer {l} after-attn cos={hidden_cos:.7}");
 
 		let eng_kc = eng.qsa_idx_kc_debug(l, n_groups);
-		let or_kc: Vec<f32> = read_u16_le(&format!("/tmp/qsa_oracle/layer{l}_idx_kc.f16"))
+		let or_kc: Vec<f32> = read_u16_le(oracle_dir.join(format!("layer{l}_idx_kc.f16")))
 			.iter()
 			.map(|&h| half_to_f32(h))
 			.collect();
@@ -269,7 +274,7 @@ fn qwen4_qsa_indexer_oracle_match() {
 		}
 	}
 
-	let oracle_logits = read_f32_le("/tmp/qsa_oracle/logits_last.f32");
+	let oracle_logits = read_f32_le(oracle_dir.join("logits_last.f32"));
 	let eng_last = &lg[(last_len - 1) * VOCAB..];
 	let logits_cos = cos_sim(eng_last, &oracle_logits);
 	let argmax = |v: &[f32]| {
@@ -294,7 +299,7 @@ fn qwen4_qsa_indexer_oracle_match() {
 #[test]
 #[ignore = "requires 2x ROCm GPUs and Qwen4-35B-A3B-FITQ checkpoint on disk"]
 fn qwen4_qsa_budget_boundary_parity() {
-	let dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
+	let dir = fixture_ref("QWEN4_MODEL_DIR", "the Qwen4-35B-A3B-FITQ directory");
 	let split = IDX_BUDGET - 6; // non-multiple of 4, starts before budget
 	let step_n = 20usize; // crosses IDX_BUDGET mid-streaming
 	let total = split + step_n;
@@ -373,8 +378,8 @@ fn qwen4_qsa_budget_boundary_parity() {
 #[test]
 #[ignore = "requires 2x ROCm GPUs, Qwen4-35B-A3B-FITQ and DFlash2-FITQ-t6 checkpoints on disk"]
 fn qwen4_qsa_verify_rollback_parity() {
-	let dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
-	let dr_dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-DFlash2-FITQ-t6");
+	let dir = fixture_ref("QWEN4_MODEL_DIR", "the Qwen4-35B-A3B-FITQ directory");
+	let dr_dir = fixture_ref("DFLASH_DIR", "the Qwen4-35B-A3B-DFlash2-FITQ-t6 directory");
 	let ids = synthetic_ids(5024);
 	let cut = 4992;
 
@@ -443,7 +448,7 @@ fn qwen4_qsa_verify_rollback_parity() {
 #[test]
 #[ignore = "requires 2x ROCm GPUs and Qwen4-35B-A3B-FITQ checkpoint on disk"]
 fn qwen4_qsa_decode_latency_flat() {
-	let dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
+	let dir = fixture_ref("QWEN4_MODEL_DIR", "the Qwen4-35B-A3B-FITQ directory");
 	let max_ctx = 65536 + 512;
 	let ids = synthetic_ids(max_ctx);
 	let mut eng = QwenEngine::load(dir, max_ctx, 2, PlePlacement::Vram).unwrap();
@@ -473,7 +478,7 @@ fn qwen4_qsa_decode_latency_flat() {
 #[test]
 #[ignore = "requires 2x ROCm GPUs and Qwen4-35B-A3B-FITQ checkpoint on disk"]
 fn qwen4_owned_experts_matches_intra_expert_exact() {
-	let dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
+	let dir = fixture_ref("QWEN4_MODEL_DIR", "the Qwen4-35B-A3B-FITQ directory");
 	let tok = Tokenizer::from_qwen4_dir(dir).unwrap();
 	let tmpl = ChatTemplate::qwen4();
 	let msgs = serde_json::json!([{"role": "user", "content": "Explain why tensor parallelism requires an allreduce after row-parallel projections."}]);
@@ -563,7 +568,7 @@ fn qwen38_27b_validate_tp_plans() {
 		qwen::geom::{PlePlacement, QwenGeom, ShardPlan},
 	};
 
-	let dir = Path::new("/home/mikekey/models/fitq-qwen38/Qwen3.8-27B-FITQ");
+	let dir = fixture_ref("QWEN38_MODEL_DIR", "the Qwen3.8-27B-FITQ directory");
 	let fq = Fitq::open(dir).expect("open Qwen3.8-27B-FITQ");
 	let geom =
 		QwenGeom::from_config_and_fitq(dir, &fq, PlePlacement::Vram).expect("parse Qwen3.8-27B geom");
@@ -588,7 +593,7 @@ fn qwen38_27b_validate_tp_plans() {
 fn qwen38_27b_gpu_vs_oracle_and_tp_parity() {
 	use crate::{chat::ChatTemplate, hip, oracle, qwen::geom::PlePlacement, tokenizer::Tokenizer};
 
-	let dir = Path::new("/home/mikekey/models/fitq-qwen38/Qwen3.8-27B-FITQ");
+	let dir = fixture_ref("QWEN38_MODEL_DIR", "the Qwen3.8-27B-FITQ directory");
 	let tok = Tokenizer::from_model_dir(dir).expect("load Qwen3.8 tokenizer");
 	let tmpl = ChatTemplate::from_model_dir(dir).expect("load Qwen3.8 chat template");
 
@@ -699,10 +704,9 @@ fn qwen38_27b_gpu_vs_oracle_and_tp_parity() {
 #[test]
 #[ignore = "requires 2x ROCm GPUs and Qwen4-35B-A3B-FITQ checkpoint on disk"]
 fn qwen4_prefill_selective_lm_head_parity() {
-	let model_dir = std::env::var("QWEN4_MODEL_DIR")
-		.unwrap_or_else(|_| "/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ".into());
-	let mut eng = QwenEngine::load(Path::new(&model_dir), MAX_BATCH + 64, 2, PlePlacement::Vram)
-		.expect("load QwenEngine");
+	let model_dir = fixture_ref("QWEN4_MODEL_DIR", "the Qwen4-35B-A3B-FITQ directory");
+	let mut eng =
+		QwenEngine::load(model_dir, MAX_BATCH + 64, 2, PlePlacement::Vram).expect("load QwenEngine");
 	let prompt = synthetic_ids(MAX_BATCH + 6);
 	assert!(prompt.len() > MAX_BATCH);
 
@@ -730,7 +734,7 @@ fn qwen4_prefill_selective_lm_head_parity() {
 #[test]
 #[ignore = "requires 2x ROCm GPUs and Qwen4-35B-A3B-FITQ checkpoint on disk"]
 fn qwen4_verify_b16_graph_parity() {
-	let dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
+	let dir = fixture_ref("QWEN4_MODEL_DIR", "the Qwen4-35B-A3B-FITQ directory");
 	let tok = Tokenizer::from_qwen4_dir(dir).unwrap();
 	let tmpl = ChatTemplate::qwen4();
 	let msgs = serde_json::json!([{"role": "user", "content": "Write a concise lock-free SPSC ring buffer in Rust."}]);
@@ -777,7 +781,7 @@ fn qwen4_verify_b16_graph_parity() {
 fn qwen4_gpu_sampling_parity_and_speed() {
 	use crate::sampler::{Rng, SampleParams, sample};
 
-	let dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
+	let dir = fixture_ref("QWEN4_MODEL_DIR", "the Qwen4-35B-A3B-FITQ directory");
 	let tok = Tokenizer::from_qwen4_dir(dir).unwrap();
 	let tmpl = ChatTemplate::qwen4();
 	let msgs = serde_json::json!([{"role": "user", "content": "Explain how a ring buffer works in systems programming."}]);
@@ -836,10 +840,7 @@ fn qwen4_gpu_sampling_parity_and_speed() {
 #[ignore = "requires 2x ROCm GPUs and the Qwen3.8-27B-FITQ checkpoint"]
 fn qwen38_27b_batch_decode_parity() {
 	use crate::sched::{SampleTopK, ServeBackend, StepMode};
-	let dir = std::path::PathBuf::from(
-		std::env::var("QWEN38_MODEL_DIR")
-			.unwrap_or_else(|_| "/home/mikekey/models/fitq/qwen/Qwen3.8-27B-FITQ".into()),
-	);
+	let dir = require_fixture("QWEN38_MODEL_DIR", "the Qwen3.8-27B-FITQ directory");
 	let tok = Tokenizer::from_model_dir(&dir).expect("tokenizer");
 	let tmpl = ChatTemplate::from_model_dir(&dir).expect("chat template");
 	let mut kw = serde_json::Map::new();
@@ -930,10 +931,7 @@ fn qwen38_27b_batch_decode_parity() {
 #[ignore = "requires 2x ROCm GPUs and the Qwen3.8-27B-FITQ checkpoint"]
 fn qwen38_27b_long_context_pool_parity() {
 	use crate::sched::{SampleTopK, ServeBackend, StepMode};
-	let dir = std::path::PathBuf::from(
-		std::env::var("QWEN38_MODEL_DIR")
-			.unwrap_or_else(|_| "/home/mikekey/models/fitq/qwen/Qwen3.8-27B-FITQ".into()),
-	);
+	let dir = require_fixture("QWEN38_MODEL_DIR", "the Qwen3.8-27B-FITQ directory");
 	let ctx = 65536usize;
 	let tokens = 32700usize;
 	let ids = synthetic_ids(tokens);
@@ -987,10 +985,7 @@ fn qwen38_27b_long_context_pool_parity() {
 #[ignore = "requires 2x ROCm GPUs and the Qwen4-35B-A3B-FITQ checkpoint"]
 fn qwen4_35b_multi_slot_parity() {
 	use crate::sched::{SampleTopK, ServeBackend, StepMode};
-	let dir = std::path::PathBuf::from(
-		std::env::var("QWEN4_MODEL_DIR")
-			.unwrap_or_else(|_| "/home/mikekey/models/fitq/qwen/Qwen4-35B-A3B-FITQ".into()),
-	);
+	let dir = require_fixture("QWEN4_MODEL_DIR", "the Qwen4-35B-A3B-FITQ directory");
 	let tok = Tokenizer::from_model_dir(&dir).expect("tokenizer");
 	let tmpl = ChatTemplate::from_model_dir(&dir).expect("chat template");
 	let mut kw = serde_json::Map::new();
@@ -1317,10 +1312,7 @@ fn multi_slot_verify_drive(
 #[test]
 #[ignore = "requires 2x ROCm GPUs and the Qwen4-35B-A3B-FITQ checkpoint"]
 fn qwen4_35b_multi_slot_verify_parity() {
-	let dir = std::path::PathBuf::from(
-		std::env::var("QWEN4_MODEL_DIR")
-			.unwrap_or_else(|_| "/home/mikekey/models/fitq/qwen/Qwen4-35B-A3B-FITQ".into()),
-	);
+	let dir = require_fixture("QWEN4_MODEL_DIR", "the Qwen4-35B-A3B-FITQ directory");
 	let tok = Tokenizer::from_model_dir(&dir).expect("tokenizer");
 	let tmpl = ChatTemplate::from_model_dir(&dir).expect("chat template");
 	let mut kw = serde_json::Map::new();
@@ -1349,10 +1341,7 @@ fn qwen4_35b_multi_slot_verify_parity() {
 #[test]
 #[ignore = "requires 2x ROCm GPUs and the Qwen3.8-27B-FITQ checkpoint"]
 fn qwen38_27b_multi_slot_verify_parity() {
-	let dir = std::path::PathBuf::from(
-		std::env::var("QWEN38_MODEL_DIR")
-			.unwrap_or_else(|_| "/home/mikekey/models/fitq/qwen/Qwen3.8-27B-FITQ".into()),
-	);
+	let dir = require_fixture("QWEN38_MODEL_DIR", "the Qwen3.8-27B-FITQ directory");
 	let tok = Tokenizer::from_model_dir(&dir).expect("tokenizer");
 	let tmpl = ChatTemplate::from_model_dir(&dir).expect("chat template");
 	let mut kw = serde_json::Map::new();
@@ -1385,14 +1374,8 @@ fn qwen4_35b_multi_slot_dflash_parity() {
 	// per-slot top-16 seam must give slot-isolated drafts (permutation-exact at the same batch
 	// shape) that agree with the single-slot drafter up to cross-shape numeric ties, and the
 	// 64-row verify forward must score each slot's block against the single-slot target.
-	let dir = std::path::PathBuf::from(
-		std::env::var("QWEN4_MODEL_DIR")
-			.unwrap_or_else(|_| "/home/mikekey/models/fitq/qwen/Qwen4-35B-A3B-FITQ".into()),
-	);
-	let drafter_dir = std::path::PathBuf::from(
-		std::env::var("DFLASH_DIR")
-			.unwrap_or_else(|_| "/home/mikekey/models/fitq/qwen/Qwen4-35B-A3B-DFlash2-FITQ-t6".into()),
-	);
+	let dir = require_fixture("QWEN4_MODEL_DIR", "the Qwen4-35B-A3B-FITQ directory");
+	let drafter_dir = require_fixture("DFLASH_DIR", "the Qwen4-35B-A3B-DFlash2-FITQ-t6 directory");
 	let tok = Tokenizer::from_model_dir(&dir).expect("tokenizer");
 	let tmpl = ChatTemplate::from_model_dir(&dir).expect("chat template");
 	let mut kw = serde_json::Map::new();
@@ -1542,8 +1525,8 @@ fn qwen4_snapshot_restore_is_lossless() {
 	use crate::qwen::forward::HeadMode;
 	use crate::sched::{SampleTopK, ServeBackend, StepMode};
 
-	let dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
-	let dr_dir = Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-DFlash2-FITQ-t6");
+	let dir = fixture_ref("QWEN4_MODEL_DIR", "the Qwen4-35B-A3B-FITQ directory");
+	let dr_dir = fixture_ref("DFLASH_DIR", "the Qwen4-35B-A3B-DFlash2-FITQ-t6 directory");
 	let ids = synthetic_ids(5124);
 	let mut eng =
 		QwenEngine::load_with_slots(dir, 5120, 2, PlePlacement::Vram, 2).expect("load multi-slot");

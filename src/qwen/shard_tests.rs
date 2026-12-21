@@ -585,14 +585,11 @@ fn ledger_one_tp(geom: &QwenGeom, fq: &Fitq, tp: usize) -> Vec<String> {
 }
 
 fn checkpoints() -> Vec<(&'static str, std::path::PathBuf)> {
-	[
-		("Qwen4-35B-A3B", "/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ"),
-		("Qwen3.8-27B", "/home/mikekey/models/fitq-qwen38/Qwen3.8-27B-FITQ"),
-	]
-	.into_iter()
-	.map(|(n, d)| (n, std::path::PathBuf::from(d)))
-	.filter(|(_, d)| d.join("model.fitq").exists())
-	.collect()
+	[("Qwen4-35B-A3B", "QWEN4_MODEL_DIR"), ("Qwen3.8-27B", "QWEN38_MODEL_DIR")]
+		.into_iter()
+		.filter_map(|(n, var)| crate::testsupport::fixture_dir(var).map(|d| (n, d)))
+		.filter(|(_, d)| d.join("model.fitq").exists())
+		.collect()
 }
 
 #[test]
