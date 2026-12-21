@@ -1,6 +1,7 @@
 //! Geometry-driven tensor-parallel weight loader for Qwen-family FITQ containers.
 
 pub(super) mod moe;
+pub mod mtp;
 pub(super) mod plain8;
 pub(super) mod ple;
 
@@ -221,6 +222,8 @@ pub struct QwenRankWeights {
 	pub layers: Vec<LayerWeights>,
 	pub final_norm: FinalNormWeights,
 	pub lm_head: ProjDev,
+	#[expect(dead_code, reason = "loaded now; wired into the decode loop in the follow-up")]
+	pub mtp: Option<mtp::MtpBlock>,
 }
 
 pub struct PleHashMeta {
@@ -447,9 +450,9 @@ fn load_gdn(
 }
 
 fn load_full_attn(
-	fq: &Fitq, l: usize, geom: &QwenGeom, plan: &ShardPlan, s: Stream,
+	fq: &Fitq, prefix: &str, geom: &QwenGeom, plan: &ShardPlan, s: Stream,
 ) -> Result<FullAttnWeights, String> {
-	let p = format!("{}layers.{l}.self_attn.", geom.tensor_prefix);
+	let p = prefix;
 	let d = geom.head_dim;
 	let hq_local = plan.hq_local;
 	let hkv_local = plan.hkv_local;
@@ -488,9 +491,9 @@ fn load_full_attn(
 }
 
 fn load_dense_swiglu(
-	fq: &Fitq, l: usize, geom: &QwenGeom, plan: &ShardPlan, s: Stream,
+	fq: &Fitq, prefix: &str, geom: &QwenGeom, plan: &ShardPlan, s: Stream,
 ) -> Result<DenseSwiGluWeights, String> {
-	let p = format!("{}layers.{l}.mlp.", geom.tensor_prefix);
+	let p = prefix;
 	let i0 = plan.dense_inter_start;
 	let i1 = plan.dense_inter_end;
 	let gate_name = format!("{p}gate_proj.weight");
@@ -509,6 +512,7 @@ pub fn load_all_ranks(
 		return Err("device/plan count mismatch".into());
 	}
 	geom.validate_tp(fq, devs.len(), plans)?;
+	mtp::validate(fq, geom)?;
 
 	let host_ple = match geom.ple {
 		Some(ple) if ple.placement == PlePlacement::HostMapped => {
@@ -590,7 +594,7 @@ fn load_one_rank(
 			}
 		};
 		let attn = if geom.is_full_attn(l) {
-			AttnWeights::Full(load_full_attn(fq, l, geom, plan, s)?)
+			AttnWeights::Full(load_full_attn(fq, &format!("{lp}self_attn."), geom, plan, s)?)
 		} else {
 			AttnWeights::Gdn(load_gdn(fq, l, geom, plan, s)?)
 		};
@@ -604,7 +608,9 @@ fn load_one_rank(
 		};
 		let ffn = match geom.ffn {
 			FfnKind::Moe { .. } => FfnWeights::Moe(load_moe(fq, l, geom, plan, s)?),
-			FfnKind::DenseSwiGlu { .. } => FfnWeights::DenseSwiGlu(load_dense_swiglu(fq, l, geom, plan, s)?),
+			FfnKind::DenseSwiGlu { .. } => {
+				FfnWeights::DenseSwiGlu(load_dense_swiglu(fq, &format!("{lp}mlp."), geom, plan, s)?)
+			}
 		};
 		layers.push(LayerWeights { ple, attn_res, attn, mlp_res, ffn });
 	}
@@ -627,8 +633,9 @@ fn load_one_rank(
 	let vocab_n = plan.vocab_len();
 	let lm_head =
 		load_proj_rows(fq, "lm_head.weight", &[(vocab0, vocab0 + vocab_n)], geom.hidden, true, s)?;
+	let mtp = mtp::load_mtp_block(fq, geom, plan, s)?;
 
-	Ok(QwenRankWeights { vocab0, vocab_n, embed_u8, embed_scale, layers, final_norm, lm_head })
+	Ok(QwenRankWeights { vocab0, vocab_n, embed_u8, embed_scale, layers, final_norm, lm_head, mtp })
 }
 
 #[cfg(test)]
