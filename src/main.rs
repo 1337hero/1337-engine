@@ -1149,16 +1149,7 @@ fn serve_cmd(dir: &Path, args: &[String]) -> ExitCode {
 	let ctx = num("--ctx", 65536);
 	let host = opt(args, "--host").unwrap_or("127.0.0.1");
 	let slots = num("--slots", 1);
-	let requested_draft =
-		if args.iter().any(|a| a == "--no-draft") { 0 } else { num("--draft-n", 7).min(7) };
-	let draft_n = if slots > 1 {
-		if requested_draft > 0 {
-			eprintln!("--slots {slots}: speculative drafting is single-slot, serving with draft 0");
-		}
-		0
-	} else {
-		requested_draft
-	};
+	let draft_n = if args.iter().any(|a| a == "--no-draft") { 0 } else { num("--draft-n", 7).min(7) };
 	let draft_path = if draft_n == 0 { None } else { auto_drafter_path(dir, args) };
 
 	let tok_driver = match tokenizer::Tokenizer::from_model_dir(dir) {

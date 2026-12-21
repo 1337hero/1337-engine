@@ -65,15 +65,14 @@ impl QwenEngine {
 		dumps: Option<&mut BTreeMap<String, Vec<f32>>>,
 	) -> Result<(Vec<u32>, Vec<f32>), String> {
 		assert!(slot < self.n_slots, "slot {slot} out of range for {} slots", self.n_slots);
-		let window =
-			if self.drafter.is_some() && slot == 0 { self.tap_window(tokens.len()) } else { None };
+		let window = if self.drafter.is_some() { self.tap_window(slot, tokens.len()) } else { None };
 		let capture_taps = window.is_some();
 		let pos0 = self.slot_pos[slot];
 		let rows: Vec<Row> =
 			tokens.iter().enumerate().map(|(i, &token)| Row { token, slot, pos: pos0 + i }).collect();
 		let res = self.forward_rows(&rows, head, true, capture_taps, dumps)?;
 		if let (true, Some((row_off, rows))) = (capture_taps, window) {
-			self.pending_taps = Some((row_off, rows, pos0 + row_off));
+			self.pending_taps = Some((slot, row_off, rows, pos0 + row_off));
 		}
 		self.slot_pos[slot] += tokens.len();
 		Ok(res)

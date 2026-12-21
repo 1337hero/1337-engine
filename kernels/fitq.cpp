@@ -6479,7 +6479,7 @@ __global__ void k_df2_qkv_packed(
     float * __restrict__ k_out, int kv_rows,
     const uint32_t * __restrict__ v_st, const _Float16 * __restrict__ v_sr, float v_unit,
     const int8_t * __restrict__ v_xq, const float * __restrict__ v_xd, const float * __restrict__ v_xtot,
-    float * __restrict__ v_out, int xs) {
+    float * __restrict__ v_out, int xs, int row_base) {
     constexpr int NW = 8;
     constexpr int W = 48;
     constexpr float CENTRE = 28800.0f / 256.0f;
@@ -6496,15 +6496,19 @@ __global__ void k_df2_qkv_packed(
     float * y;
     int y_stride;
     int64_t tr;
+    int row_off = 0;
     if (bid < q_tiles) {
         streams = q_st; s_row = q_sr; unit = q_unit; xq = q_xq; xd = q_xd; xtot = q_xtot;
         y = q_out; y_stride = q_rows; tr = bid;
+        row_off = row_base * q_rows;
     } else if (bid < q_tiles + kv_tiles) {
         streams = k_st; s_row = k_sr; unit = k_unit; xq = k_xq; xd = k_xd; xtot = k_xtot;
         y = k_out; y_stride = kv_rows; tr = bid - q_tiles;
+        row_off = row_base * kv_rows;
     } else {
         streams = v_st; s_row = v_sr; unit = v_unit; xq = v_xq; xd = v_xd; xtot = v_xtot;
         y = v_out; y_stride = kv_rows; tr = bid - q_tiles - kv_tiles;
+        row_off = row_base * kv_rows;
     }
 
     const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -6518,7 +6522,7 @@ __global__ void k_df2_qkv_packed(
         v2i b0 = {0, 0}, b1 = {0, 0};
         float dx = 0.0f;
         if (lo < 8) {
-            const int64_t cell = (int64_t) blk * xs + lo;
+            const int64_t cell = (int64_t) blk * xs + row_base + lo;
             dx = xd[cell];
             memcpy(&b0, xq + cell * 32 + hi * 8, 8);
             memcpy(&b1, xq + cell * 32 + 16 + hi * 8, 8);
@@ -6540,10 +6544,10 @@ __global__ void k_df2_qkv_packed(
             #pragma unroll
             for (int e = 0; e < 8; e++) acc[e] += sum[w][hi][lo][e];
         }
-        const float corr = CENTRE * xtot[lo];
+        const float corr = CENTRE * xtot[row_base + lo];
         v8h sr;
         memcpy(&sr, s_row + tr * 16 + hi * 8, 16);
-        float * ydst = y + (int64_t) lo * y_stride + tr * 16 + hi * 8;
+        float * ydst = y + (int64_t) row_off + (int64_t) lo * y_stride + tr * 16 + hi * 8;
         #pragma unroll
         for (int e = 0; e < 8; e++) ydst[e] = (acc[e] - corr) * unit * (float) sr[e];
     }
@@ -6555,7 +6559,7 @@ __global__ void k_df2_gu_packed(
     float * __restrict__ g_out,
     const uint32_t * __restrict__ u_st, const _Float16 * __restrict__ u_sr, float u_unit,
     const int8_t * __restrict__ u_xq, const float * __restrict__ u_xd, const float * __restrict__ u_xtot,
-    float * __restrict__ u_out, int ff_local, int xs) {
+    float * __restrict__ u_out, int ff_local, int xs, int row_base) {
     constexpr int NW = 8;
     constexpr int W = 48;
     constexpr float CENTRE = 28800.0f / 256.0f;
@@ -6571,6 +6575,7 @@ __global__ void k_df2_gu_packed(
     const float * xtot = is_g ? g_xtot : u_xtot;
     float * y = is_g ? g_out : u_out;
     const int64_t tr = is_g ? bid : (bid - ff_tiles);
+    const int64_t row_off = (int64_t) row_base * ff_local;
 
     const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int lo = lane & 15, hi = lane >> 4;
@@ -6583,7 +6588,7 @@ __global__ void k_df2_gu_packed(
         v2i b0 = {0, 0}, b1 = {0, 0};
         float dx = 0.0f;
         if (lo < 8) {
-            const int64_t cell = (int64_t) blk * xs + lo;
+            const int64_t cell = (int64_t) blk * xs + row_base + lo;
             dx = xd[cell];
             memcpy(&b0, xq + cell * 32 + hi * 8, 8);
             memcpy(&b1, xq + cell * 32 + 16 + hi * 8, 8);
@@ -6605,10 +6610,10 @@ __global__ void k_df2_gu_packed(
             #pragma unroll
             for (int e = 0; e < 8; e++) acc[e] += sum[w][hi][lo][e];
         }
-        const float corr = CENTRE * xtot[lo];
+        const float corr = CENTRE * xtot[row_base + lo];
         v8h sr;
         memcpy(&sr, s_row + tr * 16 + hi * 8, 16);
-        float * ydst = y + (int64_t) lo * ff_local + tr * 16 + hi * 8;
+        float * ydst = y + row_off + (int64_t) lo * ff_local + tr * 16 + hi * 8;
         #pragma unroll
         for (int e = 0; e < 8; e++) ydst[e] = (acc[e] - corr) * unit * (float) sr[e];
     }
@@ -7280,6 +7285,419 @@ __global__ void k_df2_walk(const float * __restrict__ scores, const int32_t * __
     }
 }
 
+// Row-batched variants of the DFlash2 draft pass: every kernel takes the draft rows as
+// grid.x = n_slots * 8 (embed) or n_slots * 7 (final head), with the per-row absolute position
+// read from pos0_ptr[row] (embed/attention) or the per-slot anchor/meta buffer read from meta.
+__global__ void k_df2_embed_block_rows(const uint8_t * __restrict__ u8_w, const _Float16 * __restrict__ scale,
+                                       const int32_t * __restrict__ meta, int mask_id,
+                                       float * __restrict__ out) {
+    const int d = blockIdx.x * 128 + threadIdx.x;
+    const int r = blockIdx.y;
+    const int tok = ((r & 7) == 0) ? meta[1 + 2 * (r >> 3)] : mask_id;
+    const float sc = (float) scale[tok];
+    out[(int64_t) r * 2048 + d] = ((float) u8_w[(int64_t) tok * 2048 + d] - 128.0f) * sc;
+}
+
+template <int N_OUT>
+__global__ void k_df2_conv_quant_rows(const float * __restrict__ x, const float * __restrict__ cf,
+                                      const uint16_t * __restrict__ base_w,
+                                      const uint32_t * __restrict__ s0, int8_t * __restrict__ xq0,
+                                      float * __restrict__ xd0, float * __restrict__ xtot0,
+                                      const uint32_t * __restrict__ s1, int8_t * __restrict__ xq1,
+                                      float * __restrict__ xd1, float * __restrict__ xtot1,
+                                      const uint32_t * __restrict__ s2, int8_t * __restrict__ xq2,
+                                      float * __restrict__ xd2, float * __restrict__ xtot2,
+                                      int xs) {
+    const int row = blockIdx.x;
+    const int t = row & 7;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int seg_base = wid * 128;
+    const int h0 = seg_base + lane * 4;
+    const int g = h0 >> 4;
+    const float * c = cf + (int64_t) row * 512;
+    const float c0 = c[g];
+    const uint2 b0 = *(const uint2 *) (base_w + h0);
+    const float4 xt = *(const float4 *) (x + (int64_t) row * 2048 + h0);
+    float v0 = (bf16_to_f32((uint16_t) (b0.x & 0xFFFFu)) + c0) * xt.x;
+    float v1 = (bf16_to_f32((uint16_t) (b0.x >> 16)) + c0) * xt.y;
+    float v2 = (bf16_to_f32((uint16_t) (b0.y & 0xFFFFu)) + c0) * xt.z;
+    float v3 = (bf16_to_f32((uint16_t) (b0.y >> 16)) + c0) * xt.w;
+    if (t >= 1) {
+        const float c1 = c[128 + g];
+        const uint2 b1 = *(const uint2 *) (base_w + 2048 + h0);
+        const float4 xp = *(const float4 *) (x + (int64_t) (row - 1) * 2048 + h0);
+        v0 += (bf16_to_f32((uint16_t) (b1.x & 0xFFFFu)) + c1) * xp.x;
+        v1 += (bf16_to_f32((uint16_t) (b1.x >> 16)) + c1) * xp.y;
+        v2 += (bf16_to_f32((uint16_t) (b1.y & 0xFFFFu)) + c1) * xp.z;
+        v3 += (bf16_to_f32((uint16_t) (b1.y >> 16)) + c1) * xp.w;
+    }
+
+    __shared__ float wtot[N_OUT][16];
+    const float w0 = wave_had128_quant_store(v0, v1, v2, v3, s0, seg_base, row, xs, xq0, xd0, lane);
+    const float w1 = wave_had128_quant_store(v0, v1, v2, v3, s1, seg_base, row, xs, xq1, xd1, lane);
+    float w2 = 0.0f;
+    if constexpr (N_OUT == 3) {
+        w2 = wave_had128_quant_store(v0, v1, v2, v3, s2, seg_base, row, xs, xq2, xd2, lane);
+    }
+    if (lane == 0) {
+        wtot[0][wid] = w0;
+        wtot[1][wid] = w1;
+        if constexpr (N_OUT == 3) wtot[2][wid] = w2;
+    }
+    __syncthreads();
+    if (threadIdx.x < N_OUT) {
+        const int s = threadIdx.x;
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 16; w++) tot += wtot[s][w];
+        if (s == 0) xtot0[row] = tot;
+        else if (s == 1) xtot1[row] = tot;
+        else if constexpr (N_OUT == 3) xtot2[row] = tot;
+    }
+}
+
+__global__ void k_df2_conv_rows(const float * __restrict__ x, const float * __restrict__ cf,
+                                const uint16_t * __restrict__ base, int side, int rows,
+                                float * __restrict__ out, int acc) {
+    const int row = blockIdx.x;
+    const int h = blockIdx.y * 256 + threadIdx.x;
+    const int g = h >> 4;
+    const int t = row & 7;
+    const float * c = cf + (int64_t) row * 512 + side * 256;
+    const float k0 = bf16_to_f32(base[(side * 2 + 0) * 2048 + h]) + c[g];
+    float v = k0 * x[(int64_t) row * 2048 + h];
+    if (t >= 1) {
+        const float k1 = bf16_to_f32(base[(side * 2 + 1) * 2048 + h]) + c[128 + g];
+        v += k1 * x[(int64_t) (row - 1) * 2048 + h];
+    }
+    float * o = out + (int64_t) row * 2048 + h;
+    *o = acc ? (*o + v) : v;
+}
+
+__global__ void k_df2_qk_hnr_rows(float * __restrict__ q, float * __restrict__ k,
+                                  const uint16_t * __restrict__ q_gain, const uint16_t * __restrict__ k_gain,
+                                  int hq, int hkv, int rows, const int32_t * __restrict__ pos0_ptr,
+                                  float eps) {
+    const int row = blockIdx.x;
+    const int pos0 = pos0_ptr[row];
+    const int hb = blockIdx.y, j = threadIdx.x;
+    const bool is_q = hb < hq;
+    const int h = is_q ? hb : (hb - hq);
+    float * p = is_q ? (q + (int64_t) row * (hq * 128) + h * 128)
+                     : (k + (int64_t) row * (hkv * 128) + h * 128);
+    const uint16_t * gain = is_q ? q_gain : k_gain;
+    const float v1 = p[j], v2 = p[j + 64];
+    float s = fsum_wave(v1 * v1 + v2 * v2);
+    __shared__ float sh[2];
+    if ((j & 31) == 0) sh[j >> 5] = s;
+    __syncthreads();
+    const float rs = rsqrtf((sh[0] + sh[1]) * (1.0f / 128.0f) + eps);
+    const float y1 = v1 * rs * bf16_to_f32(gain[j]);
+    const float y2 = v2 * rs * bf16_to_f32(gain[j + 64]);
+    const float ang = (float) ((double) pos0 * DF2_ROPE_INV_FREQ[j]);
+    float sn, cs;
+    sincosf(ang, &sn, &cs);
+    p[j]      = y1 * cs - y2 * sn;
+    p[j + 64] = y2 * cs + y1 * sn;
+}
+
+__global__ void k_df2_attn_quant_rows(const float * __restrict__ q, const _Float16 * __restrict__ kr,
+                                      const _Float16 * __restrict__ vr, const float * __restrict__ bk,
+                                      const float * __restrict__ bv, const uint32_t * __restrict__ o_sign_in,
+                                      int8_t * __restrict__ xq, float * __restrict__ xd,
+                                      float * __restrict__ xtot, int hq_local, int hkv_local,
+                                      int xs, const int32_t * __restrict__ pos0_ptr, int slot_stride) {
+    const int row = blockIdx.x;
+    const int i = pos0_ptr[row];
+    const int pos0 = i - (row & 7);
+    const int h = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int kvh = h >> 3;
+    const int kv_dim = hkv_local * 128;
+    const int q_dim = hq_local * 128;
+    const int d0 = lane * 4;
+    const float4 qv = *(const float4 *) (q + (int64_t) row * q_dim + h * 128 + d0);
+    const float sc = 0.08838834764831845f;
+    const float q0 = qv.x * sc, q1 = qv.y * sc, q2 = qv.z * sc, q3 = qv.w * sc;
+
+    const int lo = i > 2047 ? (i - 2047) : 0;
+    const int nctx = pos0 - lo;
+
+    float m = -1e30f, l = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    const _Float16 * kr_row = kr + (int64_t) (row / 8) * slot_stride;
+    const _Float16 * vr_row = vr + (int64_t) (row / 8) * slot_stride;
+
+    for (int j = 0; j < nctx; j++) {
+        const int slot = (lo + j) & 2047;
+        const _Float16 * kp = kr_row + (int64_t) slot * kv_dim + kvh * 128 + d0;
+        const _Float16 * vp = vr_row + (int64_t) slot * kv_dim + kvh * 128 + d0;
+        const float dot = q0 * (float) kp[0] + q1 * (float) kp[1] + q2 * (float) kp[2] + q3 * (float) kp[3];
+        const float s = fsum_wave(dot);
+        const float mn = fmaxf(m, s);
+        const float al = expf(m - mn), p = expf(s - mn);
+        a0 = a0 * al + p * (float) vp[0]; a1 = a1 * al + p * (float) vp[1];
+        a2 = a2 * al + p * (float) vp[2]; a3 = a3 * al + p * (float) vp[3];
+        l = l * al + p;
+        m = mn;
+    }
+    const int blk_row = row - (row & 7);
+    for (int j = 0; j < 8; j++) {
+        const float4 kv = *(const float4 *) (bk + (int64_t) (blk_row + j) * kv_dim + kvh * 128 + d0);
+        const float4 vv = *(const float4 *) (bv + (int64_t) (blk_row + j) * kv_dim + kvh * 128 + d0);
+        const float dot = q0 * kv.x + q1 * kv.y + q2 * kv.z + q3 * kv.w;
+        const float s = fsum_wave(dot);
+        const float mn = fmaxf(m, s);
+        const float al = expf(m - mn), p = expf(s - mn);
+        a0 = a0 * al + p * vv.x; a1 = a1 * al + p * vv.y;
+        a2 = a2 * al + p * vv.z; a3 = a3 * al + p * vv.w;
+        l = l * al + p;
+        m = mn;
+    }
+    const float inv = 1.0f / l;
+    const float wsum = wave_had128_quant_store(
+        a0 * inv, a1 * inv, a2 * inv, a3 * inv, o_sign_in, h * 128, row, xs, xq, xd, lane);
+    __shared__ float wtot[16];
+    if (lane == 0) wtot[h] = wsum;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < hq_local; w++) tot += wtot[w];
+        xtot[row] = tot;
+    }
+}
+
+__global__ void k_df2_swiglu_quant_rows(const float * __restrict__ mg, const float * __restrict__ mu,
+                                        const uint32_t * __restrict__ down_sign_in,
+                                        int8_t * __restrict__ xq, float * __restrict__ xd,
+                                        float * __restrict__ xtot, int ff_local, int xs) {
+    const int row = blockIdx.x;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n_groups = ff_local >> 7;
+    const float * gr = mg + (int64_t) row * ff_local;
+    const float * ur = mu + (int64_t) row * ff_local;
+
+    float wsum = 0.0f;
+    for (int g = wid; g < n_groups; g += 16) {
+        const int base = g * 128;
+        const float4 gv = *(const float4 *) (gr + base + lane * 4);
+        const float4 uv = *(const float4 *) (ur + base + lane * 4);
+        const float v0 = silu_f(gv.x) * uv.x;
+        const float v1 = silu_f(gv.y) * uv.y;
+        const float v2 = silu_f(gv.z) * uv.z;
+        const float v3 = silu_f(gv.w) * uv.w;
+        wsum += wave_had128_quant_store(v0, v1, v2, v3, down_sign_in, base, row, xs, xq, xd, lane);
+    }
+    __shared__ float wtot[16];
+    if (lane == 0) wtot[wid] = wsum;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 16; w++) tot += wtot[w];
+        xtot[row] = tot;
+    }
+}
+
+__global__ void k_df2_rms_rows_gather(const float * __restrict__ x, const uint16_t * __restrict__ gain,
+                                      float * __restrict__ out, int D, int rows, int block_rows, float eps) {
+    const int r = blockIdx.x, t = threadIdx.x;
+    const int s = r / 7;
+    const int src = s * block_rows + 1 + (r - s * 7);
+    const float * xr = x + (int64_t) src * D;
+    float ss = 0.0f;
+    for (int i = t; i < D; i += 256) ss += xr[i] * xr[i];
+    ss = fsum_wave(ss);
+    __shared__ float sh[8], rs_s;
+    if ((t & 31) == 0) sh[t >> 5] = ss;
+    __syncthreads();
+    if (t == 0) {
+        float tot = 0.0f;
+        for (int i = 0; i < 8; i++) tot += sh[i];
+        rs_s = rsqrtf(tot / (float) D + eps);
+    }
+    __syncthreads();
+    const float rs = rs_s;
+    float * od = out + (int64_t) r * D;
+    for (int i = t; i < D; i += 256) od[i] = xr[i] * rs * bf16_to_f32(gain[i]);
+}
+
+__global__ void k_df2_selector_score_rows(const uint16_t * __restrict__ pred_cb,
+                                          const uint16_t * __restrict__ succ_cb,
+                                          const int32_t * __restrict__ cand, const float * __restrict__ unary,
+                                          const float * __restrict__ hidden, const int32_t * __restrict__ meta,
+                                          float * __restrict__ scores, int n_slots) {
+    const int s = blockIdx.x / 7, l = blockIdx.x % 7, p = blockIdx.y, lane = threadIdx.x;
+    const int pid = (l == 0) ? meta[1 + 2 * s] : cand[(s * 7 + l - 1) * 16 + p];
+    const int r0 = lane * 8;
+    const uint4 pv = *(const uint4 *) (pred_cb + (int64_t) pid * 256 + r0);
+    const float4 h0 = *(const float4 *) (hidden + (int64_t) (s * 7 + l) * 256 + r0);
+    const float4 h1 = *(const float4 *) (hidden + (int64_t) (s * 7 + l) * 256 + r0 + 4);
+
+    const float a0 = __uint_as_float(pv.x << 16) * h0.x;
+    const float a1 = __uint_as_float(pv.x & 0xFFFF0000u) * h0.y;
+    const float a2 = __uint_as_float(pv.y << 16) * h0.z;
+    const float a3 = __uint_as_float(pv.y & 0xFFFF0000u) * h0.w;
+    const float a4 = __uint_as_float(pv.z << 16) * h1.x;
+    const float a5 = __uint_as_float(pv.z & 0xFFFF0000u) * h1.y;
+    const float a6 = __uint_as_float(pv.w << 16) * h1.z;
+    const float a7 = __uint_as_float(pv.w & 0xFFFF0000u) * h1.w;
+
+    const int64_t cbase = ((int64_t) s * 7 + l) * 16;
+    for (int c = 0; c < 16; c++) {
+        const int cid = cand[cbase + c];
+        const uint4 sv = *(const uint4 *) (succ_cb + (int64_t) cid * 256 + r0);
+        const float dot = a0 * __uint_as_float(sv.x << 16)
+                        + a1 * __uint_as_float(sv.x & 0xFFFF0000u)
+                        + a2 * __uint_as_float(sv.y << 16)
+                        + a3 * __uint_as_float(sv.y & 0xFFFF0000u)
+                        + a4 * __uint_as_float(sv.z << 16)
+                        + a5 * __uint_as_float(sv.z & 0xFFFF0000u)
+                        + a6 * __uint_as_float(sv.w << 16)
+                        + a7 * __uint_as_float(sv.w & 0xFFFF0000u);
+        const float sum = fsum_wave(dot);
+        if (lane == 0) {
+            scores[(int64_t) s * 7 * 16 * 16 + (l * 16 + p) * 16 + c] = sum + unary[cbase + c];
+        }
+    }
+}
+
+__global__ void k_df2_walk_rows(const float * __restrict__ scores, const int32_t * __restrict__ cand,
+                                int32_t * __restrict__ draft_ids, int n_slots) {
+    const int s = blockIdx.x;
+    const int c = threadIdx.x;
+    const float * sc = scores + (int64_t) s * 7 * 16 * 16;
+    const int32_t * cd = cand + (int64_t) s * 7 * 16;
+    int32_t * ids = draft_ids + (int64_t) s * 7;
+    int prev = 0;
+    for (int l = 0; l < 7; l++) {
+        float bv = (c < 16) ? sc[(l * 16 + prev) * 16 + c] : -1e30f;
+        int bi = (c < 16) ? c : 64;
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor(bv, o, 32);
+            const int oi = __shfl_xor(bi, o, 32);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (c == 0) ids[l] = cd[l * 16 + bi];
+        prev = bi;
+    }
+}
+
+__global__ void k_df2_top16_p2p_send_rows(const int32_t * __restrict__ cand, const float * __restrict__ unary,
+                                          uint64_t * __restrict__ peer_buf, uint64_t * __restrict__ peer_flags,
+                                          uint32_t * __restrict__ seq_ctr, int n_buf) {
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5, lane = tid & 31;
+    __shared__ uint32_t seq_sh;
+    if (tid == 0) seq_sh = atomicAdd(seq_ctr, 1u) + 1u;
+    __syncthreads();
+    const uint32_t seq = seq_sh;
+    const int slot = (int) (seq % (uint32_t) n_buf);
+    uint64_t * dst = peer_buf + (int64_t) slot * 112;
+
+    uint32_t h = 0u;
+    if (tid < 112) {
+        const uint64_t pk = ((uint64_t) __float_as_uint(unary[tid]) << 32) | (uint32_t) cand[tid];
+        __hip_atomic_store(&dst[tid], pk, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+        h = p2p_mix((uint32_t) pk, (uint32_t) (2 * tid))
+          + p2p_mix((uint32_t) (pk >> 32), (uint32_t) (2 * tid + 1));
+    }
+    h = p2p_wave_sum(h);
+    __shared__ uint32_t wh[4];
+    if (lane == 0) wh[wid] = h;
+    __syncthreads();
+    asm volatile("s_wait_storecnt 0x0" ::: "memory");
+    if (tid == 0) {
+        const uint32_t tot = wh[0] + wh[1] + wh[2] + wh[3];
+        __hip_atomic_store(&peer_flags[slot], ((uint64_t) tot << 32) | (uint64_t) seq,
+                           __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+}
+
+__global__ void k_df2_top16_p2p_merge_rows(const int32_t * __restrict__ own_cand, const float * __restrict__ own_unary,
+                                           const uint64_t * __restrict__ my_buf, const uint64_t * __restrict__ my_flags,
+                                           uint32_t * __restrict__ seq_ctr,
+                                           int32_t * __restrict__ out_cand, float * __restrict__ out_unary,
+                                           int spin_limit, int * err, int n_buf) {
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5, lane = tid & 31;
+    __shared__ uint32_t seq_sh, exp_sh;
+    __shared__ int timeout_sh;
+    __shared__ uint32_t wh[7];
+    __shared__ uint64_t peer_sh[112];
+
+    if (tid == 0) {
+        const uint32_t seq = atomicAdd(seq_ctr, 1u) + 1u;
+        seq_sh = seq;
+        const int slot = (int) (seq % (uint32_t) n_buf);
+        int spins = 0;
+        timeout_sh = 0;
+        uint64_t got = 0;
+        for (;;) {
+            got = __hip_atomic_load(&my_flags[slot], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+            if ((uint32_t) got == seq) break;
+            if (++spins >= spin_limit) { timeout_sh = 1; atomicExch(err, 1); break; }
+            __builtin_amdgcn_s_sleep(1);
+        }
+        exp_sh = (uint32_t) (got >> 32);
+    }
+    __syncthreads();
+    if (timeout_sh) return;
+
+    const int slot = (int) (seq_sh % (uint32_t) n_buf);
+    const uint64_t * src = my_buf + (int64_t) slot * 112;
+    for (int tries = 0;; ++tries) {
+        uint32_t rh = 0u;
+        if (tid < 112) {
+            const uint64_t pk = __hip_atomic_load(&src[tid], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+            peer_sh[tid] = pk;
+            rh = p2p_mix((uint32_t) pk, (uint32_t) (2 * tid))
+               + p2p_mix((uint32_t) (pk >> 32), (uint32_t) (2 * tid + 1));
+        }
+        rh = p2p_wave_sum(rh);
+        if (lane == 0) wh[wid] = rh;
+        __syncthreads();
+        const uint32_t tot = wh[0] + wh[1] + wh[2] + wh[3];
+        if (tot == exp_sh) break;
+        if (tries >= spin_limit) {
+            if (tid == 0) atomicExch(err, 1);
+            return;
+        }
+        __builtin_amdgcn_s_sleep(1);
+    }
+
+    const int l = wid;
+    float bv;
+    int bi;
+    if (lane < 16) {
+        bv = own_unary[l * 16 + lane];
+        bi = own_cand[l * 16 + lane];
+    } else {
+        const uint64_t pk = peer_sh[l * 16 + (lane - 16)];
+        bi = (int32_t) (uint32_t) pk;
+        bv = __uint_as_float((uint32_t) (pk >> 32));
+    }
+    for (int round = 0; round < 16; round++) {
+        float cv = bv;
+        int ci = bi;
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor(cv, o, 32);
+            const int oi = __shfl_xor(ci, o, 32);
+            if (ov > cv || (ov == cv && oi < ci)) { cv = ov; ci = oi; }
+        }
+        if (bi == ci && bv == cv) { bv = -1e30f; bi = 0x7fffffff; }
+        if (lane == 0) {
+            out_cand[l * 16 + round] = ci;
+            out_unary[l * 16 + round] = cv;
+        }
+    }
+}
+
 __global__ void k_fitq_argmax_part(const float * __restrict__ logits, int64_t n, int64_t stride,
                                    float * __restrict__ part_v, int32_t * __restrict__ part_i) {
     const int chunk = blockIdx.x, b = blockIdx.y, t = threadIdx.x;
@@ -7573,12 +7991,13 @@ void fk_df2_qkv_packed(hipStream_t s,
                        const uint32_t * k_st, const void * k_sr, float k_unit,
                        const int8_t * k_xq, const float * k_xd, const float * k_xtot, float * k_out, int kv_rows,
                        const uint32_t * v_st, const void * v_sr, float v_unit,
-                       const int8_t * v_xq, const float * v_xd, const float * v_xtot, float * v_out, int xs) {
+                       const int8_t * v_xq, const float * v_xd, const float * v_xtot, float * v_out, int xs,
+                       int row_base) {
     const uint32_t total_tiles = (uint32_t) ((q_rows + 2 * kv_rows) / 16);
     hipLaunchKernelGGL(k_df2_qkv_packed, dim3(1, total_tiles), dim3(256), 0, s,
                        q_st, (const _Float16 *) q_sr, q_unit, q_xq, q_xd, q_xtot, q_out, q_rows,
                        k_st, (const _Float16 *) k_sr, k_unit, k_xq, k_xd, k_xtot, k_out, kv_rows,
-                       v_st, (const _Float16 *) v_sr, v_unit, v_xq, v_xd, v_xtot, v_out, xs);
+                       v_st, (const _Float16 *) v_sr, v_unit, v_xq, v_xd, v_xtot, v_out, xs, row_base);
 }
 
 void fk_df2_gu_packed(hipStream_t s,
@@ -7586,11 +8005,12 @@ void fk_df2_gu_packed(hipStream_t s,
                       const int8_t * g_xq, const float * g_xd, const float * g_xtot, float * g_out,
                       const uint32_t * u_st, const void * u_sr, float u_unit,
                       const int8_t * u_xq, const float * u_xd, const float * u_xtot, float * u_out,
-                      int ff_local, int xs) {
+                      int ff_local, int xs, int row_base) {
     const uint32_t total_tiles = (uint32_t) ((2 * ff_local) / 16);
     hipLaunchKernelGGL(k_df2_gu_packed, dim3(1, total_tiles), dim3(256), 0, s,
                        g_st, (const _Float16 *) g_sr, g_unit, g_xq, g_xd, g_xtot, g_out,
-                       u_st, (const _Float16 *) u_sr, u_unit, u_xq, u_xd, u_xtot, u_out, ff_local, xs);
+                       u_st, (const _Float16 *) u_sr, u_unit, u_xq, u_xd, u_xtot, u_out, ff_local, xs,
+                       row_base);
 }
 
 void fk_df2_swiglu_quant(hipStream_t s, const float * mg, const float * mu, const uint32_t * down_sign_in,
@@ -7678,6 +8098,91 @@ void fk_df2_selector_score(hipStream_t s, const uint16_t * pred_cb, const uint16
 
 void fk_df2_walk(hipStream_t s, const float * scores, const int32_t * cand, int32_t * draft_ids) {
     hipLaunchKernelGGL(k_df2_walk, dim3(1), dim3(32), 0, s, scores, cand, draft_ids);
+}
+
+// Row-batched DFlash2 draft-pass wrappers: every kernel takes the draft rows as
+// grid.x = n_slots * 8 (embed/conv heads) or n_slots * 7 (selector/final head).
+
+void fk_df2_embed_block_rows(hipStream_t s, const uint8_t * u8_w, const void * scale,
+                             const int32_t * meta, int mask_id, float * out, int rows) {
+    hipLaunchKernelGGL(k_df2_embed_block_rows, dim3(16, (uint32_t) rows), dim3(128), 0, s,
+                       u8_w, (const _Float16 *) scale, meta, mask_id, out);
+}
+
+void fk_df2_conv_quant_3_rows(hipStream_t s, const float * x, const float * cf, const uint16_t * base_w,
+                              const uint32_t * s0, int8_t * xq0, float * xd0, float * xtot0,
+                              const uint32_t * s1, int8_t * xq1, float * xd1, float * xtot1,
+                              const uint32_t * s2, int8_t * xq2, float * xd2, float * xtot2,
+                              int rows, int xs) {
+    hipLaunchKernelGGL((k_df2_conv_quant_rows<3>), dim3((uint32_t) rows), dim3(512), 0, s,
+                       x, cf, base_w, s0, xq0, xd0, xtot0, s1, xq1, xd1, xtot1, s2, xq2, xd2, xtot2, xs);
+}
+
+void fk_df2_conv_quant_2_rows(hipStream_t s, const float * x, const float * cf, const uint16_t * base_w,
+                              const uint32_t * s0, int8_t * xq0, float * xd0, float * xtot0,
+                              const uint32_t * s1, int8_t * xq1, float * xd1, float * xtot1,
+                              const uint32_t * s2, int8_t * xq2, float * xd2, float * xtot2,
+                              int rows, int xs) {
+    hipLaunchKernelGGL((k_df2_conv_quant_rows<2>), dim3((uint32_t) rows), dim3(512), 0, s,
+                       x, cf, base_w, s0, xq0, xd0, xtot0, s1, xq1, xd1, xtot1, s2, xq2, xd2, xtot2, xs);
+}
+
+void fk_df2_conv_rows(hipStream_t s, const float * x, const float * cf, const uint16_t * base,
+                      int side, int rows, float * out, int acc) {
+    hipLaunchKernelGGL(k_df2_conv_rows, dim3((uint32_t) rows, 8), dim3(256), 0, s,
+                       x, cf, base, side, rows, out, acc);
+}
+
+void fk_df2_qk_hnr_rows(hipStream_t s, float * q, float * k, const uint16_t * q_gain, const uint16_t * k_gain,
+                        int hq, int hkv, int rows, const int32_t * pos0_ptr, float eps) {
+    hipLaunchKernelGGL(k_df2_qk_hnr_rows, dim3((uint32_t) rows, (uint32_t) (hq + hkv)), dim3(64), 0, s,
+                       q, k, q_gain, k_gain, hq, hkv, rows, pos0_ptr, eps);
+}
+
+void fk_df2_attn_quant_rows(hipStream_t s, const float * q, const void * kr, const void * vr,
+                            const float * bk, const float * bv, const uint32_t * o_sign_in,
+                            int8_t * xq, float * xd, float * xtot, int hq_local, int hkv_local,
+                            int rows, int xs, const int32_t * pos0_ptr, int slot_stride) {
+    hipLaunchKernelGGL(k_df2_attn_quant_rows, dim3((uint32_t) rows), dim3((uint32_t) (hq_local * 32)), 0, s,
+                       q, (const _Float16 *) kr, (const _Float16 *) vr, bk, bv, o_sign_in, xq, xd, xtot,
+                       hq_local, hkv_local, xs, pos0_ptr, slot_stride);
+}
+
+void fk_df2_swiglu_quant_rows(hipStream_t s, const float * mg, const float * mu, const uint32_t * down_sign_in,
+                              int8_t * xq, float * xd, float * xtot, int ff_local, int rows, int xs) {
+    hipLaunchKernelGGL(k_df2_swiglu_quant_rows, dim3((uint32_t) rows), dim3(512), 0, s,
+                       mg, mu, down_sign_in, xq, xd, xtot, ff_local, xs);
+}
+
+void fk_df2_rms_rows_gather(hipStream_t s, const float * x, const uint16_t * gain, float * out,
+                            int D, int rows, int block_rows, float eps) {
+    hipLaunchKernelGGL(k_df2_rms_rows_gather, dim3((uint32_t) rows), dim3(256), 0, s,
+                       x, gain, out, D, rows, block_rows, eps);
+}
+
+void fk_df2_selector_score_rows(hipStream_t s, const uint16_t * pred_cb, const uint16_t * succ_cb,
+                                const int32_t * cand, const float * unary, const float * hidden,
+                                const int32_t * meta, float * scores, int n_slots) {
+    hipLaunchKernelGGL(k_df2_selector_score_rows, dim3((uint32_t) (n_slots * 7), 16), dim3(32), 0, s,
+                       pred_cb, succ_cb, cand, unary, hidden, meta, scores, n_slots);
+}
+
+void fk_df2_walk_rows(hipStream_t s, const float * scores, const int32_t * cand, int32_t * draft_ids,
+                      int n_slots) {
+    hipLaunchKernelGGL(k_df2_walk_rows, dim3((uint32_t) n_slots), dim3(32), 0, s, scores, cand, draft_ids, n_slots);
+}
+
+void fk_df2_top16_p2p_send_rows(hipStream_t s, const int32_t * cand, const float * unary,
+                                uint64_t * peer_buf, uint64_t * peer_flags, uint32_t * seq_ctr, int n_buf) {
+    hipLaunchKernelGGL(k_df2_top16_p2p_send_rows, dim3(1), dim3(128), 0, s,
+                       cand, unary, peer_buf, peer_flags, seq_ctr, n_buf);
+}
+
+void fk_df2_top16_p2p_merge_rows(hipStream_t s, const int32_t * own_cand, const float * own_unary,
+                                 const uint64_t * my_buf, const uint64_t * my_flags, uint32_t * seq_ctr,
+                                 int32_t * out_cand, float * out_unary, int spin_limit, int * err, int n_buf) {
+    hipLaunchKernelGGL(k_df2_top16_p2p_merge_rows, dim3(1), dim3(224), 0, s,
+                       own_cand, own_unary, my_buf, my_flags, seq_ctr, out_cand, out_unary, spin_limit, err, n_buf);
 }
 
 void fk_qsa_prep(hipStream_t s, const float * qg_in, const float * k_in, const float * v_in,

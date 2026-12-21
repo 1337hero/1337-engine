@@ -1376,3 +1376,144 @@ fn qwen38_27b_multi_slot_verify_parity() {
 	let reference = greedy_reference(&dir, &prompts, steps, CTX);
 	multi_slot_verify_drive(&dir, &prompts, &reference, steps, CTX);
 }
+
+#[test]
+#[ignore = "requires 2x ROCm GPUs and the Qwen4-35B-A3B-FITQ target and DFlash2 drafter on disk"]
+fn qwen4_35b_multi_slot_dflash_parity() {
+	use crate::sched::{SampleTopK, ServeBackend, StepMode};
+	// Eight-slot batched drafting: per-slot context rings, batched draft kernels and the
+	// per-slot top-16 seam must give slot-isolated drafts (permutation-exact at the same batch
+	// shape) that agree with the single-slot drafter up to cross-shape numeric ties, and the
+	// 64-row verify forward must score each slot's block against the single-slot target.
+	let dir = std::path::PathBuf::from(
+		std::env::var("QWEN4_MODEL_DIR")
+			.unwrap_or_else(|_| "/home/mikekey/models/fitq/qwen/Qwen4-35B-A3B-FITQ".into()),
+	);
+	let drafter_dir = std::path::PathBuf::from(
+		std::env::var("DFLASH_DIR")
+			.unwrap_or_else(|_| "/home/mikekey/models/fitq/qwen/Qwen4-35B-A3B-DFlash2-FITQ-t6".into()),
+	);
+	let tok = Tokenizer::from_model_dir(&dir).expect("tokenizer");
+	let tmpl = ChatTemplate::from_model_dir(&dir).expect("chat template");
+	let mut kw = serde_json::Map::new();
+	kw.insert("enable_thinking".into(), serde_json::Value::Bool(false));
+	let prompt = |text: &str| {
+		let msgs = serde_json::json!([{"role": "user", "content": text}]);
+		tmpl.encode(&tok, &msgs, None, &kw).expect("encode")
+	};
+	let prompts: Vec<Vec<u32>> = (0..8usize)
+		.map(|i| {
+			if i % 2 == 0 {
+				prompt(&format!("What is the capital of France? Answer in one word. ({i})"))
+			} else {
+				prompt(&format!("Name {i} prime numbers under twenty, separated by commas."))
+			}
+		})
+		.collect();
+	let n_slots = prompts.len();
+	let n = 7;
+
+	// Single-slot reference: each prompt alone, drafts and next token from slot 0.
+	let (anchors, next_tokens, ref_drafts) = {
+		let mut eng = QwenEngine::load(&dir, 4096, 2, PlePlacement::Vram).expect("load reference");
+		eng.load_drafter(&drafter_dir).expect("load drafter");
+		let mut anchors = Vec::new();
+		let mut nexts = Vec::new();
+		let mut drafts = Vec::new();
+		for p in &prompts {
+			eng.reset();
+			let anchor = eng.prefill(p).expect("reference prefill");
+			let d = eng.draft_tokens(anchor, n);
+			assert_eq!(d.len(), n);
+			let next = eng.forward_chunk(&[anchor], false, None).expect("reference decode").0[0];
+			anchors.push(anchor);
+			nexts.push(next);
+			drafts.push(d);
+		}
+		(anchors, nexts, drafts)
+	};
+
+	let mut eng =
+		QwenEngine::load_with_slots(&dir, 4096, 2, PlePlacement::Vram, n_slots).expect("load 8-slot");
+	eng.load_drafter(&drafter_dir).expect("load drafter");
+	let prefill_all = |eng: &mut QwenEngine, ps: &[Vec<u32>]| -> Vec<u32> {
+		let mut got = Vec::new();
+		for (slot, p) in ps.iter().enumerate() {
+			ServeBackend::reset(eng, slot);
+			ServeBackend::prefill_len(eng, p.len());
+			let out =
+				eng.step(&[(slot, p.as_slice(), StepMode::PrefillLast(SampleTopK::None))]).expect("prefill");
+			got.push(out[0].token);
+		}
+		got
+	};
+	let got_anchors = prefill_all(&mut eng, &prompts);
+	assert_eq!(got_anchors, anchors, "prefill tokens must match the single-slot reference");
+	let pos_rows: Vec<(usize, u32)> = got_anchors.iter().enumerate().map(|(s, &a)| (s, a)).collect();
+	let got = eng.draft_tokens_slots(&pos_rows, n);
+	assert_eq!(got.len(), n_slots, "one draft list per requested slot");
+	let got2 = eng.draft_tokens_slots(&pos_rows, n);
+	assert_eq!(got2, got, "second batched pass must be deterministic");
+
+	// Per-slot agreement with the single-slot drafter for the distinct prompts.
+	let per_slot: Vec<usize> =
+		(0..n_slots).map(|s| got[s].iter().zip(&ref_drafts[s]).filter(|(a, b)| a == b).count()).collect();
+	eprintln!("per-slot agreement vs single-slot drafter: {per_slot:?}");
+
+	// Same prompt on every slot at the same 8-slot shape: every slot must draft identically
+	// (per-slot rings, meta and top-16 seam are isolated and position-parallel).
+	let same: Vec<Vec<u32>> = (0..n_slots).map(|_| prompts[0].clone()).collect();
+	let anchors_same = prefill_all(&mut eng, &same);
+	let pos_same: Vec<(usize, u32)> = anchors_same.iter().enumerate().map(|(s, &a)| (s, a)).collect();
+	let got_same = eng.draft_tokens_slots(&pos_same, n);
+	for slot in 0..n_slots {
+		assert_eq!(
+			got_same[slot], got_same[0],
+			"slot {slot} drafted {:?} while slot 0 drafted {:?} for the same prompt",
+			got_same[slot], got_same[0]
+		);
+	}
+	eprintln!(
+		"same-prompt drafts across 8 slots: {:?} (single-slot ref {:?})",
+		got_same[0], ref_drafts[0]
+	);
+	assert_eq!(
+		got_same[0], ref_drafts[0],
+		"same-prompt batched drafts must match the single-slot drafter"
+	);
+
+	// Fresh prefills and a 64-row verify over all 8 slots: row 0 of each block scores the anchor
+	// against the single-slot target's greedy next token, and report draft acceptance.
+	let got_anchors = prefill_all(&mut eng, &prompts);
+	let pos_rows: Vec<(usize, u32)> = got_anchors.iter().enumerate().map(|(s, &a)| (s, a)).collect();
+	let got = eng.draft_tokens_slots(&pos_rows, n);
+	let blocks: Vec<Vec<u32>> = (0..n_slots)
+		.map(|s| std::iter::once(got_anchors[s]).chain(got[s].iter().copied()).collect())
+		.collect();
+	let groups: Vec<(usize, &[u32], StepMode)> = blocks
+		.iter()
+		.enumerate()
+		.map(|(s, b)| (s, b.as_slice(), StepMode::VerifyAll(SampleTopK::None)))
+		.collect();
+	let out = eng.step(&groups).expect("batched verify");
+	assert_eq!(out.len(), n_slots * 8);
+	let total = n_slots * n;
+	let mut accepted = 0usize;
+	for slot in 0..n_slots {
+		let rows = &out[slot * 8..(slot + 1) * 8];
+		assert_eq!(
+			rows[0].token, next_tokens[slot],
+			"slot {slot} verify row 0 diverged from the single-slot target"
+		);
+		for j in 0..n {
+			if rows[j].token == got[slot][j] {
+				accepted += 1;
+			}
+		}
+		ServeBackend::accept(&mut eng, slot, 1);
+	}
+	eprintln!(
+		"35B multi-slot DFlash2 parity ok: {n_slots} slots x {n} drafts, {accepted}/{total} drafted rows accepted by the target"
+	);
+	assert!(accepted > 0, "no drafted token survived the target verify");
+}
