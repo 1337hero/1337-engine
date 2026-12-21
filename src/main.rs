@@ -13,6 +13,9 @@ mod sched;
 mod server;
 mod tokenizer;
 
+#[cfg(test)]
+mod testsupport;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;

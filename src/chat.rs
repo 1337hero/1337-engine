@@ -981,11 +981,14 @@ mod tests {
 
 	#[test]
 	fn qwen4_tiktoken_and_chat_match_python_oracle() {
-		let model_dir = std::path::Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
+		let Some(model_dir) = crate::testsupport::fixture_dir("QWEN4_MODEL_DIR") else {
+			eprintln!("skipping: set $QWEN4_MODEL_DIR to the Qwen4-35B-A3B-FITQ directory");
+			return;
+		};
 		if !model_dir.join("tiktoken.model").exists() {
 			return;
 		}
-		let tok = Tokenizer::from_qwen4_dir(model_dir).expect("load qwen4 tiktoken");
+		let tok = Tokenizer::from_qwen4_dir(&model_dir).expect("load qwen4 tiktoken");
 		assert_eq!(tok.vocab_size(), 248_320);
 		assert_eq!(tok.eos, 248_046);
 		assert_eq!(tok.bos, 248_044);
@@ -1003,7 +1006,7 @@ mod tests {
 		let im_end_count = inj_ids.iter().filter(|&&id| id == 248_046).count();
 		assert_eq!(im_end_count, 2, "only system and user closing <|im_end|> should be special");
 
-		let golden_path = std::path::Path::new("/tmp/qwen4_tok_golden.json");
+		let golden_path = crate::testsupport::qwen4_tok_golden_path();
 		if let Ok(raw) = std::fs::read_to_string(golden_path) {
 			let golden: Value = serde_json::from_str(&raw).unwrap();
 			for case in golden["plain"].as_array().unwrap() {
@@ -1031,7 +1034,7 @@ mod tests {
 	}
 
 	fn qwen38_model_dir() -> std::path::PathBuf {
-		std::path::Path::new("/home/mikekey/models/hf/Signal-3.8-27B").to_path_buf()
+		crate::testsupport::require_fixture("QWEN38_HF_DIR", "the HF Signal-3.8-27B directory")
 	}
 
 	#[test]
@@ -1343,12 +1346,13 @@ mod tests {
 	}
 
 	#[test]
-	#[ignore = "requires local Signal-3.8-27B weights and /tmp/qwen38_tok_golden.json"]
+	#[ignore = "requires the HF Signal-3.8-27B directory ($QWEN38_HF_DIR) and the golden file ($QWEN38_TOK_GOLDEN, default /tmp/qwen38_tok_golden.json)"]
 	fn qwen38_chat_matches_python_oracle() {
 		let dir = qwen38_model_dir();
-		assert!(dir.join("tokenizer.json").exists(), "missing local Signal-3.8-27B tokenizer.json");
-		let raw = std::fs::read_to_string("/tmp/qwen38_tok_golden.json")
-			.expect("missing /tmp/qwen38_tok_golden.json");
+		assert!(dir.join("tokenizer.json").exists(), "missing tokenizer.json in $QWEN38_HF_DIR");
+		let golden_path = crate::testsupport::qwen38_tok_golden_path();
+		let raw = std::fs::read_to_string(&golden_path)
+			.expect("golden file missing; set $QWEN38_TOK_GOLDEN (default /tmp/qwen38_tok_golden.json) and rerun with --ignored");
 		let tok = Tokenizer::from_model_dir(&dir).unwrap();
 		let tmpl = ChatTemplate::from_model_dir(&dir).unwrap();
 		assert_eq!(tmpl.protocol(), ChatProtocol::Qwen38);
@@ -1383,9 +1387,10 @@ mod tests {
 		let tmpl = ChatTemplate::from_model_dir(&qwen38).unwrap();
 		assert_eq!(tmpl.protocol(), ChatProtocol::Qwen38);
 
-		let qwen4 = std::path::Path::new("/home/mikekey/models/fitq-qwen4/Qwen4-35B-A3B-FITQ");
+		let qwen4 =
+			crate::testsupport::require_fixture("QWEN4_MODEL_DIR", "the Qwen4-35B-A3B-FITQ directory");
 		assert!(qwen4.join("config.json").exists());
-		let tmpl = ChatTemplate::from_model_dir(qwen4).unwrap();
+		let tmpl = ChatTemplate::from_model_dir(&qwen4).unwrap();
 		assert_eq!(tmpl.protocol(), ChatProtocol::Qwen4);
 
 		let bogus = std::env::temp_dir().join("leet-no-model-here");
