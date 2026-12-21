@@ -121,7 +121,7 @@ Increase accepted tokens per target pass and support checkpoints without externa
 Make `1337-engine` a production backend behind `llama-swap` for multi-turn coding harnesses.
 
 - Add a 16-token paged KV cache (FP16 and FP8/i8) for `n_slots = 2..8` continuous batching and shared prefix blocks. The cache lives on GPU with the KV weights (RDNA4's 32 GB per card leaves ~27 GiB headroom for cache at `ctx 65536`); host-RAM paging is not planned.
-- Snapshot `(GDN state, conv1d window, PLE n-gram tail)` into a bounded LRU pool at chunk and turn boundaries so branching agent turns reuse prefixes without re-prefilling from token 0.
+- Snapshot `(GDN state, conv1d window, PLE n-gram tail)` into a bounded LRU pool at chunk and turn boundaries so branching agent turns reuse prefixes without re-prefilling from token 0. **Turn boundaries landed** (2026-12-21): 4-entry LRU pool, KV pages pinned by reference rather than copied (35B TP=2 `--ctx 65536`: `4 x 123.7 MiB = 494.9 MiB`), restore bit-identical to the un-restored run for tokens, row logits, `idx_kc` and drafter output, served follow-up turn reused 2039 of 2066 prompt tokens. Chunk-boundary snapshots are still open, as is the FP8/i8 KV half of the bullet above; each restored slot is charged its whole prefix against `--ctx`, so several branches off one snapshot over-count the shared pages.
 - Define the 1–4 user long-context path: with a 65536-token ceiling and no external store, document the eviction or compression behavior a 4-user agent session will actually run.
 
 ## Stage 5: operational signal (post-gate)

@@ -1,6 +1,7 @@
 //! Qwen-family FITQ GPU inference engine: load, state, and shared helpers.
 
 use std::collections::HashMap;
+use std::mem::size_of;
 use std::path::Path;
 use std::ptr;
 use std::time::Instant;
@@ -8,7 +9,7 @@ use std::time::Instant;
 use crate::fitq::Fitq;
 use crate::hip::{self, CapturedGraph, DevBuf, Event, FinegrainedBuf, Stream};
 use crate::qwen::PleHasher;
-use crate::qwen::dflash::{DF2_WINDOW, DF2_XS, DFlash2Drafter};
+use crate::qwen::dflash::{DF2_LAYERS, DF2_WINDOW, DF2_XS, DFlash2Drafter, drafter_kv_rows};
 use crate::qwen::forward::{GraphKey, HeadMode};
 use crate::qwen::geom::{
 	AttnKind, FfnKind, IDX_SEL_STRIDE, MoeShardMode, PlePlacement, QwenGeom, ResidualKind, ShardPlan,
@@ -53,6 +54,10 @@ pub(super) struct VerifySlot {
 /// A single slot maps page `i` to `i`, so its KV layout is the flat position-indexed buffer the
 /// QSA indexer kernels address directly. With several slots, pages are handed out from the pool
 /// and attention kernels translate through the per-slot page table.
+///
+/// Every page carries a hold count: one per slot whose page list contains it, plus one per
+/// snapshot pinning it. A page returns to `free` only when its last hold is released, so a
+/// snapshot keeps its KV prefix without copying those pages.
 pub(super) struct KvPool {
 	pub(super) pages_per_slot: usize,
 	pages_total: usize,
@@ -60,6 +65,10 @@ pub(super) struct KvPool {
 	pub(super) slot_pages: Vec<Vec<i32>>,
 	/// Pages already uploaded to the device page tables, per slot.
 	uploaded: Vec<usize>,
+	/// Holds on each page: slot ownership plus snapshot pins.
+	holds: Vec<u32>,
+	/// Snapshot pins on each page, a subset of `holds`.
+	pins: Vec<u32>,
 }
 
 impl KvPool {
@@ -69,12 +78,22 @@ impl KvPool {
 		let pages_total = max_ctx.div_ceil(KV_PAGE_TOKENS) + n_slots;
 		let mut slot_pages = vec![Vec::new(); n_slots];
 		let mut free: Vec<i32> = Vec::new();
+		let mut holds = vec![0u32; pages_total];
 		if n_slots == 1 {
 			slot_pages[0] = (0..pages_total as i32).collect();
+			holds.fill(1);
 		} else {
 			free = (0..pages_total as i32).rev().collect();
 		}
-		Self { pages_per_slot, pages_total, free, slot_pages, uploaded: vec![0; n_slots] }
+		Self {
+			pages_per_slot,
+			pages_total,
+			free,
+			slot_pages,
+			uploaded: vec![0; n_slots],
+			holds,
+			pins: vec![0; pages_total],
+		}
 	}
 
 	/// Make `slot` hold pages covering positions `0..end` (exclusive). Returns the page range added
@@ -89,19 +108,20 @@ impl KvPool {
 				self.pages_per_slot * KV_PAGE_TOKENS
 			));
 		}
-		let pages = &mut self.slot_pages[slot];
-		while pages.len() < need {
+		while self.slot_pages[slot].len() < need {
 			let Some(p) = self.free.pop() else {
 				return Err(format!("KV cache pool exhausted ({} pages)", self.pages_total));
 			};
-			pages.push(p);
+			self.holds[p as usize] = 1;
+			self.slot_pages[slot].push(p);
 		}
 		let uploaded = &mut self.uploaded[slot];
-		if *uploaded == pages.len() {
+		let pages_len = self.slot_pages[slot].len();
+		if *uploaded == pages_len {
 			return Ok(None);
 		}
-		let range = (*uploaded, pages.len());
-		*uploaded = pages.len();
+		let range = (*uploaded, pages_len);
+		*uploaded = pages_len;
 		Ok(Some(range))
 	}
 
@@ -109,8 +129,245 @@ impl KvPool {
 		if self.slot_pages.len() == 1 {
 			return;
 		}
-		self.free.extend(std::mem::take(&mut self.slot_pages[slot]));
+		for p in std::mem::take(&mut self.slot_pages[slot]) {
+			self.release(p);
+		}
 		self.uploaded[slot] = 0;
+	}
+
+	/// Add one hold on page `p`.
+	fn hold(&mut self, p: i32) {
+		self.holds[p as usize] += 1;
+	}
+
+	/// Release one hold on page `p`; the last release returns it to the free list.
+	fn release(&mut self, p: i32) {
+		let idx = p as usize;
+		let h = &mut self.holds[idx];
+		*h = h.checked_sub(1).expect("KV page released with no hold");
+		if *h == 0 {
+			self.free.push(p);
+		}
+	}
+
+	/// Pin `slot`'s first `n` pages and return them as a snapshot's page list.
+	fn pin_pages(&mut self, slot: usize, n: usize) -> Vec<i32> {
+		assert!(self.slot_pages.len() > 1, "single-slot engines keep an identity page map");
+		let pages = self.slot_pages[slot][..n].to_vec();
+		for &p in &pages {
+			let idx = p as usize;
+			self.pins[idx] += 1;
+			self.holds[idx] += 1;
+		}
+		pages
+	}
+
+	/// Drop the pins a snapshot held; pinned-only pages return to `free`.
+	fn unpin(&mut self, pages: &[i32]) {
+		for &p in pages {
+			let idx = p as usize;
+			self.pins[idx] = self.pins[idx].checked_sub(1).expect("KV page unpinned with no pin");
+			self.release(p);
+		}
+	}
+
+	/// Pages snapshots pin that no slot's page list also holds, so only the snapshot keeps
+	/// them out of the free list. A page shared with a live slot is already covered by that
+	/// slot's cached tokens and must not be charged to the scheduler a second time.
+	fn pinned_only_pages(&self) -> usize {
+		self.pins.iter().zip(&self.holds).filter(|&(&pin, &hold)| pin > 0 && hold == pin).count()
+	}
+
+	/// Pages of one snapshot that unpinning it would return to the free list: no slot holds them
+	/// and no other snapshot pins them.
+	fn pages_freed_by_one_unpin(&self, pages: &[i32]) -> usize {
+		pages
+			.iter()
+			.filter(|&&p| {
+				let idx = p as usize;
+				self.pins[idx] == 1 && self.holds[idx] == 1
+			})
+			.count()
+	}
+
+	/// Take one page from the pool for a snapshot's stored tail page.
+	fn take_page(&mut self) -> Option<i32> {
+		let p = self.free.pop()?;
+		self.holds[p as usize] = 1;
+		Some(p)
+	}
+
+	/// Give `slot` the snapshot's pinned pages plus `fresh`, releasing whatever it held before.
+	fn restore_slot(&mut self, slot: usize, pages: &[i32], fresh: Option<i32>) {
+		assert!(self.slot_pages.len() > 1, "single-slot engines keep an identity page map");
+		for p in std::mem::take(&mut self.slot_pages[slot]) {
+			self.release(p);
+		}
+		for &p in pages {
+			self.hold(p);
+		}
+		let mut list = pages.to_vec();
+		if let Some(p) = fresh {
+			list.push(p);
+		}
+		// The caller rewrites the whole page-table row, so every entry is uploaded at once.
+		self.uploaded[slot] = list.len();
+		self.slot_pages[slot] = list;
+	}
+}
+
+/// Snapshot pool entries the engine keeps. Each entry holds one slot's full flat decode state,
+/// so the pool costs [`SNAPSHOT_SLOTS`] x one slot's state on every rank.
+const SNAPSHOT_SLOTS: usize = 4;
+
+/// Where one slot's snapshot bookkeeping lives in [`SnapshotPool`].
+struct SnapshotEntry {
+	/// Tokens whose effects the snapshot restores.
+	pos: usize,
+	/// `idx_kc` groups copied per QSA layer (`ceil(pos / idx_group)`, capped at the layer's count).
+	idx_groups: usize,
+	/// KV pages the snapshot pins: the whole pages covering `0..pos`.
+	pages: Vec<i32>,
+	/// PLE n-gram history at snapshot time.
+	ple_history: Option<(i64, i64)>,
+	/// Whether the drafter context rings were copied.
+	drafter: bool,
+}
+
+/// One rank's copy regions, `SNAPSHOT_SLOTS` entries each: the flat per-slot state a snapshot
+/// holds plus the KV rows of the partial tail page.
+struct SnapRank {
+	conv: DevBuf<f32>,
+	gdn: DevBuf<u16>,
+	idx_tail: DevBuf<f32>,
+	idx_kc: DevBuf<u16>,
+	ple_conv: DevBuf<f32>,
+	drafter: DevBuf<u16>,
+	/// Per snapshot and full-attention layer, the K and V rows of the 16-token page that holds
+	/// the last partial group of positions before `pos`.
+	kv_tail: DevBuf<u16>,
+}
+
+impl SnapRank {
+	fn bytes(&self) -> usize {
+		(self.conv.len() + self.ple_conv.len()) * size_of::<f32>()
+			+ (self.gdn.len() + self.idx_kc.len() + self.drafter.len() + self.kv_tail.len())
+				* size_of::<u16>()
+			+ self.idx_tail.len() * size_of::<f32>()
+	}
+}
+
+/// Bounded pool of per-slot decode-state snapshots.
+///
+/// A snapshot copies the slot's flat recurrent state (GDN conv ring and state, QSA indexer tail
+/// and committed key groups, PLE conv ring, drafter context rings) device-to-device, and pins
+/// the KV pages that hold its prefix instead of copying them. Pinned pages cover whole 16-token
+/// pages only and are never written while pinned: a restoring slot's next row lands in the page
+/// after them, or in the fresh page it gets for the partial tail page the snapshot stores
+/// separately. That lets several slots branch from one snapshot's prefix concurrently.
+///
+/// Regions are fixed size — one slot's worst case at `max_ctx` state — so every snapshot
+/// reserves the same number of bytes and the pool's byte budget divides exactly into
+/// `SNAPSHOT_SLOTS` equal snapshots across the ranks, which [`SnapshotPool::new`] asserts at
+/// load.
+pub(super) struct SnapshotPool {
+	/// Device bytes one snapshot reserves across every rank; 0 disables snapshots.
+	bytes_per_snapshot: usize,
+	/// Device bytes the whole pool allocates: `entries.len()` x `bytes_per_snapshot`.
+	budget_bytes: usize,
+	entries: Vec<Option<SnapshotEntry>>,
+	ranks: Vec<SnapRank>,
+}
+
+impl SnapshotPool {
+	fn new(ranks: Vec<SnapRank>, n_snapshots: usize) -> Self {
+		let budget_bytes: usize = ranks.iter().map(SnapRank::bytes).sum();
+		let bytes_per_snapshot = if n_snapshots == 0 {
+			0
+		} else {
+			assert!(
+				budget_bytes.is_multiple_of(n_snapshots),
+				"snapshot pool of {budget_bytes} bytes does not split into {n_snapshots} equal snapshots"
+			);
+			budget_bytes / n_snapshots
+		};
+		Self {
+			bytes_per_snapshot,
+			budget_bytes,
+			entries: (0..n_snapshots).map(|_| None).collect(),
+			ranks,
+		}
+	}
+}
+
+/// Per-model layer counts that size the per-rank state and its snapshot regions.
+///
+/// Every full-attention layer owns KV pages (`qsa_kc`/`qsa_vc`) and contributes a tail page to
+/// a snapshot; only QSA layers own the indexer state (`idx_kc`/`idx_k_tail`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LayerCounts {
+	pub(super) gdn: usize,
+	pub(super) full: usize,
+	pub(super) idx: usize,
+}
+
+impl LayerCounts {
+	pub(super) fn new(geom: &QwenGeom) -> Self {
+		let has_idx = matches!(geom.attn, AttnKind::Qsa { .. });
+		let mut counts = Self { gdn: 0, full: 0, idx: 0 };
+		for l in 0..geom.n_layers {
+			if geom.is_full_attn(l) {
+				counts.full += 1;
+				if has_idx {
+					counts.idx += 1;
+				}
+			} else {
+				counts.gdn += 1;
+			}
+		}
+		counts
+	}
+}
+
+/// Copy regions of one full-attention layer's partial KV page in a snapshot.
+///
+/// A snapshot stores the K and V rows of the 16-token page holding the last partial group of
+/// positions before `pos`, for every full-attention layer. This is sized from the
+/// full-attention layer count, not the QSA layer count: a DenseGqa family such as qwen3_5 has
+/// KV pages on every full-attention layer with no indexer state at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct KvTailPlan {
+	n_layers: usize,
+	page_elems: usize,
+}
+
+impl KvTailPlan {
+	pub(super) fn for_rank(geom: &QwenGeom, hkv_local: usize) -> Self {
+		Self {
+			n_layers: LayerCounts::new(geom).full,
+			page_elems: KV_PAGE_TOKENS * hkv_local * geom.head_dim,
+		}
+	}
+
+	/// Element count the snapshot pool allocates for `n_snapshots` entries.
+	pub(super) fn pool_elems(&self, n_snapshots: usize) -> usize {
+		n_snapshots * self.n_layers * 2 * self.page_elems
+	}
+
+	/// Full-attention layer indices whose tail page a snapshot copies.
+	pub(super) fn layers(&self) -> std::ops::Range<usize> {
+		0..self.n_layers
+	}
+
+	pub(super) fn page_elems(&self) -> usize {
+		self.page_elems
+	}
+
+	/// Snapshot region offsets `(k, v)` for entry `id` and layer `l`.
+	pub(super) fn offsets(&self, id: usize, l: usize) -> (usize, usize) {
+		assert!(l < self.n_layers, "KV tail layer {l} out of range ({} layers)", self.n_layers);
+		let base = (id * self.n_layers + l) * 2 * self.page_elems;
+		(base, base + self.page_elems)
 	}
 }
 /// Per-tile wait counters of the fused HC norm+quant+`w_down` launch are indexed
@@ -173,6 +430,10 @@ pub(super) struct RankState {
 	pub(super) xs: i32,
 	pub(super) n_gdn_layers: usize,
 	pub(super) n_qsa_layers: usize,
+	/// Full-attention layers this rank holds KV pages for (`qsa_kc`/`qsa_vc` length).
+	pub(super) n_full_layers: usize,
+	/// Full-attention KV heads this rank holds; a KV page is `KV_PAGE_TOKENS` rows of them.
+	pub(super) hkv_local: usize,
 	pub(super) gdn_hk_local: usize,
 	pub(super) gdn_hv_local: usize,
 	pub(super) gdn_conv_dim: usize,
@@ -337,6 +598,8 @@ pub struct QwenEngine {
 	/// Tokens whose effects are in each slot's state.
 	pub(super) slot_pos: Vec<usize>,
 	pub(super) kv: KvPool,
+	/// Per-slot decode-state snapshots; empty for a single-slot engine.
+	pub(super) snap: SnapshotPool,
 	pub(super) max_ctx: usize,
 	pub(super) prompt_len: Option<usize>,
 	/// `(slot, row_off, rows, pos0)` of taps captured by the previous forward.
@@ -429,13 +692,16 @@ impl QwenEngine {
 		};
 		let idx_qk_out = (idx_hq + 1) * idx_dim;
 		let max_groups = if has_idx { max_ctx.div_ceil(idx_group) } else { 0 };
+		// A single slot keeps an identity page map, so only multi-slot engines hold snapshots.
+		let n_snapshots = if n_slots > 1 { SNAPSHOT_SLOTS } else { 0 };
+		let snap_drafter_elems = n_snapshots * DF2_LAYERS * 2 * DF2_WINDOW * drafter_kv_rows(tp);
 
+		let layers = LayerCounts::new(&geom);
 		let mut ranks = Vec::with_capacity(tp);
+		let mut snap_ranks = Vec::with_capacity(tp);
 		for (rank, (dev, s, w)) in loaded.into_iter().enumerate() {
 			hip::set_device(dev);
 			let plan = &plans[rank];
-			let mut n_gdn_layers = 0usize;
-			let mut n_qsa_layers = 0usize;
 			let mut qsa_kc = Vec::new();
 			let mut qsa_vc = Vec::new();
 			let mut idx_kc = Vec::new();
@@ -446,15 +712,17 @@ impl QwenEngine {
 					qsa_kc.push(DevBuf::zeroed(kv_pool_tokens * plan.hkv_local * geom.head_dim, s));
 					qsa_vc.push(DevBuf::zeroed(kv_pool_tokens * plan.hkv_local * geom.head_dim, s));
 					if has_idx {
-						n_qsa_layers += 1;
 						idx_kc.push(DevBuf::zeroed(n_slots * max_groups * idx_dim, s));
 						idx_sel.push(DevBuf::new(MAX_BATCH * IDX_SEL_STRIDE));
 						idx_sel_n.push(DevBuf::new(MAX_BATCH));
 					}
-				} else {
-					n_gdn_layers += 1;
 				}
 			}
+			assert_eq!(qsa_kc.len(), layers.full, "every full-attention layer must own a KV buffer");
+			assert_eq!(idx_kc.len(), layers.idx, "every QSA layer must own indexer buffers");
+			let n_gdn_layers = layers.gdn;
+			let n_qsa_layers = layers.idx;
+			let n_full_layers = layers.full;
 			let gdn_conv_dim = plan.gdn_conv_dim(&geom);
 			let gdn_state_elems = plan.gdn_hv_local * geom.gdn_d * geom.gdn_d;
 			let idx_tail_elems = if has_idx { idx_group * idx_dim } else { 0 };
@@ -467,6 +735,20 @@ impl QwenEngine {
 			let verify_gdn_db = DevBuf::new(n_gdn_layers * MAX_VERIFY_ROWS * 2 * plan.gdn_hv_local);
 			let idx_k_tail = DevBuf::zeroed(n_qsa_layers * n_slots * idx_tail_elems, s);
 			let verify_idx_tail_steps = DevBuf::new(n_qsa_layers * MAX_VERIFY_ROWS * idx_tail_elems);
+			// Snapshot regions sized for one slot's worst case at `max_ctx`, next to the state
+			// they copy: KV pages are pinned by reference, only the flat buffers appear here.
+			let kv_tail_plan = KvTailPlan::for_rank(&geom, plan.hkv_local);
+			if n_snapshots > 0 {
+				snap_ranks.push(SnapRank {
+					conv: DevBuf::zeroed(n_snapshots * n_gdn_layers * (geom.gdn_conv_k - 1) * gdn_conv_dim, s),
+					gdn: DevBuf::zeroed(n_snapshots * n_gdn_layers * gdn_state_elems, s),
+					idx_tail: DevBuf::zeroed(n_snapshots * n_qsa_layers * idx_tail_elems, s),
+					idx_kc: DevBuf::zeroed(n_snapshots * n_qsa_layers * max_groups * idx_dim, s),
+					ple_conv: DevBuf::zeroed(n_snapshots * if has_ple { 9 * hc_dim } else { 0 }, s),
+					drafter: DevBuf::zeroed(snap_drafter_elems, s),
+					kv_tail: DevBuf::zeroed(kv_tail_plan.pool_elems(n_snapshots), s),
+				});
+			}
 			let moe_inter_local = if n_experts == 0 {
 				0
 			} else if plan.moe_mode == MoeShardMode::OwnedExperts {
@@ -490,6 +772,8 @@ impl QwenEngine {
 				xs: xs as i32,
 				n_gdn_layers,
 				n_qsa_layers,
+				n_full_layers,
+				hkv_local: plan.hkv_local,
 				gdn_hk_local: plan.gdn_hk_local,
 				gdn_hv_local: plan.gdn_hv_local,
 				gdn_conv_dim,
@@ -695,6 +979,15 @@ impl QwenEngine {
 		}
 		mem_msg.push(')');
 		eprintln!("{mem_msg}");
+		let snap = SnapshotPool::new(snap_ranks, n_snapshots);
+		if snap.budget_bytes > 0 {
+			eprintln!(
+				"snapshots: {n_snapshots} x {:.1} MiB = {:.1} MiB of device state across {tp} ranks \
+				 (KV pages pinned by reference, not copied)",
+				snap.bytes_per_snapshot as f64 / (1u64 << 20) as f64,
+				snap.budget_bytes as f64 / (1u64 << 20) as f64,
+			);
+		}
 
 		Ok(Self {
 			graphs: HashMap::new(),
@@ -709,6 +1002,7 @@ impl QwenEngine {
 			n_slots,
 			slot_pos: vec![0; n_slots],
 			kv,
+			snap,
 			max_ctx,
 			prompt_len: None,
 			pending_taps: None,
@@ -736,6 +1030,9 @@ impl QwenEngine {
 		self.drafter.is_some()
 	}
 
+	/// Reset every slot and discard all snapshots; snapshot ids handed out before the reset
+	/// become stale and are ignored by [`QwenEngine::restore_snapshot`] and
+	/// [`QwenEngine::release_snapshot`].
 	pub fn reset(&mut self) {
 		self.sync_all();
 		for r in &self.ranks {
@@ -775,6 +1072,12 @@ impl QwenEngine {
 		self.prompt_len = None;
 		self.sample_cache.clear();
 		self.last_scored_rows = 0;
+		// A full reset discards every snapshot too, releasing the KV pages they pinned.
+		for k in 0..self.snap.entries.len() {
+			if let Some(entry) = self.snap.entries[k].take() {
+				self.kv.unpin(&entry.pages);
+			}
+		}
 		for slot in 0..self.n_slots {
 			self.kv.reset_slot(slot);
 			self.slot_pos[slot] = 0;
@@ -815,6 +1118,299 @@ impl QwenEngine {
 		self.sample_cache.clear();
 		self.last_scored_rows = 0;
 		self.sync_all();
+	}
+
+	/// KV tokens snapshots monopolise: pages they pin that no slot's page list also covers, so
+	/// subtracting them from the scheduler's free KV does not charge a live slot's pages twice.
+	pub fn pinned_kv_tokens(&self) -> usize {
+		self.kv.pinned_only_pages() * KV_PAGE_TOKENS
+	}
+
+	/// KV tokens dropping snapshot `id` would return to the pool right now.
+	pub fn snapshot_free_tokens(&self, id: usize) -> usize {
+		let Some(entry) = self.snap.entries.get(id).and_then(Option::as_ref) else {
+			return 0;
+		};
+		self.kv.pages_freed_by_one_unpin(&entry.pages) * KV_PAGE_TOKENS
+	}
+
+	/// Snapshot `slot`'s decode state into a free pool entry and return the entry id.
+	///
+	/// `pos` is the committed prefix length the scheduler expects the slot to hold; it must match
+	/// `slot_pos[slot]` so the entry records exactly what the engine has committed. The flat
+	/// per-slot state is copied device-to-device. The KV pages covering the whole 16-token pages
+	/// of `pos` are pinned instead, and the rows of the partial tail page are copied into the
+	/// entry: a restoring slot needs its own page to write its next row into while the snapshot
+	/// keeps sharing the full pages with every branch.
+	pub fn snapshot_slot(&mut self, slot: usize, pos: usize) -> Option<usize> {
+		self.flush_pending_taps();
+		assert!(slot < self.n_slots, "slot {slot} out of range for {} slots", self.n_slots);
+		assert_eq!(
+			self.slot_pos[slot], pos,
+			"scheduler and engine disagree on slot {slot}'s committed length"
+		);
+		let full_pages = pos / KV_PAGE_TOKENS;
+		let partial = !pos.is_multiple_of(KV_PAGE_TOKENS);
+		// Entries are indexed per QSA layer for indexer state and per full-attention layer for
+		// the KV tail page. A model whose indexer covered only some full-attention layers would
+		// break that pairing, so refuse rather than copy a mis-sized region. DenseGqa has no
+		// indexer state (`n_qsa_layers == 0`) and copies its KV tail pages per full layer.
+		let has_idx = matches!(self.geom.attn, AttnKind::Qsa { .. });
+		if partial
+			&& self.ranks.iter().any(|r| {
+				r.qsa_kc.len() != r.n_full_layers
+					|| r.qsa_vc.len() != r.n_full_layers
+					|| (has_idx && r.n_qsa_layers != r.n_full_layers)
+			})
+		{
+			return None;
+		}
+		// The slot wrote the rows below `pos`, so it already owns the page covering row `pos`.
+		let tail_page = if partial {
+			let &p = self.kv.slot_pages[slot].get(full_pages)?;
+			usize::try_from(p).ok()?
+		} else {
+			0
+		};
+		let id = self.snap.entries.iter().position(Option::is_none)?;
+		let (idx_group, idx_dim) = match self.geom.attn {
+			AttnKind::Qsa { idx_group, idx_dim, .. } => (idx_group, idx_dim),
+			AttnKind::DenseGqa => (1, 0),
+		};
+		let max_groups = self.ranks[0].idx_groups;
+		let idx_groups = if idx_dim > 0 { pos.div_ceil(idx_group).min(max_groups) } else { 0 };
+		let conv_ring = self.geom.gdn_conv_k - 1;
+		let hc_dim = self.geom.hc_dim();
+		self.sync_all();
+		for (ri, r) in self.ranks.iter().enumerate() {
+			hip::set_device(r.dev);
+			let sn = &self.snap.ranks[ri];
+			let conv_slot = conv_ring * r.gdn_conv_dim;
+			let kv_tail = KvTailPlan {
+				n_layers: r.n_full_layers,
+				page_elems: KV_PAGE_TOKENS * r.hkv_local * self.geom.head_dim,
+			};
+			let page_elems = kv_tail.page_elems();
+			// SAFETY: every range lies inside the slot's own block of a per-slot buffer and inside
+			// snapshot region `id`; `sync_all` above and below orders these copies against the
+			// slot's kernels and any later reuse of the region.
+			unsafe {
+				for l in 0..r.n_gdn_layers {
+					hip::copy_d2d(
+						sn.conv.ptr().add((id * r.n_gdn_layers + l) * conv_slot),
+						r.gdn_conv_states.ptr().add((l * self.n_slots + slot) * conv_slot),
+						conv_slot,
+						r.s,
+					);
+					hip::copy_d2d(
+						sn.gdn.ptr().add((id * r.n_gdn_layers + l) * r.gdn_state_elems),
+						r.gdn_states.ptr().add((l * self.n_slots + slot) * r.gdn_state_elems),
+						r.gdn_state_elems,
+						r.s,
+					);
+				}
+				if self.geom.ple.is_some() {
+					hip::copy_d2d(
+						sn.ple_conv.ptr().add(id * 9 * hc_dim),
+						r.ple_conv_state.ptr().add(slot * 9 * hc_dim),
+						9 * hc_dim,
+						r.s,
+					);
+				}
+				for l in 0..r.n_qsa_layers {
+					if r.idx_tail_elems > 0 {
+						hip::copy_d2d(
+							sn.idx_tail.ptr().add((id * r.n_qsa_layers + l) * r.idx_tail_elems),
+							r.idx_k_tail.ptr().add((l * self.n_slots + slot) * r.idx_tail_elems),
+							r.idx_tail_elems,
+							r.s,
+						);
+					}
+					if idx_groups > 0 {
+						hip::copy_d2d(
+							sn.idx_kc.ptr().add((id * r.n_qsa_layers + l) * max_groups * idx_dim),
+							r.idx_kc[l].ptr().add(slot * max_groups * idx_dim),
+							idx_groups * idx_dim,
+							r.s,
+						);
+					}
+				}
+				if partial {
+					for l in kv_tail.layers() {
+						let (k, v) = kv_tail.offsets(id, l);
+						hip::copy_d2d(
+							sn.kv_tail.ptr().add(k),
+							r.qsa_kc[l].ptr().add(tail_page * page_elems),
+							page_elems,
+							r.s,
+						);
+						hip::copy_d2d(
+							sn.kv_tail.ptr().add(v),
+							r.qsa_vc[l].ptr().add(tail_page * page_elems),
+							page_elems,
+							r.s,
+						);
+					}
+				}
+			}
+			if let Some(dr) = &self.drafter {
+				dr.save_slot_rings(ri, slot, &sn.drafter, id, r.s);
+			}
+		}
+		self.sync_all();
+		let pages = self.kv.pin_pages(slot, full_pages);
+		self.snap.entries[id] = Some(SnapshotEntry {
+			pos,
+			idx_groups,
+			pages,
+			ple_history: self.ple_hasher.as_ref().map(|h| h[slot].history()),
+			drafter: self.drafter.is_some(),
+		});
+		Some(id)
+	}
+
+	/// Restore `slot` from snapshot entry `id`: give the slot the snapshot's pinned KV pages plus
+	/// a fresh page for the tail page the snapshot stores, rewrite the slot's page-table row,
+	/// copy back the flat state, and rewind its position and n-gram history.
+	///
+	/// Returns `false`, leaving `slot` untouched, when `id` is stale (for example after a full
+	/// reset) or the KV pool has no page left for the tail page. Pending drafter taps for `slot`
+	/// are discarded so a later flush cannot write pre-restore rows into the restored rings;
+	/// `prompt_len` belongs to whichever forward ran last, so it is cleared only for slot 0,
+	/// exactly as [`QwenEngine::reset_slot_state`] does.
+	pub fn restore_snapshot(&mut self, slot: usize, id: usize) -> bool {
+		assert!(slot < self.n_slots, "slot {slot} out of range for {} slots", self.n_slots);
+		let Some(snap) = self.snap.entries.get(id).and_then(Option::as_ref) else {
+			return false;
+		};
+		let partial = !snap.pos.is_multiple_of(KV_PAGE_TOKENS);
+		let fresh = if partial {
+			let Some(p) = self.kv.take_page() else {
+				return false;
+			};
+			Some(p)
+		} else {
+			None
+		};
+		self.sync_all();
+		self.kv.restore_slot(slot, &snap.pages, fresh);
+		let pages_per_slot = self.kv.pages_per_slot;
+		// Rewrite the whole row: entries past the snapshot's pages stay zero so a stale position
+		// index can never reach a page another slot owns.
+		let mut row = vec![0i32; pages_per_slot];
+		row[..self.kv.slot_pages[slot].len()].copy_from_slice(&self.kv.slot_pages[slot]);
+		let (idx_dim, max_groups) = match self.geom.attn {
+			AttnKind::Qsa { idx_dim, .. } => (idx_dim, self.ranks[0].idx_groups),
+			AttnKind::DenseGqa => (0, 0),
+		};
+		let idx_groups = snap.idx_groups;
+		let conv_ring = self.geom.gdn_conv_k - 1;
+		let hc_dim = self.geom.hc_dim();
+		for (ri, r) in self.ranks.iter().enumerate() {
+			hip::set_device(r.dev);
+			let sn = &self.snap.ranks[ri];
+			let conv_slot = conv_ring * r.gdn_conv_dim;
+			let kv_tail = KvTailPlan {
+				n_layers: r.n_full_layers,
+				page_elems: KV_PAGE_TOKENS * r.hkv_local * self.geom.head_dim,
+			};
+			let page_elems = kv_tail.page_elems();
+			// SAFETY: every range lies inside the slot's own block of a per-slot buffer, inside
+			// snapshot region `id`, and inside the page table row; `row` stays live and unmodified
+			// until the `sync_all` at the end of this function, which also orders these copies
+			// against the slot's kernels.
+			unsafe {
+				r.kv_page_table.upload_at(slot * pages_per_slot, &row, r.s);
+				for l in 0..r.n_gdn_layers {
+					hip::copy_d2d(
+						r.gdn_conv_states.ptr().add((l * self.n_slots + slot) * conv_slot),
+						sn.conv.ptr().add((id * r.n_gdn_layers + l) * conv_slot),
+						conv_slot,
+						r.s,
+					);
+					hip::copy_d2d(
+						r.gdn_states.ptr().add((l * self.n_slots + slot) * r.gdn_state_elems),
+						sn.gdn.ptr().add((id * r.n_gdn_layers + l) * r.gdn_state_elems),
+						r.gdn_state_elems,
+						r.s,
+					);
+				}
+				if self.geom.ple.is_some() {
+					hip::copy_d2d(
+						r.ple_conv_state.ptr().add(slot * 9 * hc_dim),
+						sn.ple_conv.ptr().add(id * 9 * hc_dim),
+						9 * hc_dim,
+						r.s,
+					);
+				}
+				for l in 0..r.n_qsa_layers {
+					if r.idx_tail_elems > 0 {
+						hip::copy_d2d(
+							r.idx_k_tail.ptr().add((l * self.n_slots + slot) * r.idx_tail_elems),
+							sn.idx_tail.ptr().add((id * r.n_qsa_layers + l) * r.idx_tail_elems),
+							r.idx_tail_elems,
+							r.s,
+						);
+					}
+					if idx_groups > 0 {
+						hip::copy_d2d(
+							r.idx_kc[l].ptr().add(slot * max_groups * idx_dim),
+							sn.idx_kc.ptr().add((id * r.n_qsa_layers + l) * max_groups * idx_dim),
+							idx_groups * idx_dim,
+							r.s,
+						);
+					}
+				}
+				if let Some(p) = fresh {
+					let page = usize::try_from(p).expect("KV page id overflow");
+					for l in kv_tail.layers() {
+						let (k, v) = kv_tail.offsets(id, l);
+						hip::copy_d2d(
+							r.qsa_kc[l].ptr().add(page * page_elems),
+							sn.kv_tail.ptr().add(k),
+							page_elems,
+							r.s,
+						);
+						hip::copy_d2d(
+							r.qsa_vc[l].ptr().add(page * page_elems),
+							sn.kv_tail.ptr().add(v),
+							page_elems,
+							r.s,
+						);
+					}
+				}
+			}
+			// Rings are only restored when the snapshot captured them; a snapshot taken without a
+			// drafter leaves the slot's rings stale, which costs draft acceptance, not target output.
+			if snap.drafter
+				&& let Some(dr) = &self.drafter
+			{
+				dr.restore_slot_rings(ri, slot, &sn.drafter, id, r.s);
+			}
+		}
+		self.slot_pos[slot] = snap.pos;
+		if let (Some(hashers), Some((prev1, prev2))) = (&mut self.ple_hasher, snap.ple_history) {
+			hashers[slot].set_history(prev1, prev2);
+		}
+		if self.pending_taps.is_some_and(|(tapped, _, _, _)| tapped == slot) {
+			self.pending_taps = None;
+		}
+		if slot == 0 {
+			self.prompt_len = None;
+		}
+		self.sample_cache.clear();
+		self.last_scored_rows = 0;
+		self.sync_all();
+		true
+	}
+
+	/// Release snapshot entry `id`; the KV pages it was the last holder of return to the pool.
+	/// A stale id, such as one from before [`QwenEngine::reset`], is a no-op.
+	pub fn release_snapshot(&mut self, id: usize) {
+		let Some(entry) = self.snap.entries.get_mut(id).and_then(Option::take) else {
+			return;
+		};
+		self.kv.unpin(&entry.pages);
 	}
 
 	/// Tokens whose effects are in slot 0's state (the single-slot position).
@@ -1892,6 +2488,34 @@ impl ServeBackend for QwenEngine {
 		self.reset_slot_state(slot);
 	}
 
+	fn snapshot_bytes(&self) -> usize {
+		self.snap.bytes_per_snapshot
+	}
+
+	fn snapshot_budget(&self) -> usize {
+		self.snap.budget_bytes
+	}
+
+	fn pinned_tokens(&self) -> usize {
+		self.pinned_kv_tokens()
+	}
+
+	fn snapshot_free_tokens(&self, id: usize) -> usize {
+		QwenEngine::snapshot_free_tokens(self, id)
+	}
+
+	fn snapshot(&mut self, slot: usize, pos: usize) -> Option<usize> {
+		self.snapshot_slot(slot, pos)
+	}
+
+	fn restore(&mut self, slot: usize, id: usize) -> bool {
+		self.restore_snapshot(slot, id)
+	}
+
+	fn drop_snapshot(&mut self, id: usize) {
+		self.release_snapshot(id);
+	}
+
 	fn prefill_len(&mut self, prompt_len: usize) {
 		self.prompt_len = Some(prompt_len);
 	}
@@ -1993,5 +2617,53 @@ impl ServeBackend for QwenEngine {
 
 	fn sample_row(&self, row: usize, params: &SampleParams, rng: &mut Rng) -> Option<u32> {
 		self.sample_row_gpu(row, params, rng)
+	}
+}
+
+#[cfg(test)]
+mod kv_pool_tests {
+	use super::*;
+
+	#[test]
+	fn pinned_pages_shared_with_a_slot_are_not_charged_twice() {
+		// Two slots and a 32-token context: pages_per_slot 3, pages_total 4.
+		let mut kv = KvPool::new(2, 32);
+		kv.prepare(0, 17).unwrap();
+		let pinned = kv.pin_pages(0, 1);
+		assert_eq!(pinned, vec![0]);
+		// Slot 0 still holds the pinned page, so its cached tokens already account for it.
+		assert_eq!(kv.pinned_only_pages(), 0);
+
+		// The snapshot's page outlives the slot that produced it: only the pin holds it now.
+		kv.reset_slot(0);
+		assert_eq!(kv.pinned_only_pages(), 1);
+		assert!(!kv.free.contains(&0), "a pinned-only page must stay out of the free list");
+
+		// Restoring the snapshot into another slot shares the page with that slot again.
+		let fresh = kv.take_page().expect("one free page left");
+		kv.restore_slot(1, &pinned, Some(fresh));
+		assert_eq!(kv.pinned_only_pages(), 0);
+
+		// Dropping the restored slot and then the snapshot returns the page once.
+		kv.reset_slot(1);
+		assert_eq!(kv.pinned_only_pages(), 1);
+		kv.unpin(&pinned);
+		assert_eq!(kv.pinned_only_pages(), 0);
+		assert!(kv.free.contains(&0), "the unpinned page returns to the free list");
+	}
+
+	#[test]
+	fn pages_pinned_by_two_snapshots_stay_monopolised_until_the_last_pin() {
+		let mut kv = KvPool::new(2, 32);
+		kv.prepare(0, 16).unwrap();
+		let first = kv.pin_pages(0, 1);
+		let second = kv.pin_pages(0, 1);
+		assert_eq!(first, second);
+		kv.reset_slot(0);
+		assert_eq!(kv.pinned_only_pages(), 1, "one page, not one charge per snapshot");
+		kv.unpin(&first);
+		assert_eq!(kv.pinned_only_pages(), 1);
+		kv.unpin(&second);
+		assert_eq!(kv.pinned_only_pages(), 0);
 	}
 }
