@@ -3,3 +3,11 @@ Copyright 2026 1337 Hero, LLC
 
 This repo includes code contributions from:
 @1337hero
+
+
+Third-party attribution:
+
+FITQ (format) by Morrowmake, Apache License 2.0
+(https://github.com/Morrowmake/fitq). 1337 Engine reads FITQ containers with its own Rust decoder (`src/fitq/`); the
+trellis decode follows the FITQ FORMAT.md specification (CC BY 4.0). No FITQ source code is included. An imported tier
+carries the FITQ checkpoint's own LICENSE file as FITQ-LICENSE.
