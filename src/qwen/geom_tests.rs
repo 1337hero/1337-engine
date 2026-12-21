@@ -1,7 +1,29 @@
 //! Geometry parsing, shard-plan and kernel-contract tests.
 
+use crate::qwen::engine::{MAX_VERIFY_ROWS, MOE_FUSE_MAX_BATCH};
 use crate::qwen::geom::*;
 use serde_json::Value;
+
+#[test]
+fn moe_fuse_window_matches_the_kernel_constant() {
+	// SAFETY: `fk_moe_fuse_max_batch` returns a compile-time constant and touches no device state.
+	let kernel = unsafe { crate::hip::fk_moe_fuse_max_batch() };
+	assert_eq!(
+		kernel,
+		i32::try_from(MOE_FUSE_MAX_BATCH).expect("window fits i32"),
+		"engine::MOE_FUSE_MAX_BATCH must match MOE_FUSE_MAX_BATCH in kernels/fitq.cpp"
+	);
+}
+
+#[test]
+fn moe_fuse_window_covers_full_multi_slot_verify() {
+	const {
+		assert!(
+			MOE_FUSE_MAX_BATCH >= MAX_VERIFY_ROWS,
+			"fused MoE window must cover an 8-slot x 8-row verify batch"
+		)
+	};
+}
 
 #[test]
 fn indexer_budget_groups_round_up_like_the_kernels() {
