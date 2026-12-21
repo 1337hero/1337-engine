@@ -311,6 +311,7 @@ unsafe extern "C" {
 		s: Stream, x: *mut f32, ld: i32, gain: *const u16, rows: i32, heads: i32, pos0_ptr: *const i32,
 		eps: f32,
 	);
+	#[allow(dead_code)]
 	pub fn fk_df2_qk_hnr(
 		s: Stream, q: *mut f32, k: *mut f32, q_gain: *const u16, k_gain: *const u16, rows: i32, hq: i32,
 		hkv: i32, pos0_ptr: *const i32, eps: f32,
@@ -318,20 +319,24 @@ unsafe extern "C" {
 	pub fn fk_df2_ring_write(
 		s: Stream, src: *const f32, ring: *mut u16, rows: i32, kv_dim: i32, pos0_ptr: *const i32,
 	);
+	#[allow(dead_code)]
 	pub fn fk_df2_embed_block(
 		s: Stream, u8_w: *const u8, scale: *const u16, anchor_id_ptr: *const i32, mask_id: i32,
 		out: *mut f32,
 	);
+	#[allow(dead_code)]
 	pub fn fk_df2_conv(
 		s: Stream, x: *const f32, cf: *const f32, base: *const u16, side: i32, out: *mut f32, acc: i32,
 	);
 	#[allow(clippy::too_many_arguments)]
+	#[allow(dead_code)]
 	pub fn fk_df2_conv_quant_3(
 		s: Stream, x: *const f32, cf: *const f32, base_w: *const u16, s0: *const u32, xq0: *mut i8,
 		xd0: *mut f32, xtot0: *mut f32, s1: *const u32, xq1: *mut i8, xd1: *mut f32, xtot1: *mut f32,
 		s2: *const u32, xq2: *mut i8, xd2: *mut f32, xtot2: *mut f32, xs: i32,
 	);
 	#[allow(clippy::too_many_arguments)]
+	#[allow(dead_code)]
 	pub fn fk_df2_conv_quant_2(
 		s: Stream, x: *const f32, cf: *const f32, base_w: *const u16, s0: *const u32, xq0: *mut i8,
 		xd0: *mut f32, xtot0: *mut f32, s1: *const u32, xq1: *mut i8, xd1: *mut f32, xtot1: *mut f32,
@@ -343,19 +348,22 @@ unsafe extern "C" {
 		q_xtot: *const f32, q_out: *mut f32, q_rows: i32, k_st: *const u32, k_sr: *const u16,
 		k_unit: f32, k_xq: *const i8, k_xd: *const f32, k_xtot: *const f32, k_out: *mut f32,
 		kv_rows: i32, v_st: *const u32, v_sr: *const u16, v_unit: f32, v_xq: *const i8, v_xd: *const f32,
-		v_xtot: *const f32, v_out: *mut f32, xs: i32,
+		v_xtot: *const f32, v_out: *mut f32, xs: i32, row_base: i32,
 	);
 	#[allow(clippy::too_many_arguments)]
 	pub fn fk_df2_gu_packed(
 		s: Stream, g_st: *const u32, g_sr: *const u16, g_unit: f32, g_xq: *const i8, g_xd: *const f32,
 		g_xtot: *const f32, g_out: *mut f32, u_st: *const u32, u_sr: *const u16, u_unit: f32,
 		u_xq: *const i8, u_xd: *const f32, u_xtot: *const f32, u_out: *mut f32, ff_local: i32, xs: i32,
+		row_base: i32,
 	);
+	#[allow(dead_code)]
 	pub fn fk_df2_swiglu_quant(
 		s: Stream, mg: *const f32, mu: *const f32, down_sign_in: *const u32, xq: *mut i8, xd: *mut f32,
 		xtot: *mut f32, ff_local: i32, xs: i32,
 	);
 	#[allow(clippy::too_many_arguments)]
+	#[allow(dead_code)]
 	pub fn fk_df2_attn_quant(
 		s: Stream, q: *const f32, kr: *const u16, vr: *const u16, bk: *const f32, bv: *const f32,
 		o_sign_in: *const u32, xq: *mut i8, xd: *mut f32, xtot: *mut f32, hq_local: i32, hkv_local: i32,
@@ -367,11 +375,13 @@ unsafe extern "C" {
 		my_scratch: *mut u64, my_flags: *mut u64, seq_ctrs: *mut u32, peer_scratch: *mut u64,
 		peer_flags: *mut u64, spin_limit: i32, err: *mut i32,
 	);
+	#[allow(dead_code)]
 	pub fn fk_df2_top16_p2p_send(
 		s: Stream, cand: *const i32, unary: *const f32, peer_buf: *mut u64, peer_flags: *mut u64,
 		seq_ctr: *mut u32,
 	);
 	#[allow(clippy::too_many_arguments)]
+	#[allow(dead_code)]
 	pub fn fk_df2_top16_p2p_merge(
 		s: Stream, own_cand: *const i32, own_unary: *const f32, my_buf: *const u64, my_flags: *const u64,
 		seq_ctr: *mut u32, out_cand: *mut i32, out_unary: *mut f32, spin_limit: i32, err: *mut i32,
@@ -380,11 +390,72 @@ unsafe extern "C" {
 		s: Stream, logits: *const f32, rows: i32, n: i32, vocab0: i32, part_i: *mut i32,
 		part_v: *mut f32, cand_out: *mut i32, unary_out: *mut f32,
 	);
+	#[allow(dead_code)]
 	pub fn fk_df2_selector_score(
 		s: Stream, pred_cb: *const u16, succ_cb: *const u16, cand: *const i32, unary: *const f32,
 		hidden: *const f32, anchor_id_ptr: *const i32, scores: *mut f32,
 	);
+	#[allow(dead_code)]
 	pub fn fk_df2_walk(s: Stream, scores: *const f32, cand: *const i32, draft_ids: *mut i32);
+	#[allow(clippy::too_many_arguments)]
+	pub fn fk_df2_embed_block_rows(
+		s: Stream, u8_w: *const u8, scale: *const u16, meta: *const i32, mask_id: i32, out: *mut f32,
+		rows: i32,
+	);
+	#[allow(clippy::too_many_arguments)]
+	pub fn fk_df2_conv_quant_3_rows(
+		s: Stream, x: *const f32, cf: *const f32, base_w: *const u16, s0: *const u32, xq0: *mut i8,
+		xd0: *mut f32, xtot0: *mut f32, s1: *const u32, xq1: *mut i8, xd1: *mut f32, xtot1: *mut f32,
+		s2: *const u32, xq2: *mut i8, xd2: *mut f32, xtot2: *mut f32, rows: i32, xs: i32,
+	);
+	#[allow(clippy::too_many_arguments)]
+	pub fn fk_df2_conv_quant_2_rows(
+		s: Stream, x: *const f32, cf: *const f32, base_w: *const u16, s0: *const u32, xq0: *mut i8,
+		xd0: *mut f32, xtot0: *mut f32, s1: *const u32, xq1: *mut i8, xd1: *mut f32, xtot1: *mut f32,
+		s2: *const u32, xq2: *mut i8, xd2: *mut f32, xtot2: *mut f32, rows: i32, xs: i32,
+	);
+	#[allow(clippy::too_many_arguments)]
+	pub fn fk_df2_conv_rows(
+		s: Stream, x: *const f32, cf: *const f32, base: *const u16, side: i32, rows: i32, out: *mut f32,
+		acc: i32,
+	);
+	pub fn fk_df2_qk_hnr_rows(
+		s: Stream, q: *mut f32, k: *mut f32, q_gain: *const u16, k_gain: *const u16, hq: i32, hkv: i32,
+		rows: i32, pos0_ptr: *const i32, eps: f32,
+	);
+	#[allow(clippy::too_many_arguments)]
+	pub fn fk_df2_attn_quant_rows(
+		s: Stream, q: *const f32, kr: *const u16, vr: *const u16, bk: *const f32, bv: *const f32,
+		o_sign_in: *const u32, xq: *mut i8, xd: *mut f32, xtot: *mut f32, hq_local: i32, hkv_local: i32,
+		rows: i32, xs: i32, pos0_ptr: *const i32, slot_stride: i32,
+	);
+	#[allow(clippy::too_many_arguments)]
+	pub fn fk_df2_swiglu_quant_rows(
+		s: Stream, mg: *const f32, mu: *const f32, down_sign_in: *const u32, xq: *mut i8, xd: *mut f32,
+		xtot: *mut f32, ff_local: i32, rows: i32, xs: i32,
+	);
+	pub fn fk_df2_rms_rows_gather(
+		s: Stream, x: *const f32, gain: *const u16, out: *mut f32, d: i32, rows: i32, block_rows: i32,
+		eps: f32,
+	);
+	pub fn fk_df2_selector_score_rows(
+		s: Stream, pred_cb: *const u16, succ_cb: *const u16, cand: *const i32, unary: *const f32,
+		hidden: *const f32, meta: *const i32, scores: *mut f32, n_slots: i32,
+	);
+	pub fn fk_df2_walk_rows(
+		s: Stream, scores: *const f32, cand: *const i32, draft_ids: *mut i32, n_slots: i32,
+	);
+	#[allow(clippy::too_many_arguments)]
+	pub fn fk_df2_top16_p2p_send_rows(
+		s: Stream, cand: *const i32, unary: *const f32, peer_buf: *mut u64, peer_flags: *mut u64,
+		seq_ctr: *mut u32, n_buf: i32,
+	);
+	#[allow(clippy::too_many_arguments)]
+	pub fn fk_df2_top16_p2p_merge_rows(
+		s: Stream, own_cand: *const i32, own_unary: *const f32, my_buf: *const u64, my_flags: *const u64,
+		seq_ctr: *mut u32, out_cand: *mut i32, out_unary: *mut f32, spin_limit: i32, err: *mut i32,
+		n_buf: i32,
+	);
 	pub fn fk_f32_to_f16_clamp(s: Stream, src: *const f32, dst: *mut u16, n_elems: i32);
 	pub fn fk_sdma_reduce_hc_inject_f16(
 		s: Stream, own_in: *const f32, peer0_in: *const u16, peer1_in: *const u16, hidden: *mut f32,

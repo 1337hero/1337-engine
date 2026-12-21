@@ -8,7 +8,7 @@ use std::time::Instant;
 use crate::fitq::Fitq;
 use crate::hip::{self, CapturedGraph, DevBuf, Event, FinegrainedBuf, Stream};
 use crate::qwen::PleHasher;
-use crate::qwen::dflash::{DF2_DRAFT_K, DF2_WINDOW, DF2_XS, DFlash2Drafter};
+use crate::qwen::dflash::{DF2_WINDOW, DF2_XS, DFlash2Drafter};
 use crate::qwen::forward::{GraphKey, HeadMode};
 use crate::qwen::geom::{
 	AttnKind, FfnKind, IDX_SEL_STRIDE, MoeShardMode, PlePlacement, QwenGeom, ResidualKind, ShardPlan,
@@ -275,9 +275,13 @@ pub(super) struct RankState {
 	pub(super) verify_gdn_v: DevBuf<f32>,
 	pub(super) verify_gdn_db: DevBuf<f32>,
 	pub(super) tap_buf: DevBuf<f32>,
+	#[allow(dead_code)]
 	pub(super) top16_part_i: DevBuf<i32>,
+	#[allow(dead_code)]
 	pub(super) top16_part_v: DevBuf<f32>,
+	#[allow(dead_code)]
 	pub(super) top16_cand: DevBuf<i32>,
+	#[allow(dead_code)]
 	pub(super) top16_unary: DevBuf<f32>,
 	pub(super) sample_part_i: DevBuf<i32>,
 	pub(super) sample_part_v: DevBuf<f32>,
@@ -333,7 +337,8 @@ pub struct QwenEngine {
 	pub(super) kv: KvPool,
 	pub(super) max_ctx: usize,
 	pub(super) prompt_len: Option<usize>,
-	pub(super) pending_taps: Option<(usize, usize, usize)>,
+	/// `(slot, row_off, rows, pos0)` of taps captured by the previous forward.
+	pub(super) pending_taps: Option<(usize, usize, usize, usize)>,
 	pub(super) sample_cache: Vec<RankTopK>,
 }
 
@@ -599,10 +604,10 @@ impl QwenEngine {
 				verify_gdn_v,
 				verify_gdn_db,
 				tap_buf: DevBuf::new(5 * MAX_BATCH * hidden),
-				top16_part_i: DevBuf::new(DF2_DRAFT_K * 256),
-				top16_part_v: DevBuf::new(DF2_DRAFT_K * 256),
-				top16_cand: DevBuf::new(DF2_DRAFT_K * 16),
-				top16_unary: DevBuf::new(DF2_DRAFT_K * 16),
+				top16_part_i: DevBuf::new(MAX_VERIFY_ROWS * 256),
+				top16_part_v: DevBuf::new(MAX_VERIFY_ROWS * 256),
+				top16_cand: DevBuf::new(MAX_VERIFY_ROWS * 16),
+				top16_unary: DevBuf::new(MAX_VERIFY_ROWS * 16),
 				sample_part_i: DevBuf::new(SAMPLE_ROWS_MAX * SAMPLE_PARTS * SAMPLE_K_MAX),
 				sample_part_v: DevBuf::new(SAMPLE_ROWS_MAX * SAMPLE_PARTS * SAMPLE_K_MAX),
 				sample_part_stats: DevBuf::new(SAMPLE_ROWS_MAX * SAMPLE_PARTS * 2),
@@ -718,15 +723,9 @@ impl QwenEngine {
 	}
 
 	pub fn load_drafter(&mut self, drafter_path: &Path) -> Result<(), String> {
-		if self.n_slots > 1 {
-			return Err(format!(
-				"drafter context is single-slot; serve with --no-draft or --slots 1 (--slots {})",
-				self.n_slots
-			));
-		}
 		self.draft_graphs.clear();
 		let devs_and_streams: Vec<(usize, Stream)> = self.ranks.iter().map(|r| (r.dev, r.s)).collect();
-		let dr = DFlash2Drafter::load(drafter_path, &devs_and_streams, &self.geom)?;
+		let dr = DFlash2Drafter::load(drafter_path, &devs_and_streams, &self.geom, self.n_slots)?;
 		self.drafter = Some(dr);
 		Ok(())
 	}
@@ -1656,11 +1655,11 @@ impl QwenEngine {
 	/// Rows of a `b`-token chunk whose taps belong in the drafter's sliding context window,
 	/// as `(row_offset, row_count)` relative to the chunk. `None` when the chunk lies entirely
 	/// before the window (or no prompt is in flight, in which case every row counts).
-	pub(super) fn tap_window(&self, b: usize) -> Option<(usize, usize)> {
+	pub(super) fn tap_window(&self, slot: usize, b: usize) -> Option<(usize, usize)> {
 		let Some(p) = self.prompt_len else {
 			return Some((0, b));
 		};
-		let pos = self.slot_pos[0];
+		let pos = self.slot_pos[slot];
 		let end = pos + b;
 		let start = p.saturating_sub(DF2_WINDOW);
 		if end <= start {
@@ -1674,7 +1673,7 @@ impl QwenEngine {
 	/// rings, in `DF2_XS`-row slices. Called at the start of the next forward so the store
 	/// lands after the caller has had its chance to stream tokens.
 	pub(super) fn flush_pending_taps(&mut self) {
-		let Some((row_off, rows, pos0)) = self.pending_taps.take() else {
+		let Some((slot, row_off, rows, pos0)) = self.pending_taps.take() else {
 			return;
 		};
 		let Some(dr) = self.drafter.as_mut() else {
@@ -1689,7 +1688,7 @@ impl QwenEngine {
 				// SAFETY: `tap_buf` holds `5 * MAX_BATCH * hidden` floats on each rank; the
 				// window rows were captured by the previous forward on `r.s`.
 				let base = unsafe { r.tap_buf.ptr().add((row_off + done) * hidden) };
-				dr.store_context_rank(ri, base, MAX_BATCH, n, pos0 + done, need_sync);
+				dr.store_context_rank(ri, base, MAX_BATCH, n, pos0 + done, slot, need_sync);
 			}
 			done += n;
 		}
@@ -1977,8 +1976,9 @@ impl ServeBackend for QwenEngine {
 	}
 
 	fn draft(&mut self, lasts: &[(usize, u32)], n: usize) -> Result<Vec<Vec<u32>>, Error> {
-		assert_eq!(lasts.len(), 1);
-		Ok(vec![self.draft_tokens(lasts[0].1, n)])
+		// One batched DFlash2 pass across all slots with a per-row slot map; the per-slot
+		// top-16 seam (launch_rank_top16_and_select) picks each slot's drafts.
+		Ok(self.draft_tokens_slots(lasts.to_vec().as_slice(), n))
 	}
 
 	fn accept(&mut self, slot: usize, n: usize) {

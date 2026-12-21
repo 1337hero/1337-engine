@@ -168,23 +168,42 @@ impl QwenEngine {
 			}
 		}
 		if let Some(dr) = &mut self.drafter {
+			let hidden = self.geom.hidden;
 			for (ri, r) in self.ranks.iter().enumerate() {
-				dr.store_context_rank(ri, r.tap_buf.ptr(), MAX_BATCH, n_accept, pos0, false);
+				// The slot's accepted rows start at `row_base` in the verify tap planes; the tap
+				// stride stays MAX_BATCH, so offsetting the base by row_base selects those rows.
+				// SAFETY: row_base + n_accept <= MAX_VERIFY_ROWS <= MAX_BATCH.
+				let taps = unsafe { r.tap_buf.ptr().add(row_base * hidden) };
+				dr.store_context_rank(ri, taps, MAX_BATCH, n_accept, pos0, slot, false);
 			}
 		}
 		self.slot_pos[slot] += n_accept;
 	}
 
 	pub fn draft_tokens(&mut self, anchor: u32, n: usize) -> Vec<u32> {
+		self.draft_tokens_slots(&[(0, anchor)], n).into_iter().next().unwrap_or_default()
+	}
+
+	/// Draft `n` tokens for each `(slot, anchor)` entry, aligned with the input order. One
+	/// captured graph pass covers every slot (`n_slots` draft blocks in one launch per rank),
+	/// with the target's sharded `lm_head`, top-16 seam and selector on the engine's buffers.
+	pub fn draft_tokens_slots(&mut self, pos: &[(usize, u32)], n: usize) -> Vec<Vec<u32>> {
 		if self.drafter.is_none() {
-			return Vec::new();
+			return vec![Vec::new(); pos.len()];
 		}
 		self.flush_pending_taps();
 		let n = n.min(DF2_DRAFT_K);
 		if n == 0 {
-			return Vec::new();
+			return vec![Vec::new(); pos.len()];
 		}
-		let pos0 = self.slot_pos[0];
+		let n_slots = self.n_slots;
+		let n_drafts = n_slots * DF2_DRAFT_K;
+		let pos_rows: Vec<(usize, (usize, u32))> =
+			pos.iter().map(|&(s, a)| (s, (self.slot_pos[s], a))).collect();
+		{
+			let dr = self.drafter.as_mut().expect("checked above");
+			dr.upload_draft_inputs(&pos_rows);
+		}
 
 		if self.draft_graphs.is_empty() {
 			self.sync_all();
@@ -196,12 +215,12 @@ impl QwenEngine {
 				// allocations outlive `self.draft_graphs` (cleared first in `QwenEngine::drop`).
 				let g = unsafe {
 					hip::CapturedGraph::capture(r.s, |_| {
-						dr.launch_rank_hidden(ri, r.w.embed_u8.ptr(), r.w.embed_scale.ptr(), r.err.ptr());
-						Self::run_proj(r, &r.w.lm_head, dr.h_draft_ptr(ri), r.logits.ptr(), DF2_DRAFT_K, true);
+						dr.launch_rank_hidden(ri, r.w.embed_u8.ptr(), r.w.embed_scale.ptr(), r.err.ptr(), n_slots);
+						QwenEngine::run_proj(r, &r.w.lm_head, dr.h_draft_ptr(ri), r.logits.ptr(), n_drafts, true);
 						hip::fk_df2_top16(
 							r.s,
 							r.logits.ptr(),
-							DF2_DRAFT_K as i32,
+							n_drafts as i32,
 							r.w.vocab_n as i32,
 							r.w.vocab0 as i32,
 							r.top16_part_i.ptr(),
@@ -209,34 +228,50 @@ impl QwenEngine {
 							r.top16_cand.ptr(),
 							r.top16_unary.ptr(),
 						);
-						dr.launch_rank_top16_and_select(ri, r.top16_cand.ptr(), r.top16_unary.ptr(), r.err.ptr());
+						dr.launch_rank_top16_and_select(
+							ri,
+							r.top16_cand.ptr(),
+							r.top16_unary.ptr(),
+							r.err.ptr(),
+							n_slots,
+						);
 					})
 				};
 				graphs.push(g);
 			}
 			self.draft_graphs = graphs;
 		}
-
-		let dr = self.drafter.as_mut().expect("checked above");
-		for (ri, (r, g)) in self.ranks.iter().zip(self.draft_graphs.iter()).enumerate() {
-			dr.upload_draft_meta(ri, pos0, anchor);
-			// SAFETY: `draft_meta_buf` upload was queued earlier on `r.s`, and all captured
-			// target and drafter buffers remain live across the launch.
+		for (r, g) in self.ranks.iter().zip(self.draft_graphs.iter()) {
+			hip::set_device(r.dev);
+			// SAFETY: the draft meta/pos uploads were queued earlier on `r.s`, and all captured
+			// buffers remain live across the launch.
 			unsafe { g.launch(r.s) };
 		}
 
-		let mut out_i32 = [0i32; DF2_DRAFT_K];
+		let n_slots_out = self.drafter.as_ref().expect("checked above").n_slots;
+		let mut out_i32 = vec![0i32; n_slots_out * DF2_DRAFT_K];
 		hip::set_device(self.ranks[0].dev);
-		// SAFETY: `out_i32` remains live and unaccessed until `hip::sync(self.ranks[0].s)` below.
+		// SAFETY: `out_i32` stays live until `hip::sync(self.ranks[0].s)` below.
 		unsafe {
-			dr.draft_ids_buf().download(&mut out_i32, self.ranks[0].s);
+			self
+				.drafter
+				.as_ref()
+				.expect("checked above")
+				.draft_ids_buf()
+				.download(&mut out_i32, self.ranks[0].s);
 		}
 		hip::sync(self.ranks[0].s);
 		for r in &self.ranks[1..] {
 			hip::set_device(r.dev);
 			hip::sync(r.s);
 		}
-		out_i32[..n].iter().map(|&id| id as u32).collect()
+		pos
+			.iter()
+			.map(|&(slot, _)| {
+				let base = slot * DF2_DRAFT_K;
+				out_i32[base..base + n].iter().map(|&id| id as u32).collect()
+			})
+			.collect()
 	}
 
 	pub fn row_logits(&self, row: usize) -> Vec<f32> {
