@@ -10,7 +10,7 @@ use super::{
 	read_exact_bf16, read_signs_u32, read_span_u16, read_span_u32, shape2, slice,
 };
 
-fn validate_quant_rot(
+pub(super) fn validate_quant_rot(
 	name: &str, rows: usize, cols: usize, rot_in: usize, rot_out: usize, has_out_signs: bool,
 ) -> Result<(), String> {
 	if !rows.is_multiple_of(16) || !cols.is_multiple_of(32) {

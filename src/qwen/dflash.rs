@@ -237,34 +237,12 @@ fn load_packed_slice(
 
 /// The target a drafter declares it was converted for (`meta.drafter.target`).
 fn declared_target_anchor(meta: &Value, origin: &str) -> Result<TargetAnchor, String> {
-	let field = |key: &str| {
-		meta
-			.get("drafter")
-			.and_then(|d| d.get("target"))
-			.and_then(|t| t.get(key))
-			.and_then(Value::as_str)
-			.ok_or_else(|| format!("{origin}: meta.drafter.target.{key} is missing or not a string"))
-			.map(str::to_string)
-	};
-	Ok(TargetAnchor { model_type: field("model_type")?, config_sha256: field("config_sha256")? })
+	crate::qwen::geom::declared_anchor(meta, &["drafter", "target"], origin)
 }
 
 /// Reject a drafter whose anchor names a different checkpoint than the one it will speculate for.
 fn require_matching_anchor(declared: &TargetAnchor, target: &TargetAnchor) -> Result<(), String> {
-	if declared.model_type != target.model_type {
-		return Err(format!(
-			"drafter is anchored to model_type {:?}, target is {:?}: wrong drafter for this checkpoint",
-			declared.model_type, target.model_type
-		));
-	}
-	if !declared.config_sha256.eq_ignore_ascii_case(&target.config_sha256) {
-		return Err(format!(
-			"drafter is anchored to target config.json sha256 {}, this checkpoint's config.json is {}: \
-			 drafter and target were not built together",
-			declared.config_sha256, target.config_sha256
-		));
-	}
-	Ok(())
+	crate::qwen::geom::require_matching_anchor("drafter", declared, target)
 }
 
 impl DFlash2Drafter {
