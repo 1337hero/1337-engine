@@ -2,12 +2,17 @@
 
 FITQ-native inference server for hybrid Qwen models on AMD Radeon AI PRO R9700 (`gfx1201`) GPUs.
 
+## Framing
+
+Saber Engine and Radiance beat this engine on the same local Qwen4-35B-A3B-FITQ checkpoint: Saber 123.76 tokens/s (14.11 ms update p50), Radiance 234.37 tok/s (7.45 ms update p50) vs 1337's 80.6 tok/s (12.40 ms). The goal is not to match those numbers on one machine — it is the right engine for 1–4 users on RDNA4. Every stage below is scoped to what those users need, not to a leaderboard.
+
 ## Guardrails
 
 - Keep a single Cargo crate, three dependencies (`serde_json`, `unicode-general-category`, `unicode-normalization`), and a lean footprint (~35k LOC today across Rust runtime, CPU oracle, in-tree tests, and HIP C++; keep runtime growth tight).
 - Keep unified runtime geometry in `src/qwen/` using `QwenGeom` and small block enums instead of `dyn` trait hierarchies or duplicate model crates.
 - Stream and execute `.fitq` tensors directly on GPU (`plain8` + split-trellis `t4`/`t6`, universal `rot_in = 128` cut blocks). Do not repack weights on load.
 - Require greedy parity against reference oracles before measuring speed at every stage, plus clean `cargo fmt --check`, `cargo clippy -- -D warnings`, and `cargo test`.
+- Every step-latency PR reports launches/step alongside ms/step and greedy parity. Launch-count work is a first-class lever on RDNA4, not a side note (see the 2026-12-18 launch-bubble session).
 
 ## Target spectrum and R9700 scoreboard
 
@@ -16,7 +21,7 @@ All benchmarks target ArchBox (3x R9700, 96 GB total VRAM, 128 GB DDR4) using lo
 | Tier | Model | Arch (`3 GDN : 1 Attn`) | Target TP | Current `1337` | Radiance / Saber baseline | Goal |
 |---|---|---|---|---|---|---|
 | Dense | `Qwen3.8-27B` | 64L (`qwen3_5`), 1-stream RMS, dense GQA, SwiGLU | `TP=1, 2, 3` | Parity verified (`0.99998` cos vs CPU oracle); `plain8` `serve`: `36.4 tok/s` B=1 (`28.3 ms`), `1,708 tok/s` prefill (`TP=2`, HIP graphs) | Radiance `59-74 tok/s` (TP=2) | Match or beat Radiance on TP=2; scale to TP=3 |
-| Mid MoE | `Qwen4-35B-A3B` | 40L (`qwen4_moe`), 4-stream HC, QSA, 256 exp, L1 PLE | `TP=2` | `129.6 tok/s` B=1 (`7.72 ms`), `310.4 tok/s` greedy DFlash2 (`11.94 ms/step`), `serve` `T=0.7`: `12.40 ms` update p50 (Gate 2), `3,859 tok/s` prefill `@2k` -> `3,377` `@64k` | Radiance `319-381 tok/s`; Saber FITQ `440 tok/s` (`9.4 ms` upd, `11.4k-15.1k` prefill) | `110+ tok/s` B=1, `440+ tok/s` tree spec, `11k+ tok/s` prefill |
+| Mid MoE | `Qwen4-35B-A3B` | 40L (`qwen4_moe`), 4-stream HC, QSA, 256 exp, L1 PLE | `TP=2` | `129.6 tok/s` B=1 (`7.72 ms`), `310.4 tok/s` greedy DFlash2 (`11.94 ms/step`), `serve` `T=0.7`: `12.40 ms` update p50 (Gate 2, ~80.6 tok/s), `3,859 tok/s` prefill `@2k` -> `3,377` `@64k` | Radiance `319-381 tok/s`; Saber FITQ `440 tok/s` (`9.4 ms` upd, `11.4k-15.1k` prefill); Same-protocol: Radiance `234.37 tok/s`, Saber `123.76 tok/s` | `110+ tok/s` B=1, `440+ tok/s` tree spec, `11k+ tok/s` prefill |
 | Big MoE | `Qwen3.8-Flash-Next` | 48L (`qwen4_exp`), 4-stream HC, QSA, 512 exp, L1 PLE | `TP=3` | Engine/planner ready (`qwen4_exp`, `TP=3`, host PLE); no local checkpoint yet | Radiance `203.8 tok/s` (TP=2, PCIe-bound) | 100% VRAM experts on TP=3 (`~21 GiB/card`), host-pinned L1 PLE, `250+ tok/s` |
 
 ### Reading these numbers
@@ -89,7 +94,7 @@ Hit Radiance-class raw step latency and prefill throughput across all three mode
 >
 > What the remaining decode gap is: **the launch bubble** — 2.67 ms of a 10.71 ms traced verify step (active 8.04 ms), ~660 launches against Saber's ~480 at the same 3.76 us/dispatch floor. Routed MoE, GDN and the drafter are at parity on busy time. Every bullet below except the QSA prefill item has landed; `HANDOFF.md` Part 10 lists what is left.
 
-Close the remaining `18.9 ms` -> `~9.5 ms` DFlash2 update gap and `1.6k` -> `11k+ tok/s` above-budget QSA prefill gap against Saber Engine on the same `Qwen4-35B-A3B-FITQ` checkpoint before adding tree speculation.
+Close the remaining `12.40 ms` -> `~9.5 ms` served DFlash2 update p50 (~80.6 -> ~105 tok/s) and `1.6k` -> `11k+ tok/s` above-budget QSA prefill gap against Saber Engine on the same `Qwen4-35B-A3B-FITQ` checkpoint before adding tree speculation.
 
 - Store GDN recurrent state in FP16 (`31.5 MB` across two cards so it fits inside RDNA4's 64 MB Infinity Cache) and replace the `504 MB/step` 8-row FP32 verify snapshots and 30-layer `hipMemcpyAsync` commit copies with a single multi-layer state-advance or base+replay launch (`~1.3 ms/step`).
 - Shard the 5-layer DFlash2 drafter across `TP=2`, fuse `conv + quant`, `silu + quant`, and `qkv + table RoPE`, and merge the `top16` candidate seam on-card over BAR1 P2P so drafting runs as one `TP=2` graph with a single `28-byte` DtoH readback (`~2.2 ms/step`).
@@ -111,12 +116,17 @@ Increase accepted tokens per target pass and support checkpoints without externa
 
 > **Status:** Not started. The crash that blocked concurrent requests (a bf16 P2P push/recv counter desync) is fixed, so the gate can now be measured honestly. Measured 2026-12-17: 48/48 ok at concurrency 1/2/4/8, but aggregate throughput flat at ~213 t/s against Saber's 342 / 466 / 615 / 768 — `n_slots = 1` serializes (`src/qwen/engine.rs` asserts it).
 >
-> **Constraint that orders the work:** every fused decode kernel is gated at `MOE_FUSE_MAX_BATCH = 8` (the MoE back half, the fused HC mix, the per-pair counters). 8 slots x 7 drafts = 64 verify rows, so batching as scoped lands outside the fused window and falls back to the unfused sequence. Widening the fuse window is a prerequisite for Stage 4 to be a net win.
+> **Constraint that orders the work:** every fused decode kernel is gated at `MOE_FUSE_MAX_BATCH = 8` (the MoE back half, the fused HC mix, the per-pair counters). 8 slots x 7 drafts = 64 verify rows, so batching as scoped lands outside the fused window and falls back to the unfused sequence. Widening the fuse window is a prerequisite for this stage to be a net win, so it is part of Stage 4, not a dependency on some other stage.
 
 Make `1337-engine` a production backend behind `llama-swap` for multi-turn coding harnesses.
 
-- Add a 16-token paged KV cache (FP16 and FP8/i8) for `n_slots = 2..8` continuous batching and shared prefix blocks.
+- Add a 16-token paged KV cache (FP16 and FP8/i8) for `n_slots = 2..8` continuous batching and shared prefix blocks. The cache lives on GPU with the KV weights (RDNA4's 32 GB per card leaves ~27 GiB headroom for cache at `ctx 65536`); host-RAM paging is not planned.
 - Snapshot `(GDN state, conv1d window, PLE n-gram tail)` into a bounded LRU pool at chunk and turn boundaries so branching agent turns reuse prefixes without re-prefilling from token 0.
+- Define the 1–4 user long-context path: with a 65536-token ceiling and no external store, document the eviction or compression behavior a 4-user agent session will actually run.
+
+## Stage 5: operational signal (post-gate)
+
+The scoreboard is a research artifact (one-time snapshots in `ROADMAP.md` and `HANDOFF.md`). After the Stage 4 exit gate, add a small always-on signal for 1–4 users: a lightweight metrics line in `serve` (requests in flight, tokens/s, TTFT and inter-token percentiles) behind one flag, plus a standing run of the three benchmark protocols that keeps the scoreboard fresh. No dashboards, no multi-user auth, no external store — this stage exists so the next stage's numbers come from a running service, not a one-off measurement.
 
 ## Deferred
 
