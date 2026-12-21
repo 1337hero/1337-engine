@@ -190,6 +190,23 @@ cargo test --release --bin 1337-engine qwen4_qsa -- --ignored --nocapture
 cargo test --release --bin 1337-engine qwen38_27b -- --ignored --nocapture
 ```
 
+### Fixture environment variables
+
+The GPU and oracle tests below do not hardcode machine paths; they read fixture directories
+from the environment. Tests that skip cleanly when a fixture is unset leave a `skipping:` line
+in the log; ignored tests that need a fixture fail with a message naming the variable.
+
+| Variable | Points at |
+|---|---|
+| `QWEN4_MODEL_DIR` | `Qwen4-35B-A3B-FITQ` directory |
+| `DFLASH_DIR` | `Qwen4-35B-A3B-DFlash2-FITQ-t6` drafter directory |
+| `QWEN38_MODEL_DIR` | `Qwen3.8-27B-FITQ` directory |
+| `QWEN38_HF_DIR` | HF Signal-3.8-27B directory |
+| `FITQ_VECTORS_DIR` | FITQ conformance vectors directory |
+| `QSA_ORACLE_DIR` | oracle dump directory (default `/tmp/qsa_oracle`) |
+| `QWEN38_TOK_GOLDEN` | Qwen3.8 tokenizer/chat golden file (default `/tmp/qwen38_tok_golden.json`) |
+| `QWEN4_TOK_GOLDEN` | Qwen4 tokenizer/chat golden file (default `/tmp/qwen4_tok_golden.json`) |
+
 The CPU reference oracle (`src/oracle/`) runs on any supported `QwenGeom` via `1337-engine qsa-oracle <model-dir> full 6000` (flags: `parity [N]`, `--out DIR`, `--perturb R`). It is an fp32 reference sharing only the FITQ decoder with the GPU engine.
 
 
