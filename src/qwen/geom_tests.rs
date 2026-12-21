@@ -279,3 +279,49 @@ fn drafter_anchor_names_the_container_model_type() {
 	let gfl = QwenGeom::from_config(&fl, PlePlacement::Vram).unwrap();
 	assert_eq!(anchor_model_type(&fl, &gfl.model_type), gfl.model_type);
 }
+
+/// qwen3_5 27B's DenseGqa geometry has 16 full-attention layers and no QSA indexer, so its
+/// snapshot tail-page regions must be sized and iterated by the full-attention count rather
+/// than the indexer layer count.
+#[test]
+fn dense_gqa_snapshot_saves_and_restores_every_full_attention_tail_page() {
+	use crate::qwen::engine::{KvTailPlan, LayerCounts};
+
+	let geom = QwenGeom::from_config(&qwen35_cfg(), PlePlacement::HostMapped).unwrap();
+	assert_eq!(geom.attn, AttnKind::DenseGqa, "qwen3_5 27B family has no QSA indexer");
+	let counts = LayerCounts::new(&geom);
+	assert_eq!(counts.full, 16, "64 layers with full_attention_interval 4 carry 16 KV layers");
+	assert_eq!(counts.idx, 0, "DenseGqa has no indexer state to snapshot");
+
+	let plan = ShardPlan::new(&geom, 1, 0).unwrap();
+	let kv_tail = KvTailPlan::for_rank(&geom, plan.hkv_local);
+	assert_eq!(kv_tail.layers(), 0..counts.full, "every full-attention layer has a tail page");
+	let page = kv_tail.page_elems();
+	assert!(page > 0);
+
+	let n_snapshots = 4;
+	let mut pool = vec![0u16; kv_tail.pool_elems(n_snapshots)];
+	let k_live: Vec<Vec<u16>> =
+		kv_tail.layers().map(|l| (0..page).map(|i| ((l * 1009 + i) % 65536) as u16).collect()).collect();
+	let v_live: Vec<Vec<u16>> = kv_tail
+		.layers()
+		.map(|l| (0..page).map(|i| ((l * 2003 + i + 7) % 65536) as u16).collect())
+		.collect();
+
+	// Save every full-attention layer's partial page into snapshot entry 1, then restore the
+	// snapshot's regions the way `restore_snapshot` fills a fresh page.
+	for l in kv_tail.layers() {
+		let (k, v) = kv_tail.offsets(1, l);
+		pool[k..k + page].copy_from_slice(&k_live[l]);
+		pool[v..v + page].copy_from_slice(&v_live[l]);
+	}
+	let mut restored_k = vec![vec![0u16; page]; counts.full];
+	let mut restored_v = vec![vec![0u16; page]; counts.full];
+	for l in kv_tail.layers() {
+		let (k, v) = kv_tail.offsets(1, l);
+		restored_k[l].copy_from_slice(&pool[k..k + page]);
+		restored_v[l].copy_from_slice(&pool[v..v + page]);
+	}
+	assert_eq!(restored_k, k_live, "every full-attention layer's K tail page must round-trip");
+	assert_eq!(restored_v, v_live, "every full-attention layer's V tail page must round-trip");
+}

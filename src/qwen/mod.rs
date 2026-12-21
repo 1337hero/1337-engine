@@ -67,6 +67,17 @@ impl PleHasher {
 		self.prev2 = self.eos_id;
 	}
 
+	/// The last two committed tokens the n-gram tables are keyed on, for a state snapshot.
+	pub fn history(&self) -> (i64, i64) {
+		(self.prev1, self.prev2)
+	}
+
+	/// Restore the n-gram history a [`PleHasher::history`] snapshot captured.
+	pub fn set_history(&mut self, prev1: i64, prev2: i64) {
+		self.prev1 = prev1;
+		self.prev2 = prev2;
+	}
+
 	/// Hash a sequence of tokens into `tokens.len() * 16` row indices, advancing internal state
 	/// when `commit` is true.
 	pub fn hash_tokens(&mut self, tokens: &[u32], commit: bool) -> Vec<i64> {

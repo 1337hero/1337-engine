@@ -1300,3 +1300,410 @@ fn multi_slot_spec_decode_batches_verify() {
 		"each verify row group is 1 anchor + 3 drafts, got {verify_rows:?}"
 	);
 }
+
+/// Token the fake engines emit for a scored row; never the byte tokenizer's EOS/BOS (0).
+const OUT_TOKEN: u32 = 120;
+
+/// Fake backend whose per-slot state is the slot's committed token list and whose snapshot pool
+/// holds copies of those lists plus the 16-token KV pages they pin, so the driver's prefix
+/// reuse, snapshot restore, LRU eviction and pinned-page accounting can be driven on CPU.
+struct SnapshotEngine {
+	/// Committed tokens per slot; `None` after `reset` until a step writes again.
+	slots: Vec<Option<Vec<u32>>>,
+	/// Pool entries by id: the tokens they restore and the KV tokens their pages pin.
+	pool: std::collections::BTreeMap<usize, (Vec<u32>, usize)>,
+	next_id: usize,
+	/// Bytes the driver sees per snapshot and for the whole pool.
+	bytes: usize,
+	budget: usize,
+	log: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+	last_scored_rows: usize,
+}
+
+impl SnapshotEngine {
+	fn new(n_slots: usize, bytes: usize, budget: usize) -> Self {
+		Self {
+			slots: vec![None; n_slots],
+			pool: std::collections::BTreeMap::new(),
+			next_id: 0,
+			bytes,
+			budget,
+			log: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+			last_scored_rows: 0,
+		}
+	}
+
+	fn record(&self, entry: String) {
+		self.log.lock().unwrap().push(entry);
+	}
+
+	fn tokens(&mut self, slot: usize) -> &mut Vec<u32> {
+		self.slots[slot].get_or_insert_with(Vec::new)
+	}
+
+	/// KV tokens a snapshot monopolises: its pages stay resident through any live slot that still
+	/// covers them, so only an uncovered snapshot pins pages, as `KvPool::pinned_only_pages`
+	/// counts them.
+	fn pinned_by(&self, tokens: &[u32], pinned: usize) -> usize {
+		if self.slots.iter().flatten().any(|s| s.starts_with(tokens)) { 0 } else { pinned }
+	}
+}
+
+impl sched::ServeBackend for SnapshotEngine {
+	fn reset(&mut self, slot: usize) {
+		self.record(format!("reset {slot}"));
+		self.slots[slot] = None;
+		self.last_scored_rows = 0;
+	}
+
+	fn step(
+		&mut self, groups: &[(usize, &[u32], sched::StepMode)],
+	) -> Result<Vec<sched::RowOut>, sched::Error> {
+		let mut rows = Vec::new();
+		for &(slot, tokens, mode) in groups {
+			let label = match mode {
+				sched::StepMode::PrefillOnly | sched::StepMode::PrefillLast(_) => "prefill",
+				sched::StepMode::DecodeOne(_) => "decode",
+				sched::StepMode::VerifyAll(_) => "verify",
+			};
+			self.record(format!("step {slot} {label} {tokens:?}"));
+			// Every mode commits its input tokens into the slot's state; the sampled token only
+			// joins it on the next step, exactly as the real driver's token accounting does.
+			self.tokens(slot).extend_from_slice(tokens);
+			match mode {
+				sched::StepMode::PrefillOnly => {}
+				sched::StepMode::PrefillLast(_) => rows.push(sched::RowOut { token: OUT_TOKEN }),
+				sched::StepMode::DecodeOne(_) => {
+					assert_eq!(tokens.len(), 1, "decode rows carry one token");
+					rows.push(sched::RowOut { token: OUT_TOKEN });
+				}
+				sched::StepMode::VerifyAll(_) => {
+					for _ in tokens {
+						rows.push(sched::RowOut { token: OUT_TOKEN });
+					}
+				}
+			}
+		}
+		self.last_scored_rows = rows.len();
+		Ok(rows)
+	}
+
+	fn draft(&mut self, lasts: &[(usize, u32)], _n: usize) -> Result<Vec<Vec<u32>>, sched::Error> {
+		Ok(vec![Vec::new(); lasts.len()])
+	}
+
+	fn accept(&mut self, _slot: usize, _n: usize) {}
+
+	fn logits(&self, _row: usize) -> Vec<f32> {
+		panic!("greedy scheduler tests never read logits")
+	}
+
+	fn snapshot_bytes(&self) -> usize {
+		self.bytes
+	}
+
+	fn snapshot_budget(&self) -> usize {
+		self.budget
+	}
+
+	fn pinned_tokens(&self) -> usize {
+		self.pool.values().map(|(tokens, pinned)| self.pinned_by(tokens, *pinned)).sum()
+	}
+
+	fn snapshot_free_tokens(&self, id: usize) -> usize {
+		self.pool.get(&id).map_or(0, |(tokens, pinned)| self.pinned_by(tokens, *pinned))
+	}
+
+	fn snapshot(&mut self, slot: usize, pos: usize) -> Option<usize> {
+		let tokens = self.slots[slot].clone()?;
+		assert_eq!(tokens.len(), pos, "scheduler and engine disagree on slot {slot}'s committed length");
+		let capacity = self.budget / self.bytes;
+		assert!(
+			self.pool.len() < capacity,
+			"driver overran the snapshot byte budget: {} entries held of capacity {capacity}",
+			self.pool.len()
+		);
+		let id = self.next_id;
+		self.next_id += 1;
+		let pinned = tokens.len().div_ceil(16) * 16;
+		self.pool.insert(id, (tokens, pinned));
+		self.record(format!("snapshot {id}"));
+		Some(id)
+	}
+
+	fn restore(&mut self, slot: usize, id: usize) -> bool {
+		let Some((tokens, _)) = self.pool.get(&id) else {
+			return false;
+		};
+		let tokens = tokens.clone();
+		self.record(format!("restore {slot} {id}"));
+		self.slots[slot] = Some(tokens);
+		true
+	}
+
+	fn drop_snapshot(&mut self, id: usize) {
+		self.record(format!("drop {id}"));
+		assert!(self.pool.remove(&id).is_some(), "dropped unknown snapshot {id}");
+	}
+}
+
+/// Send one greedy CPU job to the driver.
+fn submit(
+	tx: &std::sync::mpsc::Sender<sched::Job>, prompt: Vec<u32>, max_tokens: usize,
+) -> std::sync::mpsc::Receiver<sched::Event> {
+	let (events, out) = std::sync::mpsc::channel();
+	tx
+		.send(sched::Job {
+			prompt,
+			max_tokens,
+			sampling: defaults(),
+			stop: Vec::new(),
+			logprobs: None,
+			tx: events,
+		})
+		.unwrap();
+	out
+}
+
+/// Read a job's `(cached_tokens, completion_tokens)` off its event channel.
+fn done_of(
+	out: &mut std::sync::mpsc::Receiver<sched::Event>,
+) -> Result<(usize, usize), sched::Error> {
+	loop {
+		match out.recv_timeout(std::time::Duration::from_secs(2)).expect("job stalled") {
+			sched::Event::Text(_) | sched::Event::Logprobs(_) => {}
+			sched::Event::Done(d) => return Ok((d.cached_tokens, d.completion_tokens)),
+			sched::Event::Error(e) => return Err(e),
+		}
+	}
+}
+
+/// Run `eng` as a driver over `n_slots` slots with `ctx`, returning its job sender and thread.
+fn spawn_driver(
+	eng: SnapshotEngine, n_slots: usize, ctx: usize,
+) -> (std::sync::mpsc::Sender<sched::Job>, std::thread::JoinHandle<()>) {
+	let (tx, rx) = std::sync::mpsc::channel();
+	let driver =
+		sched::Driver::new(eng, byte_tok(), n_slots, sched::Config { draft_n: 0, ctx, chunk: 16 });
+	let thread = std::thread::spawn(move || driver.run(rx));
+	(tx, thread)
+}
+
+#[test]
+fn extending_an_idle_slot_prefix_prefills_only_the_suffix() {
+	let eng = SnapshotEngine::new(2, 1000, 4000);
+	let log = eng.log.clone();
+	let (tx, thread) = spawn_driver(eng, 2, 64);
+
+	let mut out = submit(&tx, vec![10, 11, 12, 13], 1);
+	assert_eq!(done_of(&mut out), Ok((0, 1)));
+	// The slot now holds [10, 11, 12, 13]; a prompt extending it must be admitted with
+	// cached_tokens == 4 without resetting the slot or restoring a snapshot.
+	let mut out = submit(&tx, vec![10, 11, 12, 13, 90, 91], 1);
+	assert_eq!(done_of(&mut out), Ok((4, 1)));
+	drop(tx);
+	thread.join().unwrap();
+
+	let log = log.lock().unwrap().clone();
+	assert_eq!(
+		log.as_slice(),
+		[
+			"reset 0",
+			"step 0 prefill [10, 11, 12, 13]",
+			"snapshot 0",
+			"step 0 prefill [90, 91]",
+			"snapshot 1",
+		],
+		"prefix reuse must feed only [90, 91] and never reset or restore"
+	);
+}
+
+#[test]
+fn branching_prompt_restores_the_matching_snapshot() {
+	let eng = SnapshotEngine::new(2, 1000, 4000);
+	let log = eng.log.clone();
+	let (tx, thread) = spawn_driver(eng, 2, 64);
+
+	// Two slots fill up with unrelated sequences, then slot 0 is overwritten so no idle slot
+	// holds the first sequence's state any more; only its snapshot does.
+	let mut out = submit(&tx, vec![10, 11], 1);
+	assert_eq!(done_of(&mut out), Ok((0, 1)));
+	let mut out = submit(&tx, vec![40, 41, 42, 43, 44, 45], 1);
+	assert_eq!(done_of(&mut out), Ok((0, 1)));
+	let mut out = submit(&tx, vec![70], 1);
+	assert_eq!(done_of(&mut out), Ok((0, 1)));
+	// Job 4 branches from the first sequence: the driver restores snapshot 0 and prefills only
+	// the tokens past its prefix.
+	let mut out = submit(&tx, vec![10, 11, 90, 91], 1);
+	assert_eq!(done_of(&mut out), Ok((2, 1)));
+	drop(tx);
+	thread.join().unwrap();
+
+	let log = log.lock().unwrap().clone();
+	assert_eq!(
+		log.as_slice(),
+		[
+			"reset 0",
+			"step 0 prefill [10, 11]",
+			"snapshot 0",
+			"reset 1",
+			"step 1 prefill [40, 41, 42, 43, 44, 45]",
+			"snapshot 1",
+			"reset 0",
+			"step 0 prefill [70]",
+			"snapshot 2",
+			"restore 0 0",
+			"step 0 prefill [90, 91]",
+			"snapshot 3",
+		],
+		"the branching prompt must restore snapshot 0 and prefill only [90, 91]"
+	);
+}
+
+#[test]
+fn snapshot_pool_evicts_least_recently_used_within_the_byte_budget() {
+	// Budget 2000 with 1000-byte snapshots: two fit, a third evicts the least recently used.
+	let eng = SnapshotEngine::new(2, 1000, 2000);
+	let log = eng.log.clone();
+	let (tx, thread) = spawn_driver(eng, 2, 64);
+
+	let mut out = submit(&tx, vec![10, 11], 1);
+	assert_eq!(done_of(&mut out), Ok((0, 1))); // snapshot 0
+	let mut out = submit(&tx, vec![20, 21, 22, 23, 24, 25], 1);
+	assert_eq!(done_of(&mut out), Ok((0, 1))); // snapshot 1; pool now holds 0 and 1
+	let mut out = submit(&tx, vec![30], 1);
+	assert_eq!(done_of(&mut out), Ok((0, 1))); // evicts 0, takes snapshot 2
+	// Branching from the evicted sequence cannot restore: the prompt is prefilled from zero.
+	let mut out = submit(&tx, vec![10, 11, 50], 1);
+	assert_eq!(done_of(&mut out), Ok((0, 1))); // evicts 1, takes snapshot 3
+	// Branching from sequence [30] restores snapshot 2, which makes it the most recently used.
+	let mut out = submit(&tx, vec![30, 60], 1);
+	assert_eq!(done_of(&mut out), Ok((1, 1))); // evicts 3, not 2, and takes snapshot 4
+	// Snapshot 2 survived the eviction that followed its restore.
+	let mut out = submit(&tx, vec![30, 70], 1);
+	assert_eq!(done_of(&mut out), Ok((1, 1))); // evicts 4, takes snapshot 5
+	drop(tx);
+	thread.join().unwrap();
+
+	let log = log.lock().unwrap().clone();
+	assert_eq!(
+		log.as_slice(),
+		[
+			"reset 0",
+			"step 0 prefill [10, 11]",
+			"snapshot 0",
+			"reset 1",
+			"step 1 prefill [20, 21, 22, 23, 24, 25]",
+			"snapshot 1",
+			"reset 0",
+			"step 0 prefill [30]",
+			"drop 0",
+			"snapshot 2",
+			"reset 0",
+			"step 0 prefill [10, 11, 50]",
+			"drop 1",
+			"snapshot 3",
+			"restore 0 2",
+			"step 0 prefill [60]",
+			"drop 3",
+			"snapshot 4",
+			"restore 0 2",
+			"step 0 prefill [70]",
+			"drop 4",
+			"snapshot 5",
+		],
+		"LRU eviction order: 0 then 1, and after 2 was restored it outlives 3"
+	);
+}
+
+#[test]
+fn snapshot_is_skipped_when_the_budget_cannot_hold_one() {
+	// The engine reports a pool smaller than a single snapshot: the driver must not take one,
+	// and must not overrun the budget the backend reported.
+	let eng = SnapshotEngine::new(2, 1000, 500);
+	let log = eng.log.clone();
+	let (tx, thread) = spawn_driver(eng, 2, 64);
+
+	let mut out = submit(&tx, vec![10, 11], 1);
+	assert_eq!(done_of(&mut out), Ok((0, 1)));
+	let mut out = submit(&tx, vec![10, 11, 90], 1);
+	assert_eq!(done_of(&mut out), Ok((2, 1)));
+	drop(tx);
+	thread.join().unwrap();
+
+	let log = log.lock().unwrap().clone();
+	assert_eq!(
+		log.as_slice(),
+		["reset 0", "step 0 prefill [10, 11]", "step 0 prefill [90]"],
+		"no snapshot fits the budget, so none may be taken"
+	);
+}
+
+#[test]
+fn make_room_gives_up_live_state_before_a_snapshot_that_frees_nothing() {
+	// ctx 32: slot 0 holds 4 cached tokens and snapshot 0 pins their 16-token page. A 28-token
+	// prompt needs 29 tokens, which does not fit beside those 4, so room has to be made.
+	// Dropping snapshot 0 first would free nothing at all - slot 0 still holds that page - so
+	// slot 0's own cached state has to give way first and only then does the page come free.
+	let eng = SnapshotEngine::new(2, 1000, 4000);
+	let log = eng.log.clone();
+	let (tx, thread) = spawn_driver(eng, 2, 32);
+
+	let mut out = submit(&tx, vec![10, 11, 12, 13], 1);
+	assert_eq!(done_of(&mut out), Ok((0, 1))); // snapshot 0 pins slot 0's 4 tokens
+	let mut out = submit(&tx, vec![50; 28], 1);
+	assert_eq!(done_of(&mut out), Ok((0, 1)));
+	drop(tx);
+	thread.join().unwrap();
+
+	let log = log.lock().unwrap().clone();
+	let snap0 = log.iter().position(|e| e == "snapshot 0").expect("snapshot 0 taken");
+	let drop0 = log.iter().position(|e| e == "drop 0").expect("snapshot 0 evicted once it frees");
+	let reset0 = log[snap0..]
+		.iter()
+		.position(|e| e == "reset 0")
+		.map(|i| snap0 + i)
+		.expect("slot 0's cached state is what makes the room");
+	assert!(
+		reset0 < drop0,
+		"a snapshot that frees nothing must not be dropped before the state holding its pages: {log:?}"
+	);
+}
+
+#[test]
+fn a_snapshot_taken_at_a_decode_finish_holds_every_committed_token() {
+	// The job finishes inside a decode step: the row's input token is committed by that step, so
+	// the snapshot taken at the finish must carry it, not just the prefill's prompt.
+	let eng = SnapshotEngine::new(1, 1000, 4000);
+	let log = eng.log.clone();
+	let (tx, thread) = spawn_driver(eng, 1, 64);
+
+	let mut out = submit(&tx, vec![10, 11], 2);
+	assert_eq!(done_of(&mut out), Ok((0, 2))); // prefill [10, 11], decode [120], snapshot 0
+	// Overwrite the slot so only the snapshot still holds the sequence.
+	let mut out = submit(&tx, vec![40, 41], 1);
+	assert_eq!(done_of(&mut out), Ok((0, 1)));
+	// Branching from the decode-finished sequence must restore all three committed tokens.
+	let mut out = submit(&tx, vec![10, 11, OUT_TOKEN, 90], 1);
+	assert_eq!(done_of(&mut out), Ok((3, 1)));
+	drop(tx);
+	thread.join().unwrap();
+
+	let log = log.lock().unwrap().clone();
+	assert_eq!(
+		log.as_slice(),
+		[
+			"reset 0",
+			"step 0 prefill [10, 11]",
+			"step 0 decode [120]",
+			"snapshot 0",
+			"reset 0",
+			"step 0 prefill [40, 41]",
+			"snapshot 1",
+			"restore 0 0",
+			"step 0 prefill [90]",
+			"snapshot 2",
+		],
+		"the decode-finished snapshot must hold [10, 11, 120]"
+	);
+}
