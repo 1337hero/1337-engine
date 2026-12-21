@@ -578,16 +578,16 @@ mod tests {
 		);
 	}
 
-	fn qwen38_dir() -> PathBuf {
-		PathBuf::from(
-			std::env::var("QWEN38_MODEL_DIR")
-				.unwrap_or_else(|_| "/home/mikekey/models/fitq/qwen/Qwen3.8-27B-FITQ".into()),
-		)
+	fn qwen38_dir() -> Option<PathBuf> {
+		crate::testsupport::fixture_dir("QWEN38_MODEL_DIR")
 	}
 
 	#[test]
 	fn qwen38_27b_mtp_header_validates() {
-		let dir = qwen38_dir();
+		let Some(dir) = qwen38_dir() else {
+			eprintln!("skipping: set $QWEN38_MODEL_DIR to the Qwen3.8-27B-FITQ directory");
+			return;
+		};
 		if !dir.join("model.fitq").exists() {
 			return;
 		}
@@ -599,7 +599,7 @@ mod tests {
 	#[test]
 	#[ignore = "requires a ROCm GPU and the local Qwen3.8-27B-FITQ checkpoint"]
 	fn qwen38_27b_builtin_mtp_block_loads() {
-		let dir = qwen38_dir();
+		let dir = qwen38_dir().expect("qwen38_27b_builtin_mtp_block_loads: set $QWEN38_MODEL_DIR");
 		let fq = Fitq::open(&dir).expect("open Qwen3.8-27B-FITQ");
 		let geom = QwenGeom::from_config_and_fitq(&dir, &fq, PlePlacement::Vram).expect("geom");
 		validate(&fq, &geom).expect("validate built-in mtp").expect("checkpoint carries mtp.* tensors");

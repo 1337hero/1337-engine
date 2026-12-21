@@ -9,6 +9,8 @@ mod chat;
 mod sampler;
 #[path = "../src/sched.rs"]
 mod sched;
+#[path = "../src/testsupport.rs"]
+mod testsupport;
 #[path = "../src/tokenizer.rs"]
 mod tokenizer;
 
@@ -669,9 +671,7 @@ fn qwen38_synthetic_end_to_end_tool_flow_and_injection() {
 }
 
 fn qwen38_dir() -> std::path::PathBuf {
-	let dir = std::path::PathBuf::from("/home/mikekey/models/hf/Signal-3.8-27B");
-	assert!(dir.join("tokenizer.json").exists(), "missing local Signal-3.8-27B weights");
-	dir
+	crate::testsupport::require_fixture("QWEN38_HF_DIR", "the HF Signal-3.8-27B directory")
 }
 
 #[test]
