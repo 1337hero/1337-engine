@@ -154,7 +154,7 @@ pub fn handle_sync(
 
 	for ev in events {
 		match ev {
-			Event::Text(t) => text.push_str(&t),
+			Event::Text(t) | Event::Special { text: t, .. } => text.push_str(&t),
 			Event::Logprobs(l) => scored.extend(l),
 			Event::Done(d) => done_info = Some(d),
 			Event::Error(e) => return Err(e),
@@ -223,7 +223,7 @@ pub fn handle_stream(
 
 	for ev in events {
 		match ev {
-			Event::Text(t) => {
+			Event::Text(t) | Event::Special { text: t, .. } => {
 				send(&mut conn, &chunk(&t, Value::Null, &mut scored))?;
 			}
 			Event::Logprobs(l) => scored.extend(l),

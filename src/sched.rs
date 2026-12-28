@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::Instant;
 
 use crate::sampler::{Rng, SampleParams, TokenLogprob, sample, token_logprob};
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{TokenKind, Tokenizer};
 
 const BMAX: usize = 64;
 
@@ -238,8 +238,15 @@ impl JobSender {
 
 pub enum Event {
 	Text(String),
+	/// A single added/protocol token emitted by the model. Carries both its vocab ID
+	/// and decoded text so parsers can match genuine delimiters by ID while raw
+	/// completion endpoints can emit `text` verbatim.
+	Special {
+		id: u32,
+		text: String,
+	},
 	/// Tokens behind text that is being sent, in generation order. Sent only when the job asked
-	/// for log-probabilities, always before the `Text` that carries those tokens' first bytes.
+	/// for log-probabilities, always before the `Text`/`Special` that carries those tokens' first bytes.
 	Logprobs(Vec<TokenLogprob>),
 	Done(Done),
 	Error(Error),
@@ -307,6 +314,13 @@ impl From<String> for Error {
 	}
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SpecialSpan {
+	start: usize,
+	end: usize,
+	id: u32,
+}
+
 struct Active {
 	job: Job,
 	cancel: CancelFlag,
@@ -321,6 +335,8 @@ struct Active {
 	pending: Vec<u8>,
 	text: String,
 	sent: usize,
+	/// Special-token byte spans in `text` not yet emitted, in strictly ascending offset order.
+	held_specials: VecDeque<SpecialSpan>,
 	/// Log-probabilities not yet sent, each with the offset in `text` where its token starts:
 	/// a token is reported once its text starts going out, so a stop string can still drop it.
 	held_logprobs: Vec<(usize, TokenLogprob)>,
@@ -577,6 +593,7 @@ impl<E: ServeBackend> Driver<E> {
 			pending: Vec::new(),
 			text: String::new(),
 			sent: 0,
+			held_specials: VecDeque::new(),
 			held_logprobs: Vec::new(),
 			t0: Instant::now(),
 			t_first: None,
@@ -741,11 +758,30 @@ impl<E: ServeBackend> Driver<E> {
 				break;
 			}
 			a.n_gen += 1;
-			if let Some(logprob) = logprob {
-				a.held_logprobs.push((a.text.len() + a.pending.len(), logprob));
-			}
-			if self.tok.token_types.get(t as usize).copied() != Some(3) {
-				a.pending.extend_from_slice(self.tok.decode_id(t));
+			match self.tok.token_kind(t) {
+				TokenKind::Normal => {
+					if let Some(logprob) = logprob {
+						a.held_logprobs.push((a.text.len() + a.pending.len(), logprob));
+					}
+					a.pending.extend_from_slice(self.tok.decode_id(t));
+				}
+				TokenKind::Special => {
+					flush_all_utf8(&mut a.pending, &mut a.text);
+					let start = a.text.len();
+					if let Some(logprob) = logprob {
+						a.held_logprobs.push((start, logprob));
+					}
+					a.text.push_str(&String::from_utf8_lossy(self.tok.decode_id(t)));
+					let end = a.text.len();
+					if end > start {
+						a.held_specials.push_back(SpecialSpan { start, end, id: t });
+					}
+				}
+				TokenKind::SilentControl => {
+					if let Some(logprob) = logprob {
+						a.held_logprobs.push((a.text.len() + a.pending.len(), logprob));
+					}
+				}
 			}
 			a.last = Some(t);
 			if a.n_gen >= a.job.max_tokens {
@@ -761,12 +797,7 @@ impl<E: ServeBackend> Driver<E> {
 			slot.cached.extend(&toks[..used - 1]);
 		}
 		// Move complete UTF-8 into the text buffer.
-		let valid = match std::str::from_utf8(&a.pending) {
-			Ok(s) => s.len(),
-			Err(e) => e.valid_up_to() + e.error_len().unwrap_or(0),
-		};
-		a.text.push_str(&String::from_utf8_lossy(&a.pending[..valid]));
-		a.pending.drain(..valid);
+		drain_complete_utf8(&mut a.pending, &mut a.text);
 
 		let mut ok = true;
 		// Unsent text always covers the last `hold` bytes, so a stop string can only start there.
@@ -777,6 +808,7 @@ impl<E: ServeBackend> Driver<E> {
 			// Tokens that begin inside the stop string were never part of the output.
 			let kept = a.text.len();
 			a.held_logprobs.retain(|&(start, _)| start < kept);
+			a.held_specials.retain(|s| s.end <= kept);
 			finish = Some("stop");
 		}
 		let mut upto =
@@ -784,14 +816,16 @@ impl<E: ServeBackend> Driver<E> {
 		while !a.text.is_char_boundary(upto) {
 			upto -= 1;
 		}
+		if let Some(span) = a.held_specials.iter().find(|s| s.start < upto && upto < s.end) {
+			upto = span.start.max(a.sent);
+		}
 		let due = a.held_logprobs.partition_point(|&(start, _)| start < upto);
 		if due > 0 {
 			let due = a.held_logprobs.drain(..due).map(|(_, l)| l).collect();
 			ok = a.job.tx.send(Event::Logprobs(due)).is_ok();
 		}
 		if upto > a.sent {
-			ok &= a.job.tx.send(Event::Text(a.text[a.sent..upto].to_string())).is_ok();
-			a.sent = upto;
+			ok &= emit_slices(a, upto);
 		}
 		if finish.is_some() || !ok {
 			self.finish(i, finish.unwrap_or("abort"));
@@ -806,13 +840,14 @@ impl<E: ServeBackend> Driver<E> {
 			return;
 		};
 		if reason != "abort" {
-			a.text.push_str(&String::from_utf8_lossy(&a.pending));
+			flush_all_utf8(&mut a.pending, &mut a.text);
 			if !a.held_logprobs.is_empty() {
 				let rest = a.held_logprobs.drain(..).map(|(_, l)| l).collect();
 				let _ = a.job.tx.send(Event::Logprobs(rest));
 			}
 			if a.sent < a.text.len() {
-				let _ = a.job.tx.send(Event::Text(a.text[a.sent..].to_owned()));
+				let end = a.text.len();
+				let _ = emit_slices(&mut a, end);
 			}
 		}
 		let t_first = a.t_first.unwrap_or_else(Instant::now);
@@ -927,6 +962,60 @@ impl<E: ServeBackend> Driver<E> {
 	}
 }
 
+/// Move complete UTF-8 prefixes (and complete invalid sequences) from `pending` into `text`,
+/// leaving only a trailing incomplete multi-byte UTF-8 prefix in `pending`.
+fn drain_complete_utf8(pending: &mut Vec<u8>, text: &mut String) {
+	while !pending.is_empty() {
+		let valid = match std::str::from_utf8(pending) {
+			Ok(s) => s.len(),
+			Err(e) => {
+				let step = e.valid_up_to() + e.error_len().unwrap_or(0);
+				if step == 0 {
+					break;
+				}
+				step
+			}
+		};
+		text.push_str(&String::from_utf8_lossy(&pending[..valid]));
+		pending.drain(..valid);
+	}
+}
+
+/// Lossily flush every remaining byte in `pending` into `text`.
+fn flush_all_utf8(pending: &mut Vec<u8>, text: &mut String) {
+	if !pending.is_empty() {
+		text.push_str(&String::from_utf8_lossy(pending));
+		pending.clear();
+	}
+}
+
+/// Emit `a.sent..upto` as alternating `Event::Text` and `Event::Special` slices in exact
+/// generation order, draining emitted spans from `a.held_specials`.
+fn emit_slices(a: &mut Active, upto: usize) -> bool {
+	let mut ok = true;
+	let mut cursor = a.sent;
+	while let Some(&span) = a.held_specials.front() {
+		if span.end > upto {
+			break;
+		}
+		a.held_specials.pop_front();
+		if span.start > cursor {
+			ok &= a.job.tx.send(Event::Text(a.text[cursor..span.start].to_owned())).is_ok();
+		}
+		ok &= a
+			.job
+			.tx
+			.send(Event::Special { id: span.id, text: a.text[span.start..span.end].to_owned() })
+			.is_ok();
+		cursor = span.end;
+	}
+	if cursor < upto {
+		ok &= a.job.tx.send(Event::Text(a.text[cursor..upto].to_owned())).is_ok();
+	}
+	a.sent = upto;
+	ok
+}
+
 /// The token for one scored row: the card's argmax under greedy sampling, a host draw otherwise.
 /// The row's logits come to the host only when sampling or log-probabilities need them.
 fn choose<E: ServeBackend>(
@@ -946,4 +1035,252 @@ fn choose<E: ServeBackend>(
 	let token = if greedy { out.token } else { sample(&logits, &job.sampling, rng) };
 	let logprob = job.logprobs.map(|top_n| token_logprob(&logits, token, top_n));
 	(token, logprob)
+}
+
+#[cfg(test)]
+mod tests {
+	use std::collections::VecDeque;
+
+	use super::*;
+
+	struct ScriptedBackend {
+		script: VecDeque<u32>,
+		vocab: usize,
+		last_tokens: Vec<u32>,
+	}
+
+	impl ScriptedBackend {
+		fn new(tokens: impl IntoIterator<Item = u32>, vocab: usize) -> Self {
+			Self { script: tokens.into_iter().collect(), vocab, last_tokens: Vec::new() }
+		}
+	}
+
+	impl ServeBackend for ScriptedBackend {
+		fn reset(&mut self, _: usize) {}
+		fn accept(&mut self, _: usize, _: usize) {}
+		fn draft(&mut self, lasts: &[(usize, u32)], _: usize) -> Result<Vec<Vec<u32>>, Error> {
+			Ok(vec![Vec::new(); lasts.len()])
+		}
+		fn step(&mut self, groups: &[(usize, &[u32], StepMode)]) -> Result<Vec<RowOut>, Error> {
+			self.last_tokens.clear();
+			let mut out = Vec::new();
+			for &(_, tokens, mode) in groups {
+				match mode {
+					StepMode::PrefillOnly => {}
+					StepMode::PrefillLast(_) | StepMode::DecodeOne(_) => {
+						let tok = self.script.pop_front().unwrap_or(0);
+						self.last_tokens.push(tok);
+						out.push(RowOut { token: tok });
+					}
+					StepMode::VerifyAll(_) => {
+						for _ in tokens {
+							let tok = self.script.pop_front().unwrap_or(0);
+							self.last_tokens.push(tok);
+							out.push(RowOut { token: tok });
+						}
+					}
+				}
+			}
+			Ok(out)
+		}
+		fn logits(&self, row: usize) -> Vec<f32> {
+			let mut logits = vec![0.0; self.vocab];
+			let tok = self.last_tokens[row] as usize;
+			logits[tok] = 5.0;
+			logits
+		}
+	}
+
+	#[derive(Debug, PartialEq, Eq)]
+	enum OutEv {
+		Text(String),
+		Special(u32, String),
+	}
+
+	fn run_script(
+		tok: Tokenizer, script: Vec<u32>, stop: Vec<String>, logprobs: Option<usize>,
+	) -> (Vec<OutEv>, Vec<u32>, &'static str) {
+		let vocab = tok.vocab_size();
+		let max_tokens = script.len().max(1);
+		let (tx, rx) = job_queue(4);
+		let (ev_tx, ev_rx) = channel();
+		tx
+			.send(Job {
+				prompt: vec![b'P' as u32],
+				max_tokens,
+				sampling: SampleParams { temperature: 0.0, top_k: 1, top_p: 1.0, min_p: 0.0, seed: 1 },
+				stop,
+				logprobs,
+				tx: ev_tx,
+			})
+			.unwrap();
+		let driver = Driver::new(
+			ScriptedBackend::new(script, vocab),
+			tok,
+			1,
+			Config { draft_n: 0, ctx: 256, chunk: 16 },
+		);
+		let handle = std::thread::spawn(move || driver.run(rx));
+		let mut out = Vec::new();
+		let mut lp_ids = Vec::new();
+		let mut reason = "";
+		while let Ok(ev) = ev_rx.recv() {
+			match ev {
+				Event::Text(s) => out.push(OutEv::Text(s)),
+				Event::Special { id, text } => out.push(OutEv::Special(id, text)),
+				Event::Logprobs(l) => lp_ids.extend(l.into_iter().map(|lp| lp.token)),
+				Event::Done(d) => {
+					reason = d.finish_reason;
+					break;
+				}
+				Event::Error(e) => panic!("unexpected driver error: {e:?}"),
+			}
+		}
+		drop(tx);
+		handle.join().unwrap();
+		(out, lp_ids, reason)
+	}
+
+	fn test_tok() -> (Tokenizer, u32, u32, u32) {
+		let tok = Tokenizer::from_byte_vocab_with_added(&[
+			("<|im_start|>", TokenKind::SilentControl),
+			("<tool_call>", TokenKind::Special),
+			("</tool_call>", TokenKind::Special),
+		]);
+		let silent = tok.special_id("<|im_start|>").unwrap();
+		let open = tok.special_id("<tool_call>").unwrap();
+		let close = tok.special_id("</tool_call>").unwrap();
+		(tok, silent, open, close)
+	}
+
+	fn bytes(s: &str) -> Vec<u32> {
+		s.bytes().map(u32::from).collect()
+	}
+
+	#[test]
+	fn specials_emit_in_order_and_bpe_text_stays_text() {
+		let (tok, silent, open, close) = test_tok();
+		let mut script = Vec::new();
+		script.extend(bytes("hi"));
+		script.push(silent);
+		script.push(open);
+		script.extend(bytes("<tool_call>"));
+		script.push(close);
+		script.extend(bytes("!"));
+
+		let (events, _, _) = run_script(tok, script, vec![], None);
+		let mut collapsed: Vec<OutEv> = Vec::new();
+		for ev in events {
+			match (collapsed.last_mut(), ev) {
+				(Some(OutEv::Text(prev)), OutEv::Text(next)) => prev.push_str(&next),
+				(_, other) => collapsed.push(other),
+			}
+		}
+		assert_eq!(
+			collapsed,
+			vec![
+				OutEv::Text("hi".into()),
+				OutEv::Special(open, "<tool_call>".into()),
+				OutEv::Text("<tool_call>".into()),
+				OutEv::Special(close, "</tool_call>".into()),
+				OutEv::Text("!".into()),
+			]
+		);
+	}
+
+	#[test]
+	fn stop_strings_around_inside_and_across_specials_keep_spans_and_logprobs_clean() {
+		// 1. Stop matches before a special token.
+		let (tok, _, open, close) = test_tok();
+		let mut script = bytes("ab");
+		script.push(open);
+		script.extend(bytes("cd"));
+		script.push(close);
+		let (events, lp, reason) = run_script(tok, script.clone(), vec!["b".into()], Some(0));
+		assert_eq!(reason, "stop");
+		assert_eq!(events, vec![OutEv::Text("a".into())]);
+		assert_eq!(lp, vec![b'a' as u32]);
+
+		// 2. Stop matches equal to a special token (`</tool_call>`).
+		let (tok, _, open, _) = test_tok();
+		let (events, lp, reason) = run_script(tok, script.clone(), vec!["</tool_call>".into()], Some(0));
+		assert_eq!(reason, "stop");
+		let mut text_and_specials: Vec<OutEv> = Vec::new();
+		for ev in events {
+			match (text_and_specials.last_mut(), ev) {
+				(Some(OutEv::Text(p)), OutEv::Text(n)) => p.push_str(&n),
+				(_, other) => text_and_specials.push(other),
+			}
+		}
+		assert_eq!(
+			text_and_specials,
+			vec![
+				OutEv::Text("ab".into()),
+				OutEv::Special(open, "<tool_call>".into()),
+				OutEv::Text("cd".into()),
+			]
+		);
+		assert_eq!(lp, vec![b'a' as u32, b'b' as u32, open, b'c' as u32, b'd' as u32]);
+
+		// 3. Stop matches inside a special token (`tool_call`): never emits a truncated Special!
+		let (tok, _, _, _) = test_tok();
+		let (events, lp, reason) = run_script(tok, script.clone(), vec!["tool_call".into()], Some(0));
+		assert_eq!(reason, "stop");
+		assert!(events.iter().all(|e| matches!(e, OutEv::Text(_))));
+		let combined: String = events
+			.into_iter()
+			.map(|e| match e {
+				OutEv::Text(s) => s,
+				OutEv::Special(_, _) => unreachable!(),
+			})
+			.collect();
+		assert_eq!(combined, "ab<");
+		// `<` came from `open` whose start offset is before the stop string.
+		assert_eq!(lp, vec![b'a' as u32, b'b' as u32, open]);
+
+		// 4. Stop matches across the start of a special token (`b<tool`).
+		let (tok, _, _, _) = test_tok();
+		let (events, lp, reason) = run_script(tok, script.clone(), vec!["b<tool".into()], Some(0));
+		assert_eq!(reason, "stop");
+		assert_eq!(events, vec![OutEv::Text("a".into())]);
+		assert_eq!(lp, vec![b'a' as u32]);
+
+		// 5. Stop string holdback never splits a SpecialSpan when unmatched.
+		let (tok, _, open, close) = test_tok();
+		let (events, _, reason) = run_script(tok, script, vec!["NEVER_MATCHES".into()], None);
+		assert_eq!(reason, "length");
+		assert!(events.contains(&OutEv::Special(open, "<tool_call>".into())));
+		assert!(events.contains(&OutEv::Special(close, "</tool_call>".into())));
+	}
+
+	#[test]
+	fn multibyte_utf8_split_before_special_stays_valid() {
+		// Complete 3-byte UTF-8 `€` (0xE2 0x82 0xAC) split across tokens right before Special.
+		let (tok, _, open, _) = test_tok();
+		let script = vec![0xE2, 0x82, 0xAC, open, b'x' as u32];
+		let (events, lp, _) = run_script(tok, script, vec![], Some(0));
+		assert_eq!(
+			events,
+			vec![
+				OutEv::Text("€".into()),
+				OutEv::Special(open, "<tool_call>".into()),
+				OutEv::Text("x".into()),
+			]
+		);
+		assert_eq!(lp, vec![0xE2, 0x82, 0xAC, open, b'x' as u32]);
+
+		// Incomplete UTF-8 prefix right before Special is flushed lossily instead of swallowing Special.
+		let (tok, _, open, _) = test_tok();
+		let script = vec![0xE2, open, b'y' as u32];
+		let (events, lp, _) = run_script(tok, script, vec![], Some(0));
+		assert_eq!(
+			events,
+			vec![
+				OutEv::Text("\u{FFFD}".into()),
+				OutEv::Special(open, "<tool_call>".into()),
+				OutEv::Text("y".into()),
+			]
+		);
+		assert_eq!(lp, vec![0xE2, open, b'y' as u32]);
+	}
 }

@@ -115,7 +115,7 @@ pub fn handle_completion_sync(
 
 	for ev in events {
 		match ev {
-			Event::Text(t) => {
+			Event::Text(t) | Event::Special { text: t, .. } => {
 				content.push_str(&t);
 			}
 			Event::Logprobs(l) => scored.extend(l.iter().map(|lp| logprob_json(lp, tok))),
@@ -177,7 +177,7 @@ pub fn handle_completion_stream(
 	for ev in events {
 		match ev {
 			Event::Logprobs(l) => scored.extend(l.iter().map(|lp| logprob_json(lp, tok))),
-			Event::Text(t) => {
+			Event::Text(t) | Event::Special { text: t, .. } => {
 				let mut chunk = json!({
 								"content": t,
 								"stop": false

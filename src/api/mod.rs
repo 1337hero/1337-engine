@@ -7,4 +7,5 @@ pub mod llama_native;
 pub mod openai_chat;
 pub mod openai_completions;
 pub mod openai_responses;
+pub mod parser;
 pub mod toolcall;

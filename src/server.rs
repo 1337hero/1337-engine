@@ -11,6 +11,7 @@ use serde_json::{Map, Value, json};
 
 use crate::api;
 use crate::api::internal::GenRequest;
+use crate::api::parser::ResponseParser;
 use crate::chat::ChatTemplate;
 use crate::sampler::SampleParams;
 use crate::sched::{CancelFlag, Error, Event, Job, JobSender};
@@ -344,24 +345,19 @@ fn handle_chat_completions(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std
 		Err(e) => return respond_error(&mut conn, e),
 	};
 
+	let parser = ResponseParser::new(sh.template.protocol(), &sh.tok, gen_req.thinking, gen_req.tools);
 	if gen_req.stream {
 		api::openai_chat::handle_stream(
 			conn,
 			events,
 			&sh.model,
-			gen_req.thinking.is_enabled(),
-			gen_req.tools,
+			parser,
 			gen_req.stream_include_usage,
 			gen_req.logprobs.map(|_| &sh.tok),
 		)
 	} else {
-		match api::openai_chat::handle_sync(
-			events,
-			&sh.model,
-			gen_req.thinking.is_enabled(),
-			gen_req.tools,
-			gen_req.logprobs.map(|_| &sh.tok),
-		) {
+		match api::openai_chat::handle_sync(events, &sh.model, parser, gen_req.logprobs.map(|_| &sh.tok))
+		{
 			Ok(resp) => respond_cors(&mut conn, 200, &resp),
 			Err(e) => respond_error(&mut conn, e),
 		}
@@ -432,21 +428,11 @@ fn handle_responses(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std::io::R
 		Err(e) => return respond_error(&mut conn, e),
 	};
 
+	let parser = ResponseParser::new(sh.template.protocol(), &sh.tok, gen_req.thinking, gen_req.tools);
 	if gen_req.stream {
-		api::openai_responses::handle_stream(
-			conn,
-			events,
-			&sh.model,
-			gen_req.thinking.is_enabled(),
-			gen_req.tools,
-		)
+		api::openai_responses::handle_stream(conn, events, &sh.model, parser)
 	} else {
-		match api::openai_responses::handle_sync(
-			events,
-			&sh.model,
-			gen_req.thinking.is_enabled(),
-			gen_req.tools,
-		) {
+		match api::openai_responses::handle_sync(events, &sh.model, parser) {
 			Ok(resp) => respond_cors(&mut conn, 200, &resp),
 			Err(e) => respond_error(&mut conn, e),
 		}
@@ -487,17 +473,11 @@ fn handle_anthropic_messages(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> s
 		Err(e) => return respond_anthropic_error(&mut conn, e),
 	};
 
+	let parser = ResponseParser::new(sh.template.protocol(), &sh.tok, gen_req.thinking, gen_req.tools);
 	if gen_req.stream {
-		api::anthropic::handle_stream(
-			conn,
-			events,
-			&sh.model,
-			gen_req.thinking.is_enabled(),
-			gen_req.tools,
-		)
+		api::anthropic::handle_stream(conn, events, &sh.model, parser)
 	} else {
-		match api::anthropic::handle_sync(events, &sh.model, gen_req.thinking.is_enabled(), gen_req.tools)
-		{
+		match api::anthropic::handle_sync(events, &sh.model, parser) {
 			Ok(resp) => respond_cors(&mut conn, 200, &resp),
 			Err(e) => respond_anthropic_error(&mut conn, e),
 		}

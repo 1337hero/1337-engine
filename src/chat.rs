@@ -79,7 +79,6 @@ impl ChatTemplate {
 		}
 	}
 
-	#[cfg(test)]
 	pub(crate) fn protocol(&self) -> ChatProtocol {
 		self.protocol
 	}
@@ -988,16 +987,42 @@ mod tests {
 		if !model_dir.join("tiktoken.model").exists() {
 			return;
 		}
+		use crate::tokenizer::TokenKind;
 		let tok = Tokenizer::from_qwen4_dir(&model_dir).expect("load qwen4 tiktoken");
 		assert_eq!(tok.vocab_size(), 248_320);
 		assert_eq!(tok.eos, 248_046);
 		assert_eq!(tok.bos, 248_044);
-		assert_eq!(tok.token_types[248_044], 3, "<|endoftext|> must be control");
-		assert_eq!(tok.token_types[248_046], 3, "<|im_end|> must be control");
-		assert_eq!(tok.token_types[248_064], 4, "<tool_call> must pass through to parser");
-		assert_eq!(tok.token_types[248_065], 4, "</tool_call> must pass through to parser");
-		assert_eq!(tok.token_types[248_068], 4, "<think> must pass through to parser");
-		assert_eq!(tok.token_types[248_069], 4, "</think> must pass through to parser");
+		assert_eq!(
+			tok.token_kind(248_044),
+			TokenKind::SilentControl,
+			"<|endoftext|> must be silent control"
+		);
+		assert_eq!(
+			tok.token_kind(248_045),
+			TokenKind::SilentControl,
+			"<|im_start|> must be silent control"
+		);
+		assert_eq!(
+			tok.token_kind(248_046),
+			TokenKind::SilentControl,
+			"<|im_end|> must be silent control"
+		);
+		assert_eq!(
+			tok.token_kind(248_058),
+			TokenKind::Special,
+			"<tool_call> must pass through to parser"
+		);
+		assert_eq!(
+			tok.token_kind(248_059),
+			TokenKind::Special,
+			"</tool_call> must pass through to parser"
+		);
+		assert_eq!(tok.token_kind(248_068), TokenKind::Special, "<think> must pass through to parser");
+		assert_eq!(tok.token_kind(248_069), TokenKind::Special, "</think> must pass through to parser");
+		assert_eq!(tok.special_id("<tool_call>"), Some(248_058));
+		assert_eq!(tok.special_id("</tool_call>"), Some(248_059));
+		assert_eq!(tok.special_id("<think>"), Some(248_068));
+		assert_eq!(tok.special_id("</think>"), Some(248_069));
 
 		let tmpl = ChatTemplate::qwen4();
 
