@@ -32,11 +32,20 @@ pub fn require_fixture(var: &str, what: &str) -> PathBuf {
 	})
 }
 
-/// [`require_fixture`] for tests whose call sites take a borrowed `&Path`: caches the first
-/// resolution for the process, so the reference outlives the helper's return.
-pub fn fixture_ref(var: &str, what: &str) -> &'static std::path::Path {
-	static CACHE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-	CACHE.get_or_init(|| require_fixture(var, what)).as_path()
+/// [`require_fixture`] for tests whose call sites take a borrowed `&Path`: caches one
+/// resolution per variable for the process, so the reference outlives the helper's return.
+pub fn fixture_ref(var: &'static str, what: &str) -> &'static std::path::Path {
+	static CACHE: std::sync::OnceLock<
+		std::sync::Mutex<std::collections::HashMap<&'static str, &'static std::path::Path>>,
+	> = std::sync::OnceLock::new();
+	let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+	let mut guard = cache.lock().expect("fixture cache poisoned");
+	if let Some(&path) = guard.get(var) {
+		return path;
+	}
+	let path: &'static std::path::Path = Box::leak(require_fixture(var, what).into_boxed_path());
+	guard.insert(var, path);
+	path
 }
 
 /// Oracle dump directory produced by `1337-engine qsa-oracle <model-dir> full <n>`:

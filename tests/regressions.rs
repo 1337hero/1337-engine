@@ -174,8 +174,29 @@ fn whitespace_matches_documented_regex() {
 }
 #[test]
 fn malformed_tool_call_does_not_panic() {
-	let mut p = api::toolcall::ToolCallParser::new(Default::default());
+	let mut p = api::toolcall::ToolCallParser::new(one_tool());
 	let _ = p.push("<tool_call></function><function=x></tool_call>", true);
+}
+fn one_tool() -> api::toolcall::ToolSchemas {
+	api::toolcall::ToolSchemas::new(Some(&serde_json::json!([{"name": "f"}])))
+}
+#[test]
+fn malformed_tool_calls_reach_the_client_as_text() {
+	use serde_json::json;
+	let raw = "<tool_call><function=f><parameter=a>1</function></tool_call>";
+	let events = || [sched::Event::Text(raw.into()), sched::Event::Done(done())].into_iter();
+
+	let chat = api::openai_chat::handle_sync(events(), "test", false, one_tool(), None).unwrap();
+	assert_eq!(chat["choices"][0]["message"], json!({"role": "assistant", "content": raw}));
+	assert_eq!(chat["choices"][0]["finish_reason"], done().finish_reason);
+
+	let message = api::anthropic::handle_sync(events(), "test", false, one_tool()).unwrap();
+	assert_eq!(message["content"], json!([{"type": "text", "text": raw}]));
+	assert_ne!(message["stop_reason"], "tool_use");
+
+	let response = api::openai_responses::handle_sync(events(), "test", false, one_tool()).unwrap();
+	assert_eq!(response["output"].as_array().unwrap().len(), 1);
+	assert_eq!(response["output"][0]["content"][0]["text"], raw);
 }
 #[test]
 fn oversized_token_ids_are_rejected() {
@@ -289,7 +310,7 @@ fn streaming_tool_calls_have_indexes() {
 	tx.send(sched::Event::Text("<tool_call><function=f></function></tool_call>".into())).unwrap();
 	tx.send(sched::Event::Done(done())).unwrap();
 	drop(tx);
-	let tools = api::toolcall::ToolSchemas::new(Some(&serde_json::json!([{"name": "f"}])));
+	let tools = one_tool();
 	let t = std::thread::spawn(move || {
 		api::openai_chat::handle_stream(server, rx, "test", false, tools, false, None).unwrap()
 	});
