@@ -4,7 +4,6 @@
 
 use std::io::Write;
 use std::net::TcpStream;
-use std::sync::mpsc::Receiver;
 
 use serde_json::{Map, Value, json};
 
@@ -13,13 +12,19 @@ use crate::sampler::SampleParams;
 use crate::sched::{Done, Error, Event};
 use crate::tokenizer::Tokenizer;
 
-use super::internal::{GenRequest, Thinking, logprob_json, openai_error_body, parse_top_logprobs};
+use super::internal::{
+	GenRequest, Prompt, Thinking, logprob_json, openai_error_body, parse_sampling, parse_stop,
+	parse_top_logprobs, reject_unsupported,
+};
+use super::toolcall::ToolSchemas;
 
 pub fn parse_completion_request(
 	req: &Value, tok: &Tokenizer, defaults: &SampleParams,
 ) -> Result<GenRequest, Error> {
-	let (prompt_text, prompt_ids) = match req.get("prompt") {
-		Some(Value::String(s)) => (s.clone(), None),
+	reject_unsupported(req)?;
+
+	let prompt = match req.get("prompt") {
+		Some(Value::String(s)) => Prompt::Text(s.clone()),
 		Some(Value::Array(arr)) => {
 			let all_numbers = arr.iter().all(Value::is_number);
 			if all_numbers {
@@ -27,7 +32,7 @@ pub fn parse_completion_request(
 					.iter()
 					.map(|value| super::internal::parse_token_id(value, tok))
 					.collect::<Result<Vec<_>, _>>()?;
-				(String::new(), Some(ids))
+				Prompt::Ids(ids)
 			} else {
 				let mut text = String::new();
 				for item in arr {
@@ -45,7 +50,7 @@ pub fn parse_completion_request(
 						}
 					}
 				}
-				(text, None)
+				Prompt::Text(text)
 			}
 		}
 		_ => {
@@ -53,30 +58,10 @@ pub fn parse_completion_request(
 		}
 	};
 
-	let f = |k: &str| req.get(k).and_then(Value::as_f64);
-	let u = |k: &str| req.get(k).and_then(Value::as_u64);
-	let i = |k: &str| req.get(k).and_then(Value::as_i64);
+	let sampling = parse_sampling(req, defaults)?;
+	let stop = parse_stop(req, "stop")?;
 
-	let sampling = SampleParams {
-		temperature: f("temperature").map_or(defaults.temperature, |v| v as f32),
-		top_k: u("top_k").map_or(defaults.top_k, |v| v as usize),
-		top_p: f("top_p").map_or(defaults.top_p, |v| v as f32),
-		min_p: f("min_p").map_or(defaults.min_p, |v| v as f32),
-		seed: match i("seed") {
-			Some(s) if s >= 0 => s as u64,
-			_ => std::time::SystemTime::now()
-				.duration_since(std::time::UNIX_EPOCH)
-				.map_or(0, |d| d.as_nanos() as u64),
-		},
-	};
-
-	let stop = match req.get("stop") {
-		Some(Value::String(s)) => vec![s.clone()],
-		Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
-		_ => Vec::new(),
-	};
-
-	let max_tokens = match i("n_predict") {
+	let max_tokens = match req.get("n_predict").and_then(Value::as_i64) {
 		Some(n) if n >= 0 => n as usize,
 		Some(-1) | None => usize::MAX,
 		_ => usize::MAX,
@@ -89,8 +74,7 @@ pub fn parse_completion_request(
 	let logprobs = parse_top_logprobs(req, "n_probs")?.filter(|&n| n > 0);
 
 	Ok(GenRequest {
-		prompt_text,
-		prompt_ids,
+		prompt,
 		max_tokens,
 		sampling,
 		stop,
@@ -99,7 +83,7 @@ pub fn parse_completion_request(
 		stream_include_usage: false,
 		echo: false,
 		return_tokens,
-		has_tools: false,
+		tools: ToolSchemas::default(),
 		logprobs,
 	})
 }
@@ -121,14 +105,15 @@ fn timings(d: &Done) -> Value {
 
 /// `n_probs` is whether the request asked for `completion_probabilities`.
 pub fn handle_completion_sync(
-	rx: Receiver<Event>, model: &str, return_tokens: bool, n_probs: bool, tok: &Tokenizer,
+	events: impl IntoIterator<Item = Event>, model: &str, return_tokens: bool, n_probs: bool,
+	tok: &Tokenizer,
 ) -> Result<Value, Error> {
 	let mut content = String::new();
 	let mut tokens: Vec<u32> = Vec::new();
 	let mut scored: Vec<Value> = Vec::new();
 	let mut done_info = None;
 
-	for ev in rx {
+	for ev in events {
 		match ev {
 			Event::Text(t) => {
 				content.push_str(&t);
@@ -173,8 +158,8 @@ pub fn handle_completion_sync(
 }
 
 pub fn handle_completion_stream(
-	mut conn: TcpStream, rx: Receiver<Event>, model: &str, return_tokens: bool, n_probs: bool,
-	tok: &Tokenizer,
+	mut conn: TcpStream, events: impl IntoIterator<Item = Event>, model: &str, return_tokens: bool,
+	n_probs: bool, tok: &Tokenizer,
 ) -> std::io::Result<()> {
 	write!(
 		conn,
@@ -189,7 +174,7 @@ pub fn handle_completion_stream(
 	// Tokens scored but not yet attached to a chunk.
 	let mut scored: Vec<Value> = Vec::new();
 
-	for ev in rx {
+	for ev in events {
 		match ev {
 			Event::Logprobs(l) => scored.extend(l.iter().map(|lp| logprob_json(lp, tok))),
 			Event::Text(t) => {

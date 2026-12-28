@@ -1,18 +1,27 @@
 //! Multi-protocol HTTP front end: OpenAI, Anthropic, llama-native APIs.
 //! One thread per connection; generation itself happens on the driver thread.
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value, json};
 
 use crate::api;
+use crate::api::internal::GenRequest;
 use crate::chat::ChatTemplate;
 use crate::sampler::SampleParams;
-use crate::sched::{Error, Job};
+use crate::sched::{CancelFlag, Error, Event, Job, JobSender};
 use crate::tokenizer::Tokenizer;
+
+/// Room for a full context of text plus JSON escaping and tool schemas.
+const MAX_BODY_BYTES: u64 = 64 << 20;
+/// Request line and headers together.
+const MAX_HEAD_BYTES: u64 = 64 << 10;
+/// How often a waiting request checks that its client is still connected.
+const HANGUP_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 
 pub struct Shared {
 	pub model: String,
@@ -21,7 +30,7 @@ pub struct Shared {
 	/// Template variables applied unless the request overrides them (e.g. enable_thinking).
 	pub default_kwargs: Map<String, Value>,
 	pub defaults: SampleParams,
-	pub jobs: Sender<Job>,
+	pub jobs: JobSender,
 	/// Number of slots (for /props, /slots).
 	pub n_slots: usize,
 	/// Context size (for /props).
@@ -59,8 +68,22 @@ struct Request {
 	body: Vec<u8>,
 }
 
-fn parse_request(conn: &mut TcpStream) -> std::io::Result<Request> {
-	let mut reader = BufReader::new(conn.try_clone()?);
+enum RequestError {
+	/// The connection failed; there is nobody to answer.
+	Io(std::io::Error),
+	/// The request itself is refused.
+	Refused(Error),
+}
+
+impl From<std::io::Error> for RequestError {
+	fn from(err: std::io::Error) -> Self {
+		Self::Io(err)
+	}
+}
+
+fn parse_request(conn: &TcpStream) -> Result<Request, RequestError> {
+	let refuse = |message: String| RequestError::Refused(message.into());
+	let mut reader = BufReader::new(conn).take(MAX_HEAD_BYTES);
 	let mut line = String::new();
 	reader.read_line(&mut line)?;
 	let mut parts = line.split_whitespace();
@@ -68,7 +91,7 @@ fn parse_request(conn: &mut TcpStream) -> std::io::Result<Request> {
 	let full_path = parts.next().unwrap_or("").to_string();
 	let path = full_path.split('?').next().unwrap_or("").to_string();
 
-	let mut len = 0usize;
+	let mut len = 0u64;
 	loop {
 		let mut h = String::new();
 		if reader.read_line(&mut h)? == 0 || h.trim().is_empty() {
@@ -77,19 +100,113 @@ fn parse_request(conn: &mut TcpStream) -> std::io::Result<Request> {
 		if let Some((k, v)) = h.split_once(':')
 			&& k.eq_ignore_ascii_case("content-length")
 		{
-			len = v.trim().parse().unwrap_or(0);
+			len = v.trim().parse().map_err(|_| refuse(format!("invalid Content-Length: {}", v.trim())))?;
 		}
 		// Accept and ignore Authorization, anthropic-version, x-api-key headers
 	}
-	let mut body = vec![0u8; len];
-	reader.read_exact(&mut body)?;
+	if reader.limit() == 0 {
+		return Err(refuse(format!("request headers are longer than {MAX_HEAD_BYTES} bytes")));
+	}
+	if len > MAX_BODY_BYTES {
+		return Err(RequestError::Refused(Error::BodyTooLarge { got: len, max: MAX_BODY_BYTES }));
+	}
+
+	// Grows with the bytes that arrive, not with the length the client claims.
+	let mut body = Vec::new();
+	reader.set_limit(len);
+	reader.read_to_end(&mut body)?;
+	if (body.len() as u64) < len {
+		return Err(std::io::Error::from(ErrorKind::UnexpectedEof).into());
+	}
 
 	Ok(Request { method, path, body })
 }
 
+/// Answer a request whose body was not read. Closing with unread bytes resets the connection and
+/// can lose the answer, so the client gets a moment to finish sending first.
+fn refuse(mut conn: TcpStream, err: Error) -> std::io::Result<()> {
+	respond_error(&mut conn, err)?;
+	conn.shutdown(Shutdown::Write)?;
+	conn.set_read_timeout(Some(Duration::from_secs(1)))?;
+	std::io::copy(&mut conn.take(MAX_BODY_BYTES), &mut std::io::sink())?;
+	Ok(())
+}
+
+/// Events of one submitted job. Iteration ends early when the client hangs up, and dropping
+/// this cancels the job, so a handler that returns for any reason stops its generation.
+struct JobEvents {
+	rx: Receiver<Event>,
+	conn: TcpStream,
+	cancel: CancelFlag,
+	next_check: Instant,
+}
+
+impl Iterator for JobEvents {
+	type Item = Event;
+
+	fn next(&mut self) -> Option<Event> {
+		loop {
+			let now = Instant::now();
+			if now >= self.next_check {
+				if hung_up(&self.conn) {
+					return None;
+				}
+				self.next_check = now + HANGUP_CHECK_INTERVAL;
+			}
+			match self.rx.recv_timeout(self.next_check - now) {
+				Ok(event) => return Some(event),
+				Err(RecvTimeoutError::Timeout) => {}
+				Err(RecvTimeoutError::Disconnected) => return None,
+			}
+		}
+	}
+}
+
+impl Drop for JobEvents {
+	fn drop(&mut self) {
+		self.cancel.cancel();
+	}
+}
+
+/// Whether the client closed its side. Bytes past the request body are discarded: every response
+/// closes the connection, so nothing after the first request is served.
+fn hung_up(mut conn: &TcpStream) -> bool {
+	if conn.set_nonblocking(true).is_err() {
+		return true;
+	}
+	let closed = match conn.read(&mut [0u8; 512]) {
+		Ok(n) => n == 0,
+		Err(e) => !matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted),
+	};
+	// Response writes share this socket and expect it to block.
+	conn.set_nonblocking(false).is_err() || closed
+}
+
+/// Queue a parsed request for generation.
+fn submit(conn: &TcpStream, sh: &Shared, gen_req: &GenRequest) -> Result<JobEvents, Error> {
+	let prompt = gen_req.prompt.to_ids(&sh.tok);
+	sh.tok.validate_ids(&prompt)?;
+	// Fails only when the process is out of descriptors, which passes like any other shortage.
+	let conn = conn.try_clone().map_err(|_| Error::AtCapacity)?;
+	let (tx, rx) = channel();
+	let cancel = sh.jobs.send(Job {
+		prompt,
+		max_tokens: gen_req.max_tokens,
+		sampling: gen_req.sampling.clone(),
+		stop: gen_req.stop.clone(),
+		logprobs: gen_req.logprobs,
+		tx,
+	})?;
+	Ok(JobEvents { rx, conn, cancel, next_check: Instant::now() + HANGUP_CHECK_INTERVAL })
+}
+
 fn handle(mut conn: TcpStream, sh: &Shared) -> std::io::Result<()> {
 	conn.set_nodelay(true)?;
-	let req = parse_request(&mut conn)?;
+	let req = match parse_request(&conn) {
+		Ok(req) => req,
+		Err(RequestError::Io(err)) => return Err(err),
+		Err(RequestError::Refused(err)) => return refuse(conn, err),
+	};
 
 	if req.method == "OPTIONS" {
 		return respond_options(&mut conn);
@@ -176,6 +293,8 @@ fn reason(code: u16) -> &'static str {
 		200 => "OK",
 		400 => "Bad Request",
 		404 => "Not Found",
+		413 => "Content Too Large",
+		429 => "Too Many Requests",
 		500 => "Internal Server Error",
 		501 => "Not Implemented",
 		503 => "Service Unavailable",
@@ -220,44 +339,27 @@ fn handle_chat_completions(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std
 		Err(e) => return respond_error(&mut conn, e),
 	};
 
-	let prompt = sh.tok.encode(&gen_req.prompt_text, true);
-	if let Err(error) = sh.tok.validate_ids(&prompt) {
-		return respond_error(&mut conn, error.into());
-	}
-
-	let (tx, rx) = channel();
-
-	if sh
-		.jobs
-		.send(Job {
-			prompt,
-			max_tokens: gen_req.max_tokens,
-			sampling: gen_req.sampling.clone(),
-			stop: gen_req.stop.clone(),
-			logprobs: gen_req.logprobs,
-			tx,
-		})
-		.is_err()
-	{
-		return respond_error(&mut conn, Error::Stopped);
-	}
+	let events = match submit(&conn, sh, &gen_req) {
+		Ok(events) => events,
+		Err(e) => return respond_error(&mut conn, e),
+	};
 
 	if gen_req.stream {
 		api::openai_chat::handle_stream(
 			conn,
-			rx,
+			events,
 			&sh.model,
 			gen_req.thinking.is_enabled(),
-			gen_req.has_tools,
+			gen_req.tools,
 			gen_req.stream_include_usage,
 			gen_req.logprobs.map(|_| &sh.tok),
 		)
 	} else {
 		match api::openai_chat::handle_sync(
-			rx,
+			events,
 			&sh.model,
 			gen_req.thinking.is_enabled(),
-			gen_req.has_tools,
+			gen_req.tools,
 			gen_req.logprobs.map(|_| &sh.tok),
 		) {
 			Ok(resp) => respond_cors(&mut conn, 200, &resp),
@@ -279,44 +381,17 @@ fn handle_completions(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std::io:
 		Err(e) => return respond_error(&mut conn, e),
 	};
 
-	let prompt = if let Some(ids) = &gen_req.prompt_ids {
-		ids.clone()
-	} else {
-		sh.tok.encode(&gen_req.prompt_text, true)
+	let echo_prefix = if gen_req.echo { gen_req.prompt.to_text(&sh.tok) } else { String::new() };
+	let events = match submit(&conn, sh, &gen_req) {
+		Ok(events) => events,
+		Err(e) => return respond_error(&mut conn, e),
 	};
-
-	let echo_prefix = if gen_req.echo {
-		if gen_req.prompt_ids.is_some() { sh.tok.decode(&prompt) } else { gen_req.prompt_text.clone() }
-	} else {
-		String::new()
-	};
-
-	if let Err(error) = sh.tok.validate_ids(&prompt) {
-		return respond_error(&mut conn, error.into());
-	}
-
-	let (tx, rx) = channel();
-
-	if sh
-		.jobs
-		.send(Job {
-			prompt,
-			max_tokens: gen_req.max_tokens,
-			sampling: gen_req.sampling.clone(),
-			stop: gen_req.stop.clone(),
-			logprobs: gen_req.logprobs,
-			tx,
-		})
-		.is_err()
-	{
-		return respond_error(&mut conn, Error::Stopped);
-	}
 
 	let logprobs = gen_req.logprobs.map(|_| &sh.tok);
 	if gen_req.stream {
-		api::openai_completions::handle_stream(conn, rx, &sh.model, &echo_prefix, logprobs)
+		api::openai_completions::handle_stream(conn, events, &sh.model, &echo_prefix, logprobs)
 	} else {
-		match api::openai_completions::handle_sync(rx, &sh.model, &echo_prefix, logprobs) {
+		match api::openai_completions::handle_sync(events, &sh.model, &echo_prefix, logprobs) {
 			Ok(resp) => respond_cors(&mut conn, 200, &resp),
 			Err(e) => respond_error(&mut conn, e),
 		}
@@ -352,42 +427,25 @@ fn handle_responses(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std::io::R
 		Err(e) => return respond_error(&mut conn, e),
 	};
 
-	let prompt = sh.tok.encode(&gen_req.prompt_text, true);
-	if let Err(error) = sh.tok.validate_ids(&prompt) {
-		return respond_error(&mut conn, error.into());
-	}
-
-	let (tx, rx) = channel();
-
-	if sh
-		.jobs
-		.send(Job {
-			prompt,
-			max_tokens: gen_req.max_tokens,
-			sampling: gen_req.sampling.clone(),
-			stop: gen_req.stop.clone(),
-			logprobs: gen_req.logprobs,
-			tx,
-		})
-		.is_err()
-	{
-		return respond_error(&mut conn, Error::Stopped);
-	}
+	let events = match submit(&conn, sh, &gen_req) {
+		Ok(events) => events,
+		Err(e) => return respond_error(&mut conn, e),
+	};
 
 	if gen_req.stream {
 		api::openai_responses::handle_stream(
 			conn,
-			rx,
+			events,
 			&sh.model,
 			gen_req.thinking.is_enabled(),
-			gen_req.has_tools,
+			gen_req.tools,
 		)
 	} else {
 		match api::openai_responses::handle_sync(
-			rx,
+			events,
 			&sh.model,
 			gen_req.thinking.is_enabled(),
-			gen_req.has_tools,
+			gen_req.tools,
 		) {
 			Ok(resp) => respond_cors(&mut conn, 200, &resp),
 			Err(e) => respond_error(&mut conn, e),
@@ -424,38 +482,21 @@ fn handle_anthropic_messages(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> s
 		Err(e) => return respond_anthropic_error(&mut conn, e),
 	};
 
-	let prompt = sh.tok.encode(&gen_req.prompt_text, true);
-	if let Err(error) = sh.tok.validate_ids(&prompt) {
-		return respond_anthropic_error(&mut conn, error.into());
-	}
-
-	let (tx, rx) = channel();
-
-	if sh
-		.jobs
-		.send(Job {
-			prompt,
-			max_tokens: gen_req.max_tokens,
-			sampling: gen_req.sampling.clone(),
-			stop: gen_req.stop.clone(),
-			logprobs: gen_req.logprobs,
-			tx,
-		})
-		.is_err()
-	{
-		return respond_anthropic_error(&mut conn, Error::Stopped);
-	}
+	let events = match submit(&conn, sh, &gen_req) {
+		Ok(events) => events,
+		Err(e) => return respond_anthropic_error(&mut conn, e),
+	};
 
 	if gen_req.stream {
 		api::anthropic::handle_stream(
 			conn,
-			rx,
+			events,
 			&sh.model,
 			gen_req.thinking.is_enabled(),
-			gen_req.has_tools,
+			gen_req.tools,
 		)
 	} else {
-		match api::anthropic::handle_sync(rx, &sh.model, gen_req.thinking.is_enabled(), gen_req.has_tools)
+		match api::anthropic::handle_sync(events, &sh.model, gen_req.thinking.is_enabled(), gen_req.tools)
 		{
 			Ok(resp) => respond_cors(&mut conn, 200, &resp),
 			Err(e) => respond_anthropic_error(&mut conn, e),
@@ -492,37 +533,15 @@ fn handle_llama_completion(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std
 		Err(e) => return respond_error(&mut conn, e),
 	};
 
-	let prompt = if let Some(ids) = &gen_req.prompt_ids {
-		ids.clone()
-	} else {
-		sh.tok.encode(&gen_req.prompt_text, true)
+	let events = match submit(&conn, sh, &gen_req) {
+		Ok(events) => events,
+		Err(e) => return respond_error(&mut conn, e),
 	};
-
-	if let Err(error) = sh.tok.validate_ids(&prompt) {
-		return respond_error(&mut conn, error.into());
-	}
-
-	let (tx, rx) = channel();
-
-	if sh
-		.jobs
-		.send(Job {
-			prompt,
-			max_tokens: gen_req.max_tokens,
-			sampling: gen_req.sampling.clone(),
-			stop: gen_req.stop.clone(),
-			logprobs: gen_req.logprobs,
-			tx,
-		})
-		.is_err()
-	{
-		return respond_error(&mut conn, Error::Stopped);
-	}
 
 	if gen_req.stream {
 		api::llama_native::handle_completion_stream(
 			conn,
-			rx,
+			events,
 			&sh.model,
 			gen_req.return_tokens,
 			gen_req.logprobs.is_some(),
@@ -530,7 +549,7 @@ fn handle_llama_completion(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std
 		)
 	} else {
 		match api::llama_native::handle_completion_sync(
-			rx,
+			events,
 			&sh.model,
 			gen_req.return_tokens,
 			gen_req.logprobs.is_some(),

@@ -4,7 +4,6 @@
 
 use std::io::Write;
 use std::net::TcpStream;
-use std::sync::mpsc::Receiver;
 
 use serde_json::{Map, Value, json};
 
@@ -14,10 +13,10 @@ use crate::sched::{Done, Error, Event};
 use crate::tokenizer::Tokenizer;
 
 use super::internal::{
-	GenRequest, Thinking, extract_sampling, extract_stop, logprob_json, merge_kwargs,
-	openai_error_body, parse_top_logprobs,
+	GenRequest, Prompt, Thinking, logprob_json, merge_kwargs, openai_error_body, parse_sampling,
+	parse_stop, parse_top_logprobs, reject_unsupported, tools_allowed,
 };
-use super::toolcall::{ToolCallParser, tool_calls_to_openai};
+use super::toolcall::{ToolCallParser, ToolSchemas, tool_calls_to_openai};
 
 /// Splits streamed text into reasoning (inside <think>...</think>) and answer.
 pub struct ThinkSplit {
@@ -75,14 +74,13 @@ pub fn parse_request(
 		});
 	}
 
+	reject_unsupported(req)?;
+
 	let messages = req
 		.get("messages")
 		.ok_or_else(|| Error::Invalid { param: Some("messages"), message: "missing messages".into() })?;
 
-	let tools = match req.get("tool_choice") {
-		Some(Value::String(s)) if s == "none" => None,
-		_ => req.get("tools"),
-	};
+	let tools = if tools_allowed(req)? { req.get("tools") } else { None };
 
 	let mut kwargs = merge_kwargs(default_kwargs, req.get("chat_template_kwargs"));
 	if !kwargs.contains_key("reasoning_effort")
@@ -91,14 +89,11 @@ pub fn parse_request(
 		kwargs.insert("reasoning_effort".into(), effort.clone());
 	}
 
-	// response_format is accepted but ignored (the model is text-only)
-
-	let prompt_text = template.render(messages, tools, &kwargs)?;
-	let prompt_ids = Some(template.encode(tok, messages, tools, &kwargs)?);
+	let prompt = Prompt::Ids(template.encode(tok, messages, tools, &kwargs)?);
 	let thinking = template.thinking_enabled(&kwargs);
 
-	let sampling = extract_sampling(req, defaults);
-	let stop = extract_stop(req);
+	let sampling = parse_sampling(req, defaults)?;
+	let stop = parse_stop(req, "stop")?;
 	let max_tokens = req
 		.get("max_completion_tokens")
 		.or(req.get("max_tokens"))
@@ -126,8 +121,7 @@ pub fn parse_request(
 	};
 
 	Ok(GenRequest {
-		prompt_text,
-		prompt_ids,
+		prompt,
 		max_tokens,
 		sampling,
 		stop,
@@ -136,7 +130,7 @@ pub fn parse_request(
 		stream_include_usage: include_usage,
 		echo: false,
 		return_tokens: false,
-		has_tools: tools.is_some(),
+		tools: ToolSchemas::new(tools),
 		logprobs,
 	})
 }
@@ -176,19 +170,20 @@ fn timings(d: &Done) -> Value {
 /// Handle non-streaming chat completion. `logprobs` holds the tokenizer when the request asked
 /// for log-probabilities; they cover every generated token, reasoning and tool calls included.
 pub fn handle_sync(
-	rx: Receiver<Event>, model: &str, thinking_enabled: bool, has_tools: bool,
+	events: impl IntoIterator<Item = Event>, model: &str, thinking_enabled: bool, tools: ToolSchemas,
 	logprobs: Option<&Tokenizer>,
 ) -> Result<Value, Error> {
 	let (id, created) = gen_ids();
+	let has_tools = !tools.is_empty();
 	let mut split = ThinkSplit::new(thinking_enabled);
-	let mut tool_parser = ToolCallParser::new();
+	let mut tool_parser = ToolCallParser::new(tools);
 
 	let (mut reasoning, mut content) = (String::new(), String::new());
 	let mut calls = Vec::new();
 	let mut scored: Vec<Value> = Vec::new();
 	let mut done_info = None;
 
-	for ev in rx {
+	for ev in events {
 		match ev {
 			Event::Text(t) => {
 				let (r, c) = split.push(&t, false);
@@ -259,10 +254,11 @@ pub fn handle_sync(
 /// Handle streaming chat completion. With `logprobs` (see `handle_sync`), each chunk carries the
 /// tokens scored since the previous chunk; the finishing chunk carries any that remain.
 pub fn handle_stream(
-	mut conn: TcpStream, rx: Receiver<Event>, model: &str, thinking_enabled: bool, has_tools: bool,
-	include_usage: bool, logprobs: Option<&Tokenizer>,
+	mut conn: TcpStream, events: impl IntoIterator<Item = Event>, model: &str, thinking_enabled: bool,
+	tools: ToolSchemas, include_usage: bool, logprobs: Option<&Tokenizer>,
 ) -> std::io::Result<()> {
 	let (id, created) = gen_ids();
+	let has_tools = !tools.is_empty();
 
 	write!(
 		conn,
@@ -298,10 +294,10 @@ pub fn handle_stream(
 	send(&mut conn, &chunk(json!({"role": "assistant", "content": ""}), Value::Null, &mut scored))?;
 
 	let mut split = ThinkSplit::new(thinking_enabled);
-	let mut tool_parser = ToolCallParser::new();
+	let mut tool_parser = ToolCallParser::new(tools);
 	let mut all_calls = Vec::new();
 
-	for ev in rx {
+	for ev in events {
 		match ev {
 			Event::Text(t) => {
 				let (r, c) = split.push(&t, false);

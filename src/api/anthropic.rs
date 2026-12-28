@@ -4,7 +4,6 @@
 
 use std::io::Write;
 use std::net::TcpStream;
-use std::sync::mpsc::Receiver;
 
 use serde_json::{Map, Value, json};
 
@@ -13,21 +12,22 @@ use crate::sampler::SampleParams;
 use crate::sched::{Done, Error, Event};
 use crate::tokenizer::Tokenizer;
 
-use super::internal::{GenRequest, Thinking, anthropic_error_body};
+use super::internal::{
+	GenRequest, Prompt, Thinking, anthropic_error_body, parse_sampling, parse_stop,
+	reject_unsupported, tools_allowed,
+};
 use super::openai_chat::ThinkSplit;
-use super::toolcall::{ToolCall, ToolCallParser, tool_calls_to_anthropic};
+use super::toolcall::{ToolCall, ToolCallParser, ToolSchemas, tool_calls_to_anthropic};
 
 /// Parse an Anthropic messages request into a GenRequest.
 pub fn parse_request(
 	req: &Value, template: &ChatTemplate, tok: &Tokenizer, default_kwargs: &Map<String, Value>,
 	defaults: &SampleParams,
 ) -> Result<GenRequest, Error> {
+	reject_unsupported(req)?;
+
 	let messages = convert_messages_to_openai(req)?;
-	let tools = convert_tools(req.get("tools"));
-	let tools = match req.get("tool_choice") {
-		Some(obj) if obj.get("type").and_then(Value::as_str) == Some("none") => None,
-		_ => tools,
-	};
+	let tools = if tools_allowed(req)? { convert_tools(req.get("tools")) } else { None };
 
 	// The Messages API thinks only when asked: {"type": "enabled", ...} turns it on, and a
 	// request without a `thinking` field gets none, whatever the server's own default is.
@@ -36,33 +36,17 @@ pub fn parse_request(
 	let wants_thinking = req.pointer("/thinking/type").and_then(Value::as_str) == Some("enabled");
 	kwargs.insert("enable_thinking".into(), Value::Bool(wants_thinking));
 
-	let prompt_text = template.render(&messages, tools.as_ref(), &kwargs)?;
-	let prompt_ids = Some(template.encode(tok, &messages, tools.as_ref(), &kwargs)?);
+	let prompt = Prompt::Ids(template.encode(tok, &messages, tools.as_ref(), &kwargs)?);
 	let thinking_enabled = template.thinking_enabled(&kwargs);
 
-	let f = |k: &str| req.get(k).and_then(Value::as_f64);
-	let u = |k: &str| req.get(k).and_then(Value::as_u64);
-	let sampling = SampleParams {
-		temperature: f("temperature").map_or(defaults.temperature, |v| v as f32),
-		top_k: u("top_k").map_or(defaults.top_k, |v| v as usize),
-		top_p: f("top_p").map_or(defaults.top_p, |v| v as f32),
-		min_p: defaults.min_p,
-		seed: std::time::SystemTime::now()
-			.duration_since(std::time::UNIX_EPOCH)
-			.map_or(0, |d| d.as_nanos() as u64),
-	};
+	let sampling = parse_sampling(req, defaults)?;
+	let stop = parse_stop(req, "stop_sequences")?;
 
-	let stop = match req.get("stop_sequences") {
-		Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
-		_ => Vec::new(),
-	};
-
-	let max_tokens = u("max_tokens").map_or(4096, |v| v as usize);
+	let max_tokens = req.get("max_tokens").and_then(Value::as_u64).map_or(4096, |v| v as usize);
 	let stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
 	Ok(GenRequest {
-		prompt_text,
-		prompt_ids,
+		prompt,
 		max_tokens,
 		sampling,
 		stop,
@@ -71,7 +55,7 @@ pub fn parse_request(
 		stream_include_usage: false,
 		echo: false,
 		return_tokens: false,
-		has_tools: tools.is_some(),
+		tools: ToolSchemas::new(tools.as_ref()),
 		logprobs: None,
 	})
 }
@@ -273,17 +257,17 @@ fn stop_reason(d: &Done, has_tool_calls: bool) -> &'static str {
 
 /// Handle non-streaming message.
 pub fn handle_sync(
-	rx: Receiver<Event>, model: &str, thinking_enabled: bool, _has_tools: bool,
+	events: impl IntoIterator<Item = Event>, model: &str, thinking_enabled: bool, tools: ToolSchemas,
 ) -> Result<Value, Error> {
 	let id = gen_id();
 	let mut split = ThinkSplit::new(thinking_enabled);
-	let mut tool_parser = ToolCallParser::new();
+	let mut tool_parser = ToolCallParser::new(tools);
 
 	let (mut reasoning, mut content) = (String::new(), String::new());
 	let mut calls: Vec<ToolCall> = Vec::new();
 	let mut done_info = None;
 
-	for ev in rx {
+	for ev in events {
 		match ev {
 			Event::Text(t) => {
 				let (r, c) = split.push(&t, false);
@@ -343,7 +327,8 @@ pub fn handle_sync(
 
 /// Handle streaming message with SSE events.
 pub fn handle_stream(
-	mut conn: TcpStream, rx: Receiver<Event>, model: &str, thinking_enabled: bool, _has_tools: bool,
+	mut conn: TcpStream, events: impl IntoIterator<Item = Event>, model: &str, thinking_enabled: bool,
+	tools: ToolSchemas,
 ) -> std::io::Result<()> {
 	let id = gen_id();
 
@@ -376,14 +361,14 @@ pub fn handle_stream(
 	)?;
 
 	let mut split = ThinkSplit::new(thinking_enabled);
-	let mut tool_parser = ToolCallParser::new();
+	let mut tool_parser = ToolCallParser::new(tools);
 
 	let mut block_idx = 0;
 	let mut thinking_started = false;
 	let mut text_started = false;
 	let mut all_calls: Vec<ToolCall> = Vec::new();
 
-	for ev in rx {
+	for ev in events {
 		match ev {
 			Event::Text(t) => {
 				let (r, c) = split.push(&t, false);
