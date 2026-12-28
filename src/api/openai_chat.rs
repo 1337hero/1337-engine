@@ -16,49 +16,8 @@ use super::internal::{
 	GenRequest, Prompt, Thinking, logprob_json, merge_kwargs, openai_error_body, parse_sampling,
 	parse_stop, parse_top_logprobs, reject_unsupported, tools_allowed,
 };
-use super::toolcall::{ToolCallParser, ToolSchemas, tool_calls_to_openai};
-
-/// Splits streamed text into reasoning (inside <think>...</think>) and answer.
-pub struct ThinkSplit {
-	thinking: bool,
-	buf: String,
-	/// Set once the closing tag has passed and until the answer's first visible character:
-	/// the blank lines the model puts after </think> belong to neither part.
-	skip_blank: bool,
-}
-
-impl ThinkSplit {
-	const CLOSE: &'static str = "</think>";
-
-	pub fn new(thinking: bool) -> Self {
-		Self { thinking, buf: String::new(), skip_blank: false }
-	}
-
-	/// Returns (reasoning, content) deltas that are safe to send now.
-	pub fn push(&mut self, text: &str, last: bool) -> (String, String) {
-		if !self.thinking {
-			let text = if self.skip_blank { text.trim_start() } else { text };
-			self.skip_blank &= text.is_empty();
-			return (String::new(), text.to_string());
-		}
-		self.buf.push_str(text);
-		if let Some(pos) = self.buf.find(Self::CLOSE) {
-			self.thinking = false;
-			let reasoning = self.buf[..pos].trim_end().to_string();
-			let content = self.buf[pos + Self::CLOSE.len()..].trim_start().to_string();
-			self.skip_blank = content.is_empty();
-			self.buf.clear();
-			return (reasoning, content);
-		}
-		// Hold back a tail that could be the start of the closing tag.
-		let mut keep = if last { 0 } else { (Self::CLOSE.len() - 1).min(self.buf.len()) };
-		while !self.buf.is_char_boundary(self.buf.len() - keep) {
-			keep += 1;
-		}
-		let out: String = self.buf.drain(..self.buf.len() - keep).collect();
-		(out, String::new())
-	}
-}
+use super::parser::{ResponseDelta, ResponseParser};
+use super::toolcall::{ToolSchemas, tool_calls_to_openai};
 
 /// Parse a chat completions request into a GenRequest.
 pub fn parse_request(
@@ -170,26 +129,21 @@ fn timings(d: &Done) -> Value {
 /// Handle non-streaming chat completion. `logprobs` holds the tokenizer when the request asked
 /// for log-probabilities; they cover every generated token, reasoning and tool calls included.
 pub fn handle_sync(
-	events: impl IntoIterator<Item = Event>, model: &str, thinking_enabled: bool, tools: ToolSchemas,
+	events: impl IntoIterator<Item = Event>, model: &str, mut parser: ResponseParser,
 	logprobs: Option<&Tokenizer>,
 ) -> Result<Value, Error> {
 	let (id, created) = gen_ids();
-	let mut split = ThinkSplit::new(thinking_enabled);
-	let mut tool_parser = ToolCallParser::new(tools);
 
-	let (mut reasoning, mut content) = (String::new(), String::new());
-	let mut calls = Vec::new();
+	let mut total = ResponseDelta::default();
 	let mut scored: Vec<Value> = Vec::new();
 	let mut done_info = None;
 
 	for ev in events {
 		match ev {
-			Event::Text(t) => {
-				let (r, c) = split.push(&t, false);
-				reasoning.push_str(&r);
-				let parsed = tool_parser.push(&c);
-				content.push_str(&parsed.text);
-				calls.extend(parsed.calls);
+			Event::Text(_) | Event::Special { .. } => {
+				if let Some(delta) = parser.push_event(&ev) {
+					total.extend(delta);
+				}
 			}
 			Event::Logprobs(l) => {
 				if let Some(tok) = logprobs {
@@ -201,12 +155,8 @@ pub fn handle_sync(
 		}
 	}
 
-	let (r, c) = split.push("", true);
-	reasoning.push_str(&r);
-	let mut parsed = tool_parser.push(&c);
-	parsed.extend(tool_parser.finish());
-	content.push_str(&parsed.text);
-	calls.extend(parsed.calls);
+	total.extend(parser.finish());
+	let ResponseDelta { reasoning, content, calls } = total;
 
 	let Some(d) = done_info else {
 		return Err(Error::Stopped);
@@ -254,8 +204,8 @@ pub fn handle_sync(
 /// Handle streaming chat completion. With `logprobs` (see `handle_sync`), each chunk carries the
 /// tokens scored since the previous chunk; the finishing chunk carries any that remain.
 pub fn handle_stream(
-	mut conn: TcpStream, events: impl IntoIterator<Item = Event>, model: &str, thinking_enabled: bool,
-	tools: ToolSchemas, include_usage: bool, logprobs: Option<&Tokenizer>,
+	mut conn: TcpStream, events: impl IntoIterator<Item = Event>, model: &str,
+	mut parser: ResponseParser, include_usage: bool, logprobs: Option<&Tokenizer>,
 ) -> std::io::Result<()> {
 	let (id, created) = gen_ids();
 
@@ -292,22 +242,23 @@ pub fn handle_stream(
 
 	send(&mut conn, &chunk(json!({"role": "assistant", "content": ""}), Value::Null, &mut scored))?;
 
-	let mut split = ThinkSplit::new(thinking_enabled);
-	let mut tool_parser = ToolCallParser::new(tools);
 	let mut all_calls = Vec::new();
 
 	for ev in events {
 		match ev {
-			Event::Text(t) => {
-				let (r, c) = split.push(&t, false);
-				if !r.is_empty() {
-					send(&mut conn, &chunk(json!({"reasoning_content": r}), Value::Null, &mut scored))?;
+			Event::Text(_) | Event::Special { .. } => {
+				if let Some(delta) = parser.push_event(&ev) {
+					if !delta.reasoning.is_empty() {
+						send(
+							&mut conn,
+							&chunk(json!({"reasoning_content": delta.reasoning}), Value::Null, &mut scored),
+						)?;
+					}
+					if !delta.content.is_empty() {
+						send(&mut conn, &chunk(json!({"content": delta.content}), Value::Null, &mut scored))?;
+					}
+					all_calls.extend(delta.calls);
 				}
-				let parsed = tool_parser.push(&c);
-				if !parsed.text.is_empty() {
-					send(&mut conn, &chunk(json!({"content": parsed.text}), Value::Null, &mut scored))?;
-				}
-				all_calls.extend(parsed.calls);
 			}
 			Event::Logprobs(l) => {
 				if let Some(tok) = logprobs {
@@ -315,29 +266,31 @@ pub fn handle_stream(
 				}
 			}
 			Event::Error(e) => {
-				let (r, c) = split.push("", true);
-				if !r.is_empty() {
-					send(&mut conn, &chunk(json!({"reasoning_content": r}), Value::Null, &mut scored))?;
+				let tail = parser.finish();
+				if !tail.reasoning.is_empty() {
+					send(
+						&mut conn,
+						&chunk(json!({"reasoning_content": tail.reasoning}), Value::Null, &mut scored),
+					)?;
 				}
-				let mut parsed = tool_parser.push(&c);
-				parsed.extend(tool_parser.finish());
-				if !parsed.text.is_empty() {
-					send(&mut conn, &chunk(json!({"content": parsed.text}), Value::Null, &mut scored))?;
+				if !tail.content.is_empty() {
+					send(&mut conn, &chunk(json!({"content": tail.content}), Value::Null, &mut scored))?;
 				}
 				send(&mut conn, &openai_error_body(&e))?;
 				break;
 			}
 			Event::Done(d) => {
-				let (r, c) = split.push("", true);
-				if !r.is_empty() {
-					send(&mut conn, &chunk(json!({"reasoning_content": r}), Value::Null, &mut scored))?;
+				let tail = parser.finish();
+				if !tail.reasoning.is_empty() {
+					send(
+						&mut conn,
+						&chunk(json!({"reasoning_content": tail.reasoning}), Value::Null, &mut scored),
+					)?;
 				}
-				let mut parsed = tool_parser.push(&c);
-				parsed.extend(tool_parser.finish());
-				if !parsed.text.is_empty() {
-					send(&mut conn, &chunk(json!({"content": parsed.text}), Value::Null, &mut scored))?;
+				if !tail.content.is_empty() {
+					send(&mut conn, &chunk(json!({"content": tail.content}), Value::Null, &mut scored))?;
 				}
-				all_calls.extend(parsed.calls);
+				all_calls.extend(tail.calls);
 
 				if !all_calls.is_empty() {
 					let mut tc = tool_calls_to_openai(&all_calls);
@@ -374,46 +327,4 @@ pub fn handle_stream(
 
 	write!(conn, "data: [DONE]\n\n")?;
 	conn.flush()
-}
-
-#[cfg(test)]
-mod tests {
-	use super::*;
-
-	#[test]
-	fn think_split_drops_blank_lines_after_close() {
-		let mut s = ThinkSplit::new(true);
-		assert_eq!(s.push("why</think>", false), ("why".to_string(), String::new()));
-		assert_eq!(s.push("\n\n", false), (String::new(), String::new()));
-		assert_eq!(s.push("51\n\nmore", false), (String::new(), "51\n\nmore".to_string()));
-	}
-
-	#[test]
-	fn think_split_basic() {
-		let mut s = ThinkSplit::new(true);
-		let (r, c) = s.push("thinking here</think>answer", true);
-		assert_eq!(r, "thinking here");
-		assert_eq!(c, "answer");
-	}
-
-	#[test]
-	fn think_split_disabled() {
-		let mut s = ThinkSplit::new(false);
-		let (r, c) = s.push("<think>foo</think>bar", true);
-		assert_eq!(r, "");
-		assert_eq!(c, "<think>foo</think>bar");
-	}
-
-	#[test]
-	fn think_split_incremental() {
-		let mut s = ThinkSplit::new(true);
-		let (r1, c1) = s.push("part1</thi", false);
-		assert_eq!(c1, "");
-		// Holds back potential tag
-
-		let (r2, c2) = s.push("nk>after", true);
-		let full_r = format!("{}{}", r1, r2);
-		assert!(full_r.contains("part1"));
-		assert_eq!(c2, "after");
-	}
 }

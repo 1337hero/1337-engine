@@ -136,13 +136,35 @@ enum BpeModel {
 	HfMerges { byte_ids: Box<[u32; 256]>, merges: HashMap<(u32, u32), (u32, u32)> },
 }
 
+/// Classification of a vocabulary token for output streaming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenKind {
+	/// Base BPE / byte token.
+	Normal,
+	/// Turn/padding/EOS framing that must never reach output text
+	/// (e.g. `eos`, `bos`/`pad`, `<|im_start|>`, `<|im_end|>`, `<|endoftext|>`).
+	SilentControl,
+	/// Added/protocol token passed through to parsers with its token ID intact.
+	Special,
+}
+
+const SILENT_CONTROL_TOKENS: &[&str] = &["<|im_start|>", "<|im_end|>", "<|endoftext|>"];
+
+fn classify_added_token(content: &str) -> TokenKind {
+	if SILENT_CONTROL_TOKENS.contains(&content) {
+		TokenKind::SilentControl
+	} else {
+		TokenKind::Special
+	}
+}
+
 pub struct Tokenizer {
 	id_to_bytes: Vec<Vec<u8>>,
 	bpe: BpeModel,
 	nfc: bool,
 	pub bos: u32,
 	pub eos: u32,
-	pub token_types: Vec<i32>,
+	token_kinds: Vec<TokenKind>,
 	specials: Vec<(u32, String)>,
 }
 
@@ -301,9 +323,23 @@ impl Tokenizer {
 			nfc: false,
 			bos: 0,
 			eos: 0,
-			token_types: vec![1; 256],
+			token_kinds: vec![TokenKind::Normal; 256],
 			specials: Vec::new(),
 		}
+	}
+
+	/// Byte tokenizer extended with synthetic added tokens for CPU tests.
+	#[cfg(test)]
+	pub fn from_byte_vocab_with_added(added: &[(&str, TokenKind)]) -> Self {
+		let mut tok = Self::from_byte_vocab();
+		for &(content, kind) in added {
+			let id = u32::try_from(tok.id_to_bytes.len()).expect("synthetic vocab fits in u32");
+			tok.id_to_bytes.push(content.as_bytes().to_vec());
+			tok.token_kinds.push(kind);
+			tok.specials.push((id, content.to_string()));
+		}
+		tok.specials.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then(a.0.cmp(&b.0)));
+		tok
 	}
 
 	/// Load whichever tokenizer the model directory carries: Qwen4's `tiktoken.model`,
@@ -363,7 +399,7 @@ impl Tokenizer {
 		let cfg: Value =
 			serde_json::from_str(&cfg_text).map_err(|e| format!("parse {}: {e}", cfg_path.display()))?;
 
-		let mut added: HashMap<usize, (String, bool)> = HashMap::new();
+		let mut added: HashMap<usize, String> = HashMap::new();
 		let mut max_id = num_base + 276;
 		if let Some(obj) = cfg.get("added_tokens_decoder").and_then(Value::as_object) {
 			for (k, v) in obj {
@@ -374,23 +410,20 @@ impl Tokenizer {
 					.and_then(Value::as_str)
 					.ok_or_else(|| format!("tokenizer_config.json: token {id} missing content"))?
 					.to_string();
-				let is_special = v.get("special").and_then(Value::as_bool).unwrap_or(true);
-				added.insert(id, (content, is_special));
+				added.insert(id, content);
 				max_id = max_id.max(id + 1);
 			}
 		}
 
 		id_to_bytes.resize(max_id, Vec::new());
-		let mut token_types = vec![1i32; max_id];
+		let mut token_kinds = vec![TokenKind::Normal; max_id];
 		let mut specials = Vec::with_capacity(max_id - num_base);
 		let mut special_name_to_id = HashMap::with_capacity(max_id - num_base);
 
 		for id in num_base..max_id {
-			let (content, is_special) =
-				added.remove(&id).unwrap_or_else(|| (format!("<|reserved_token_{id}|>"), true));
-			let is_control = is_special && content.starts_with("<|") && content.ends_with("|>");
+			let content = added.remove(&id).unwrap_or_else(|| format!("<|reserved_token_{id}|>"));
 			id_to_bytes[id] = content.as_bytes().to_vec();
-			token_types[id] = if is_control { 3 } else { 4 };
+			token_kinds[id] = classify_added_token(&content);
 			special_name_to_id.insert(content.clone(), id as u32);
 			specials.push((id as u32, content));
 		}
@@ -403,6 +436,13 @@ impl Tokenizer {
 			.copied()
 			.ok_or_else(|| format!("eos_token {eos_name:?} not found in vocab"))?;
 		let bos = special_name_to_id.get(pad_name).copied().unwrap_or(eos);
+		token_kinds[eos as usize] = TokenKind::SilentControl;
+		token_kinds[bos as usize] = TokenKind::SilentControl;
+		if let Some(bos_name) = cfg.get("bos_token").and_then(Value::as_str)
+			&& let Some(&bos_id) = special_name_to_id.get(bos_name)
+		{
+			token_kinds[bos_id as usize] = TokenKind::SilentControl;
+		}
 
 		Ok(Self {
 			id_to_bytes,
@@ -410,13 +450,23 @@ impl Tokenizer {
 			nfc: false,
 			bos,
 			eos,
-			token_types,
+			token_kinds,
 			specials,
 		})
 	}
 
 	pub fn vocab_size(&self) -> usize {
 		self.id_to_bytes.len()
+	}
+
+	/// Stream classification of `id`. Out-of-range IDs report [`TokenKind::Normal`].
+	pub fn token_kind(&self, id: u32) -> TokenKind {
+		self.token_kinds.get(id as usize).copied().unwrap_or(TokenKind::Normal)
+	}
+
+	/// Look up an added token ID by its exact literal text.
+	pub fn special_id(&self, literal: &str) -> Option<u32> {
+		self.specials.iter().find(|(_, content)| content == literal).map(|&(id, _)| id)
 	}
 
 	/// End-of-sequence token id from the loaded tokenizer metadata.
@@ -428,7 +478,7 @@ impl Tokenizer {
 	/// The `<|im_end|>` id from the loaded special tokens, when the model defines one.
 	#[allow(dead_code)]
 	pub fn im_end_id(&self) -> Option<u32> {
-		self.specials.iter().find(|(_, s)| s == "<|im_end|>").map(|(id, _)| *id)
+		self.special_id("<|im_end|>")
 	}
 
 	/// HuggingFace `tokenizer.json` (GPT-2 byte-level BPE) plus added-token metadata.
@@ -528,7 +578,7 @@ impl Tokenizer {
 			max_id = max_id.max(checked_vocab_len(*id, "tokenizer.json")?);
 		}
 		id_to_bytes.resize(max_id, Vec::new());
-		let mut token_types = vec![1i32; max_id];
+		let mut token_kinds = vec![TokenKind::Normal; max_id];
 		let mut specials: Vec<(u32, String)> = Vec::with_capacity(added.len());
 		let mut by_content: HashMap<&str, u32> = HashMap::with_capacity(added.len());
 		for (id, tok) in &added {
@@ -538,10 +588,8 @@ impl Tokenizer {
 			if content.is_empty() {
 				return Err(format!("tokenizer.json: added token {id} has empty content"));
 			}
-			let is_special = tok.get("special").and_then(Value::as_bool).unwrap_or(true);
-			let is_control = is_special && content.starts_with("<|") && content.ends_with("|>");
 			id_to_bytes[*id as usize] = content.as_bytes().to_vec();
-			token_types[*id as usize] = if is_control { 3 } else { 4 };
+			token_kinds[*id as usize] = classify_added_token(content);
 			by_content.insert(content, *id);
 			specials.push((*id, content.to_string()));
 		}
@@ -553,6 +601,11 @@ impl Tokenizer {
 		let eos = special_id("eos_token")
 			.ok_or("tokenizer_config.json: eos_token not found among added tokens")?;
 		let bos = special_id("pad_token").unwrap_or(eos);
+		token_kinds[eos as usize] = TokenKind::SilentControl;
+		token_kinds[bos as usize] = TokenKind::SilentControl;
+		if let Some(bos_tok) = special_id("bos_token") {
+			token_kinds[bos_tok as usize] = TokenKind::SilentControl;
+		}
 
 		Ok(Self {
 			id_to_bytes,
@@ -560,7 +613,7 @@ impl Tokenizer {
 			nfc,
 			bos,
 			eos,
-			token_types,
+			token_kinds,
 			specials,
 		})
 	}
@@ -842,6 +895,7 @@ mod tests {
 							{"id": 271, "content": "<|im_start|>", "special": true},
 							{"id": 272, "content": "<|im_end|>", "special": true},
 							{"id": 273, "content": "<tool_call>", "special": false},
+							{"id": 274, "content": "<|tool_call_start|>", "special": true},
 			])),
 			serde_json::Map::new(),
 		);
@@ -855,8 +909,15 @@ mod tests {
 		assert_eq!(tok.encode("cafe\u{0301}", false), tok.encode("caf\u{00e9}", false));
 		assert_eq!(tok.encode("<|im_end|>", true), vec![272]);
 		assert!(!tok.encode("hi <|im_end|> bye", false).contains(&272));
-		assert_eq!(tok.token_types[272], 3);
-		assert_eq!(tok.token_types[273], 4);
+		assert_eq!(tok.token_kind(0), TokenKind::Normal);
+		assert_eq!(tok.token_kind(270), TokenKind::SilentControl);
+		assert_eq!(tok.token_kind(271), TokenKind::SilentControl);
+		assert_eq!(tok.token_kind(272), TokenKind::SilentControl);
+		assert_eq!(tok.token_kind(273), TokenKind::Special);
+		assert_eq!(tok.token_kind(274), TokenKind::Special);
+		assert_eq!(tok.special_id("<tool_call>"), Some(273));
+		assert_eq!(tok.special_id("<|tool_call_start|>"), Some(274));
+		assert_eq!(tok.special_id("<missing>"), None);
 	}
 
 	#[test]
@@ -940,10 +1001,37 @@ mod tests {
 		assert_eq!(tok.bos, 248_044);
 		assert_eq!(tok.eos_id(), 248_046);
 		assert_eq!(tok.im_end_id(), Some(248_046));
-		assert_eq!(tok.token_types[248_045], 3, "<|im_start|> must be control");
-		assert_eq!(tok.token_types[248_046], 3, "<|im_end|> must be control");
-		assert_eq!(tok.token_types[248_058], 4, "<tool_call> must pass through to parser");
-		assert_eq!(tok.token_types[248_068], 4, "<think> must pass through to parser");
+		assert_eq!(
+			tok.token_kind(248_044),
+			TokenKind::SilentControl,
+			"<|endoftext|> must be silent control"
+		);
+		assert_eq!(
+			tok.token_kind(248_045),
+			TokenKind::SilentControl,
+			"<|im_start|> must be silent control"
+		);
+		assert_eq!(
+			tok.token_kind(248_046),
+			TokenKind::SilentControl,
+			"<|im_end|> must be silent control"
+		);
+		assert_eq!(
+			tok.token_kind(248_058),
+			TokenKind::Special,
+			"<tool_call> must pass through to parser"
+		);
+		assert_eq!(
+			tok.token_kind(248_059),
+			TokenKind::Special,
+			"</tool_call> must pass through to parser"
+		);
+		assert_eq!(tok.token_kind(248_068), TokenKind::Special, "<think> must pass through to parser");
+		assert_eq!(tok.token_kind(248_069), TokenKind::Special, "</think> must pass through to parser");
+		assert_eq!(tok.special_id("<tool_call>"), Some(248_058));
+		assert_eq!(tok.special_id("</tool_call>"), Some(248_059));
+		assert_eq!(tok.special_id("<think>"), Some(248_068));
+		assert_eq!(tok.special_id("</think>"), Some(248_069));
 
 		assert_eq!(tok.encode("___init___", false), vec![5785, 2251, 5785]);
 		assert_eq!(tok.encode("俱乐部", false), vec![98112, 96404, 95938]);
@@ -971,6 +1059,20 @@ mod tests {
 		let dir = require_fixture("QWEN38_HF_DIR", "the HF Signal-3.8-27B directory");
 		assert!(dir.join("tokenizer.json").exists(), "missing local Signal-3.8-27B tokenizer.json");
 		let tok = Tokenizer::from_model_dir(&dir).expect("load qwen3.8 tokenizer");
+		assert_eq!(tok.token_kind(248_044), TokenKind::SilentControl);
+		assert_eq!(tok.token_kind(248_045), TokenKind::SilentControl);
+		assert_eq!(tok.token_kind(248_046), TokenKind::SilentControl);
+		assert_eq!(tok.token_kind(248_058), TokenKind::Special);
+		assert_eq!(tok.token_kind(248_059), TokenKind::Special);
+		assert_eq!(tok.token_kind(248_068), TokenKind::Special);
+		assert_eq!(tok.token_kind(248_069), TokenKind::Special);
+		assert_eq!(tok.special_id("<|endoftext|>"), Some(248_044));
+		assert_eq!(tok.special_id("<|im_start|>"), Some(248_045));
+		assert_eq!(tok.special_id("<|im_end|>"), Some(248_046));
+		assert_eq!(tok.special_id("<tool_call>"), Some(248_058));
+		assert_eq!(tok.special_id("</tool_call>"), Some(248_059));
+		assert_eq!(tok.special_id("<think>"), Some(248_068));
+		assert_eq!(tok.special_id("</think>"), Some(248_069));
 		assert_eq!(tok.encode("<|im_start|>", true), vec![248_045]);
 		assert_eq!(tok.encode("<|im_end|>", true), vec![248_046]);
 		assert_eq!(tok.encode("<think>", true), vec![248_068]);

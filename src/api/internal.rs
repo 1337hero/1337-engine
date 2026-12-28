@@ -21,12 +21,6 @@ pub enum Thinking {
 	Disabled,
 }
 
-impl Thinking {
-	pub fn is_enabled(&self) -> bool {
-		matches!(self, Thinking::Enabled)
-	}
-}
-
 /// What a request asks the model to continue.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Prompt {

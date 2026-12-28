@@ -16,8 +16,8 @@ use super::internal::{
 	GenRequest, Prompt, Thinking, anthropic_error_body, parse_sampling, parse_stop,
 	reject_unsupported, tools_allowed,
 };
-use super::openai_chat::ThinkSplit;
-use super::toolcall::{ToolCall, ToolCallParser, ToolSchemas, tool_calls_to_anthropic};
+use super::parser::{ResponseDelta, ResponseParser};
+use super::toolcall::{ToolCall, ToolSchemas, tool_calls_to_anthropic};
 
 /// Parse an Anthropic messages request into a GenRequest.
 pub fn parse_request(
@@ -257,24 +257,19 @@ fn stop_reason(d: &Done, has_tool_calls: bool) -> &'static str {
 
 /// Handle non-streaming message.
 pub fn handle_sync(
-	events: impl IntoIterator<Item = Event>, model: &str, thinking_enabled: bool, tools: ToolSchemas,
+	events: impl IntoIterator<Item = Event>, model: &str, mut parser: ResponseParser,
 ) -> Result<Value, Error> {
 	let id = gen_id();
-	let mut split = ThinkSplit::new(thinking_enabled);
-	let mut tool_parser = ToolCallParser::new(tools);
 
-	let (mut reasoning, mut content) = (String::new(), String::new());
-	let mut calls: Vec<ToolCall> = Vec::new();
+	let mut total = ResponseDelta::default();
 	let mut done_info = None;
 
 	for ev in events {
 		match ev {
-			Event::Text(t) => {
-				let (r, c) = split.push(&t, false);
-				reasoning.push_str(&r);
-				let parsed = tool_parser.push(&c);
-				content.push_str(&parsed.text);
-				calls.extend(parsed.calls);
+			Event::Text(_) | Event::Special { .. } => {
+				if let Some(delta) = parser.push_event(&ev) {
+					total.extend(delta);
+				}
 			}
 			Event::Logprobs(_) => {}
 			Event::Done(d) => done_info = Some(d),
@@ -282,12 +277,8 @@ pub fn handle_sync(
 		}
 	}
 
-	let (r, c) = split.push("", true);
-	reasoning.push_str(&r);
-	let mut parsed = tool_parser.push(&c);
-	parsed.extend(tool_parser.finish());
-	content.push_str(&parsed.text);
-	calls.extend(parsed.calls);
+	total.extend(parser.finish());
+	let ResponseDelta { reasoning, content, calls } = total;
 
 	let Some(d) = done_info else {
 		return Err(Error::Stopped);
@@ -295,7 +286,7 @@ pub fn handle_sync(
 
 	let mut blocks = Vec::new();
 
-	if !reasoning.is_empty() && thinking_enabled {
+	if !reasoning.is_empty() {
 		blocks.push(json!({
 						"type": "thinking",
 						"thinking": reasoning,
@@ -326,10 +317,138 @@ pub fn handle_sync(
 	}))
 }
 
+fn send_sse(conn: &mut TcpStream, event: &str, data: &Value) -> std::io::Result<()> {
+	write!(conn, "event: {event}\ndata: {data}\n\n")?;
+	conn.flush()
+}
+
+#[derive(Default)]
+struct StreamBlocks {
+	idx: usize,
+	thinking_started: bool,
+	text_started: bool,
+	calls: Vec<ToolCall>,
+}
+
+impl StreamBlocks {
+	fn emit(&mut self, conn: &mut TcpStream, delta: ResponseDelta) -> std::io::Result<()> {
+		if !delta.reasoning.is_empty() {
+			if !self.thinking_started {
+				send_sse(
+					conn,
+					"content_block_start",
+					&json!({
+						"type": "content_block_start",
+						"index": self.idx,
+						"content_block": {"type": "thinking", "thinking": "", "signature": ""}
+					}),
+				)?;
+				self.thinking_started = true;
+			}
+			send_sse(
+				conn,
+				"content_block_delta",
+				&json!({
+					"type": "content_block_delta",
+					"index": self.idx,
+					"delta": {"type": "thinking_delta", "thinking": delta.reasoning}
+				}),
+			)?;
+		}
+
+		if !delta.content.is_empty() {
+			if !self.text_started {
+				if self.thinking_started {
+					send_sse(
+						conn,
+						"content_block_stop",
+						&json!({"type": "content_block_stop", "index": self.idx}),
+					)?;
+					self.idx += 1;
+				}
+				send_sse(
+					conn,
+					"content_block_start",
+					&json!({
+						"type": "content_block_start",
+						"index": self.idx,
+						"content_block": {"type": "text", "text": ""}
+					}),
+				)?;
+				self.text_started = true;
+			}
+			send_sse(
+				conn,
+				"content_block_delta",
+				&json!({
+					"type": "content_block_delta",
+					"index": self.idx,
+					"delta": {"type": "text_delta", "text": delta.content}
+				}),
+			)?;
+		}
+
+		self.calls.extend(delta.calls);
+		Ok(())
+	}
+
+	fn finish(&mut self, conn: &mut TcpStream, d: &Done) -> std::io::Result<()> {
+		if self.text_started || self.thinking_started {
+			send_sse(conn, "content_block_stop", &json!({"type": "content_block_stop", "index": self.idx}))?;
+			self.idx += 1;
+		}
+
+		for call in &self.calls {
+			send_sse(
+				conn,
+				"content_block_start",
+				&json!({
+					"type": "content_block_start",
+					"index": self.idx,
+					"content_block": {
+						"type": "tool_use",
+						"id": call.id,
+						"name": call.name,
+						"input": {}
+					}
+				}),
+			)?;
+			send_sse(
+				conn,
+				"content_block_delta",
+				&json!({
+					"type": "content_block_delta",
+					"index": self.idx,
+					"delta": {
+						"type": "input_json_delta",
+						"partial_json": call.arguments.to_string()
+					}
+				}),
+			)?;
+			send_sse(conn, "content_block_stop", &json!({"type": "content_block_stop", "index": self.idx}))?;
+			self.idx += 1;
+		}
+
+		send_sse(
+			conn,
+			"message_delta",
+			&json!({
+				"type": "message_delta",
+				"delta": {
+					"stop_reason": stop_reason(d, !self.calls.is_empty()),
+					"stop_sequence": Value::Null
+				},
+				"usage": {"output_tokens": d.completion_tokens}
+			}),
+		)?;
+		send_sse(conn, "message_stop", &json!({"type": "message_stop"}))
+	}
+}
+
 /// Handle streaming message with SSE events.
 pub fn handle_stream(
-	mut conn: TcpStream, events: impl IntoIterator<Item = Event>, model: &str, thinking_enabled: bool,
-	tools: ToolSchemas,
+	mut conn: TcpStream, events: impl IntoIterator<Item = Event>, model: &str,
+	mut parser: ResponseParser,
 ) -> std::io::Result<()> {
 	let id = gen_id();
 
@@ -338,248 +457,41 @@ pub fn handle_stream(
 		"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
 	)?;
 
-	let send = |conn: &mut TcpStream, event: &str, data: &Value| -> std::io::Result<()> {
-		write!(conn, "event: {event}\ndata: {data}\n\n")?;
-		conn.flush()
-	};
-
-	send(
+	send_sse(
 		&mut conn,
 		"message_start",
 		&json!({
-						"type": "message_start",
-						"message": {
-										"id": id,
-										"type": "message",
-										"role": "assistant",
-										"model": model,
-										"content": [],
-										"stop_reason": Value::Null,
-										"stop_sequence": Value::Null,
-										"usage": {"input_tokens": 0, "output_tokens": 0}
-						}
+			"type": "message_start",
+			"message": {
+				"id": id,
+				"type": "message",
+				"role": "assistant",
+				"model": model,
+				"content": [],
+				"stop_reason": Value::Null,
+				"stop_sequence": Value::Null,
+				"usage": {"input_tokens": 0, "output_tokens": 0}
+			}
 		}),
 	)?;
 
-	let mut split = ThinkSplit::new(thinking_enabled);
-	let mut tool_parser = ToolCallParser::new(tools);
-
-	let mut block_idx = 0;
-	let mut thinking_started = false;
-	let mut text_started = false;
-	let mut all_calls: Vec<ToolCall> = Vec::new();
-
+	let mut blocks = StreamBlocks::default();
 	for ev in events {
 		match ev {
-			Event::Text(t) => {
-				let (r, c) = split.push(&t, false);
-
-				if !r.is_empty() && thinking_enabled {
-					if !thinking_started {
-						send(
-							&mut conn,
-							"content_block_start",
-							&json!({
-											"type": "content_block_start",
-											"index": block_idx,
-											"content_block": {"type": "thinking", "thinking": "", "signature": ""}
-							}),
-						)?;
-						thinking_started = true;
-					}
-					send(
-						&mut conn,
-						"content_block_delta",
-						&json!({
-										"type": "content_block_delta",
-										"index": block_idx,
-										"delta": {"type": "thinking_delta", "thinking": r}
-						}),
-					)?;
+			Event::Text(_) | Event::Special { .. } => {
+				if let Some(delta) = parser.push_event(&ev) {
+					blocks.emit(&mut conn, delta)?;
 				}
-
-				let parsed = tool_parser.push(&c);
-				let safe = parsed.text;
-				let calls = parsed.calls;
-
-				if !safe.is_empty() {
-					if !text_started {
-						if thinking_started {
-							send(
-								&mut conn,
-								"content_block_stop",
-								&json!({
-												"type": "content_block_stop",
-												"index": block_idx
-								}),
-							)?;
-							block_idx += 1;
-						}
-						send(
-							&mut conn,
-							"content_block_start",
-							&json!({
-											"type": "content_block_start",
-											"index": block_idx,
-											"content_block": {"type": "text", "text": ""}
-							}),
-						)?;
-						text_started = true;
-					}
-					send(
-						&mut conn,
-						"content_block_delta",
-						&json!({
-										"type": "content_block_delta",
-										"index": block_idx,
-										"delta": {"type": "text_delta", "text": safe}
-						}),
-					)?;
-				}
-
-				all_calls.extend(calls);
 			}
 			Event::Logprobs(_) => {}
 			Event::Error(e) => {
-				send(&mut conn, "error", &anthropic_error_body(&e))?;
+				send_sse(&mut conn, "error", &anthropic_error_body(&e))?;
 				return Ok(());
 			}
 			Event::Done(d) => {
-				let (r, c) = split.push("", true);
-				if !r.is_empty() && thinking_enabled && !thinking_started {
-					send(
-						&mut conn,
-						"content_block_start",
-						&json!({
-										"type": "content_block_start",
-										"index": block_idx,
-										"content_block": {"type": "thinking", "thinking": "", "signature": ""}
-						}),
-					)?;
-					thinking_started = true;
-				}
-				if !r.is_empty() && thinking_started {
-					send(
-						&mut conn,
-						"content_block_delta",
-						&json!({
-										"type": "content_block_delta",
-										"index": block_idx,
-										"delta": {"type": "thinking_delta", "thinking": r}
-						}),
-					)?;
-				}
-
-				let mut parsed = tool_parser.push(&c);
-				parsed.extend(tool_parser.finish());
-				let safe = parsed.text;
-				all_calls.extend(parsed.calls);
-
-				if !safe.is_empty() {
-					if !text_started {
-						if thinking_started {
-							send(
-								&mut conn,
-								"content_block_stop",
-								&json!({
-												"type": "content_block_stop",
-												"index": block_idx
-								}),
-							)?;
-							block_idx += 1;
-						}
-						send(
-							&mut conn,
-							"content_block_start",
-							&json!({
-											"type": "content_block_start",
-											"index": block_idx,
-											"content_block": {"type": "text", "text": ""}
-							}),
-						)?;
-						text_started = true;
-					}
-					send(
-						&mut conn,
-						"content_block_delta",
-						&json!({
-										"type": "content_block_delta",
-										"index": block_idx,
-										"delta": {"type": "text_delta", "text": safe}
-						}),
-					)?;
-				}
-
-				if text_started || thinking_started {
-					send(
-						&mut conn,
-						"content_block_stop",
-						&json!({
-										"type": "content_block_stop",
-										"index": block_idx
-						}),
-					)?;
-					block_idx += 1;
-				}
-
-				for call in &all_calls {
-					send(
-						&mut conn,
-						"content_block_start",
-						&json!({
-										"type": "content_block_start",
-										"index": block_idx,
-										"content_block": {
-														"type": "tool_use",
-														"id": call.id,
-														"name": call.name,
-														"input": {}
-										}
-						}),
-					)?;
-					send(
-						&mut conn,
-						"content_block_delta",
-						&json!({
-										"type": "content_block_delta",
-										"index": block_idx,
-										"delta": {
-														"type": "input_json_delta",
-														"partial_json": call.arguments.to_string()
-										}
-						}),
-					)?;
-					send(
-						&mut conn,
-						"content_block_stop",
-						&json!({
-										"type": "content_block_stop",
-										"index": block_idx
-						}),
-					)?;
-					block_idx += 1;
-				}
-
-				send(
-					&mut conn,
-					"message_delta",
-					&json!({
-									"type": "message_delta",
-									"delta": {
-													"stop_reason": stop_reason(&d, !all_calls.is_empty()),
-													"stop_sequence": Value::Null
-									},
-									"usage": {"output_tokens": d.completion_tokens}
-					}),
-				)?;
-
-				send(
-					&mut conn,
-					"message_stop",
-					&json!({
-									"type": "message_stop"
-					}),
-				)?;
+				let tail = parser.finish();
+				blocks.emit(&mut conn, tail)?;
+				blocks.finish(&mut conn, &d)?;
 			}
 		}
 	}

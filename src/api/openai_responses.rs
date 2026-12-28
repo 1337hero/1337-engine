@@ -16,8 +16,8 @@ use super::internal::{
 	GenRequest, Prompt, Thinking, merge_kwargs, openai_error_body, parse_sampling, parse_stop,
 	reject_unsupported, tools_allowed,
 };
-use super::openai_chat::ThinkSplit;
-use super::toolcall::{ToolCall, ToolCallParser, ToolSchemas};
+use super::parser::{ResponseDelta, ResponseParser};
+use super::toolcall::{ToolCall, ToolSchemas};
 
 /// Parse a responses request into a GenRequest.
 pub fn parse_request(
@@ -247,33 +247,25 @@ fn error_event_data(err: &Error) -> Value {
 
 /// Handle non-streaming response.
 pub fn handle_sync(
-	events: impl IntoIterator<Item = Event>, model: &str, thinking_enabled: bool, tools: ToolSchemas,
+	events: impl IntoIterator<Item = Event>, model: &str, mut parser: ResponseParser,
 ) -> Result<Value, Error> {
 	let id = gen_id();
-	let mut split = ThinkSplit::new(thinking_enabled);
-	let mut tool_parser = ToolCallParser::new(tools);
-	let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), Vec::new());
+	let mut total = ResponseDelta::default();
 	let mut done_info = None;
 	for ev in events {
 		match ev {
-			Event::Text(t) => {
-				let (r, c) = split.push(&t, false);
-				reasoning.push_str(&r);
-				let parsed = tool_parser.push(&c);
-				content.push_str(&parsed.text);
-				calls.extend(parsed.calls);
+			Event::Text(_) | Event::Special { .. } => {
+				if let Some(delta) = parser.push_event(&ev) {
+					total.extend(delta);
+				}
 			}
 			Event::Logprobs(_) => {}
 			Event::Done(d) => done_info = Some(d),
 			Event::Error(e) => return Err(e),
 		}
 	}
-	let (r, c) = split.push("", true);
-	reasoning.push_str(&r);
-	let mut parsed = tool_parser.push(&c);
-	parsed.extend(tool_parser.finish());
-	content.push_str(&parsed.text);
-	calls.extend(parsed.calls);
+	total.extend(parser.finish());
+	let ResponseDelta { reasoning, content, calls } = total;
 	let Some(d) = done_info else {
 		return Err(Error::Stopped);
 	};
@@ -284,8 +276,8 @@ pub fn handle_sync(
 /// tool calls are announced as whole items once known.
 #[allow(unused_assignments)] // the macro's last expansion sets a flag nothing reads afterwards
 pub fn handle_stream(
-	mut conn: TcpStream, events: impl IntoIterator<Item = Event>, model: &str, thinking_enabled: bool,
-	tools: ToolSchemas,
+	mut conn: TcpStream, events: impl IntoIterator<Item = Event>, model: &str,
+	mut parser: ResponseParser,
 ) -> std::io::Result<()> {
 	let id = gen_id();
 	write!(
@@ -306,8 +298,6 @@ pub fn handle_stream(
 	send(&mut conn, "response.created", json!({"response": skeleton}))?;
 	send(&mut conn, "response.in_progress", json!({"response": skeleton}))?;
 
-	let mut split = ThinkSplit::new(thinking_enabled);
-	let mut tool_parser = ToolCallParser::new(tools);
 	let (mut reasoning, mut content, mut calls) =
 		(String::new(), String::new(), Vec::<ToolCall>::new());
 	// Output index of the message item once its first text has been sent.
@@ -352,12 +342,12 @@ pub fn handle_stream(
 
 	for ev in events {
 		match ev {
-			Event::Text(t) => {
-				let (r, c) = split.push(&t, false);
-				reasoning.push_str(&r);
-				let parsed = tool_parser.push(&c);
-				calls.extend(parsed.calls);
-				text_delta!(parsed.text);
+			Event::Text(_) | Event::Special { .. } => {
+				if let Some(delta) = parser.push_event(&ev) {
+					reasoning.push_str(&delta.reasoning);
+					calls.extend(delta.calls);
+					text_delta!(delta.content);
+				}
 			}
 			Event::Logprobs(_) => {}
 			Event::Done(d) => done_info = Some(d),
@@ -367,12 +357,10 @@ pub fn handle_stream(
 			}
 		}
 	}
-	let (r, c) = split.push("", true);
-	reasoning.push_str(&r);
-	let mut parsed = tool_parser.push(&c);
-	parsed.extend(tool_parser.finish());
-	calls.extend(parsed.calls);
-	text_delta!(parsed.text);
+	let tail = parser.finish();
+	reasoning.push_str(&tail.reasoning);
+	calls.extend(tail.calls);
+	text_delta!(tail.content);
 	flush_reasoning!();
 
 	let Some(d) = done_info else {

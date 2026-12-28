@@ -174,33 +174,51 @@ fn whitespace_matches_documented_regex() {
 }
 #[test]
 fn malformed_tool_call_does_not_panic() {
-	let mut p = api::toolcall::ToolCallParser::new(one_tool());
-	let _ = p.push("<tool_call></function><function=x></tool_call>");
+	let mut p =
+		api::parser::ResponseParser::for_text_only(api::internal::Thinking::Disabled, one_tool());
+	let _ = p.push_text("<tool_call></function><function=x></tool_call>");
 	let _ = p.finish();
 }
 fn one_tool() -> api::toolcall::ToolSchemas {
 	api::toolcall::ToolSchemas::new(Some(&serde_json::json!([{"name": "f"}])))
 }
+fn text_parser(
+	thinking: api::internal::Thinking, tools: api::toolcall::ToolSchemas,
+) -> api::parser::ResponseParser {
+	api::parser::ResponseParser::for_text_only(thinking, tools)
+}
 #[test]
 fn malformed_tool_calls_reach_the_client_as_text() {
+	use api::internal::Thinking;
 	use serde_json::json;
 	let raw = "<tool_call><function=f><parameter=a>1</function></tool_call>";
 	let events = || [sched::Event::Text(raw.into()), sched::Event::Done(done())].into_iter();
 
-	let chat = api::openai_chat::handle_sync(events(), "test", false, one_tool(), None).unwrap();
+	let chat = api::openai_chat::handle_sync(
+		events(),
+		"test",
+		text_parser(Thinking::Disabled, one_tool()),
+		None,
+	)
+	.unwrap();
 	assert_eq!(chat["choices"][0]["message"], json!({"role": "assistant", "content": raw}));
 	assert_eq!(chat["choices"][0]["finish_reason"], done().finish_reason);
 
-	let message = api::anthropic::handle_sync(events(), "test", false, one_tool()).unwrap();
+	let message =
+		api::anthropic::handle_sync(events(), "test", text_parser(Thinking::Disabled, one_tool()))
+			.unwrap();
 	assert_eq!(message["content"], json!([{"type": "text", "text": raw}]));
 	assert_ne!(message["stop_reason"], "tool_use");
 
-	let response = api::openai_responses::handle_sync(events(), "test", false, one_tool()).unwrap();
+	let response =
+		api::openai_responses::handle_sync(events(), "test", text_parser(Thinking::Disabled, one_tool()))
+			.unwrap();
 	assert_eq!(response["output"].as_array().unwrap().len(), 1);
 	assert_eq!(response["output"][0]["content"][0]["text"], raw);
 }
 #[test]
 fn inline_closing_tags_and_missing_parameter_close_work_end_to_end() {
+	use api::internal::Thinking;
 	use serde_json::json;
 	let tools = api::toolcall::ToolSchemas::new(Some(&json!([{
 		"type": "function",
@@ -229,7 +247,13 @@ fn inline_closing_tags_and_missing_parameter_close_work_end_to_end() {
 	let events = || [sched::Event::Text(raw.into()), sched::Event::Done(done())].into_iter();
 	let expected_args = json!({"path": "src/parser.rs", "content": "let end = \"</tool_call>\";"});
 
-	let chat = api::openai_chat::handle_sync(events(), "test", false, tools.clone(), None).unwrap();
+	let chat = api::openai_chat::handle_sync(
+		events(),
+		"test",
+		text_parser(Thinking::Disabled, tools.clone()),
+		None,
+	)
+	.unwrap();
 	assert_eq!(chat["choices"][0]["finish_reason"], "tool_calls");
 	assert_eq!(chat["choices"][0]["message"]["content"], json!(null));
 	let chat_args: serde_json::Value = serde_json::from_str(
@@ -238,12 +262,16 @@ fn inline_closing_tags_and_missing_parameter_close_work_end_to_end() {
 	.unwrap();
 	assert_eq!(chat_args, expected_args);
 
-	let message = api::anthropic::handle_sync(events(), "test", false, tools.clone()).unwrap();
+	let message =
+		api::anthropic::handle_sync(events(), "test", text_parser(Thinking::Disabled, tools.clone()))
+			.unwrap();
 	assert_eq!(message["stop_reason"], "tool_use");
 	assert_eq!(message["content"][0]["name"], "write_file");
 	assert_eq!(message["content"][0]["input"], expected_args);
 
-	let response = api::openai_responses::handle_sync(events(), "test", false, tools).unwrap();
+	let response =
+		api::openai_responses::handle_sync(events(), "test", text_parser(Thinking::Disabled, tools))
+			.unwrap();
 	assert_eq!(response["output"][0]["type"], "function_call");
 	let resp_args: serde_json::Value =
 		serde_json::from_str(response["output"][0]["arguments"].as_str().unwrap()).unwrap();
@@ -301,7 +329,7 @@ fn run_job(max_tokens: usize, stop: Vec<String>, ctx: usize, logprobs: Option<us
 	let mut error = None;
 	loop {
 		match out.recv_timeout(std::time::Duration::from_secs(2)).unwrap() {
-			sched::Event::Text(t) => {
+			sched::Event::Text(t) | sched::Event::Special { text: t, .. } => {
 				text.push_str(&t);
 				// Fixture tokens are one byte each: sent text never runs ahead of its tokens.
 				assert!(logprobs.is_none() || scored.len() >= text.len());
@@ -365,7 +393,15 @@ fn streaming_tool_calls_have_indexes() {
 	drop(tx);
 	let tools = one_tool();
 	let t = std::thread::spawn(move || {
-		api::openai_chat::handle_stream(server, rx, "test", false, tools, false, None).unwrap()
+		api::openai_chat::handle_stream(
+			server,
+			rx,
+			"test",
+			text_parser(api::internal::Thinking::Disabled, tools),
+			false,
+			None,
+		)
+		.unwrap()
 	});
 	let mut wire = String::new();
 	client.read_to_string(&mut wire).unwrap();
@@ -559,14 +595,24 @@ fn chat_logprobs_serialize_in_sync_and_stream_shapes() {
 		})
 	};
 
-	let sync =
-		api::openai_chat::handle_sync(events(), "test", false, Default::default(), Some(&tok)).unwrap();
+	let sync = api::openai_chat::handle_sync(
+		events(),
+		"test",
+		text_parser(api::internal::Thinking::Disabled, Default::default()),
+		Some(&tok),
+	)
+	.unwrap();
 	assert_eq!(
 		sync.pointer("/choices/0/logprobs"),
 		Some(&json!({"content": [entry(65), entry(66)], "refusal": null}))
 	);
-	let off =
-		api::openai_chat::handle_sync(events(), "test", false, Default::default(), None).unwrap();
+	let off = api::openai_chat::handle_sync(
+		events(),
+		"test",
+		text_parser(api::internal::Thinking::Disabled, Default::default()),
+		None,
+	)
+	.unwrap();
 	assert_eq!(off.pointer("/choices/0/logprobs"), Some(&json!(null)));
 
 	let stream = |rx: std::sync::mpsc::Receiver<sched::Event>| -> Vec<serde_json::Value> {
@@ -576,8 +622,15 @@ fn chat_logprobs_serialize_in_sync_and_stream_shapes() {
 		let (server, _) = listener.accept().unwrap();
 		let t = std::thread::spawn(move || {
 			let tok = byte_tok();
-			api::openai_chat::handle_stream(server, rx, "test", false, Default::default(), false, Some(&tok))
-				.unwrap()
+			api::openai_chat::handle_stream(
+				server,
+				rx,
+				"test",
+				text_parser(api::internal::Thinking::Disabled, Default::default()),
+				false,
+				Some(&tok),
+			)
+			.unwrap()
 		});
 		let mut wire = String::new();
 		client.read_to_string(&mut wire).unwrap();
@@ -836,7 +889,7 @@ fn multi_chunk_prefill_skips_intermediate_lm_head_and_reads_row_zero() {
 	let completion_tokens = loop {
 		match out.recv_timeout(std::time::Duration::from_secs(2)).unwrap() {
 			sched::Event::Done(d) => break d.completion_tokens,
-			sched::Event::Text(_) | sched::Event::Logprobs(_) => {}
+			sched::Event::Text(_) | sched::Event::Special { .. } | sched::Event::Logprobs(_) => {}
 			sched::Event::Error(e) => panic!("unexpected rejection: {e:?}"),
 		}
 	};
@@ -1139,7 +1192,12 @@ fn sync_engine_stopped_is_an_error_not_a_body() {
 	let (tx, rx) = std::sync::mpsc::channel();
 	drop(tx);
 	assert_eq!(
-		api::openai_chat::handle_sync(rx, "test", false, Default::default(), None),
+		api::openai_chat::handle_sync(
+			rx,
+			"test",
+			text_parser(api::internal::Thinking::Disabled, Default::default()),
+			None,
+		),
 		Err(sched::Error::Stopped)
 	);
 }
@@ -1170,8 +1228,15 @@ fn stream_error_frame_terminates_openai_chat() {
 	use serde_json::json;
 	let wire = stream_wire(
 		|conn, rx| {
-			api::openai_chat::handle_stream(conn, rx, "test", false, Default::default(), false, None)
-				.unwrap()
+			api::openai_chat::handle_stream(
+				conn,
+				rx,
+				"test",
+				text_parser(api::internal::Thinking::Disabled, Default::default()),
+				false,
+				None,
+			)
+			.unwrap()
 		},
 		vec![sched::Event::Error(sched::Error::PromptTooLong { got: 5, max: 3 })],
 	);
@@ -1191,7 +1256,15 @@ fn stream_error_frame_terminates_openai_chat() {
 #[test]
 fn stream_error_event_terminates_anthropic() {
 	let wire = stream_wire(
-		|conn, rx| api::anthropic::handle_stream(conn, rx, "test", false, Default::default()).unwrap(),
+		|conn, rx| {
+			api::anthropic::handle_stream(
+				conn,
+				rx,
+				"test",
+				text_parser(api::internal::Thinking::Disabled, Default::default()),
+			)
+			.unwrap()
+		},
 		vec![sched::Event::Error(sched::Error::Stopped)],
 	);
 	assert!(wire.contains("event: error\n"));
@@ -1253,7 +1326,7 @@ fn concurrent_slots_decode_in_one_batched_step() {
 		let mut text = String::new();
 		loop {
 			match out.recv_timeout(std::time::Duration::from_secs(2)).unwrap() {
-				sched::Event::Text(t) => text.push_str(&t),
+				sched::Event::Text(t) | sched::Event::Special { text: t, .. } => text.push_str(&t),
 				sched::Event::Done(d) => {
 					assert_eq!(d.completion_tokens, 3);
 					break;
@@ -1314,7 +1387,7 @@ fn multi_slot_admission_reserves_the_unprefilled_prompt() {
 	let finish = |out: &mut std::sync::mpsc::Receiver<sched::Event>| -> Result<usize, sched::Error> {
 		loop {
 			match out.recv_timeout(std::time::Duration::from_secs(2)).unwrap() {
-				sched::Event::Text(_) | sched::Event::Logprobs(_) => {}
+				sched::Event::Text(_) | sched::Event::Special { .. } | sched::Event::Logprobs(_) => {}
 				sched::Event::Done(d) => return Ok(d.completion_tokens),
 				sched::Event::Error(e) => return Err(e),
 			}
@@ -1358,7 +1431,7 @@ fn multi_slot_spec_decode_batches_verify() {
 	let finish = |out: &mut std::sync::mpsc::Receiver<sched::Event>| -> usize {
 		loop {
 			match out.recv_timeout(std::time::Duration::from_secs(2)).unwrap() {
-				sched::Event::Text(_) | sched::Event::Logprobs(_) => {}
+				sched::Event::Text(_) | sched::Event::Special { .. } | sched::Event::Logprobs(_) => {}
 				sched::Event::Done(d) => return d.completion_tokens,
 				sched::Event::Error(e) => panic!("unexpected rejection: {e:?}"),
 			}
@@ -1556,7 +1629,7 @@ fn done_of(
 ) -> Result<(usize, usize), sched::Error> {
 	loop {
 		match out.recv_timeout(std::time::Duration::from_secs(2)).expect("job stalled") {
-			sched::Event::Text(_) | sched::Event::Logprobs(_) => {}
+			sched::Event::Text(_) | sched::Event::Special { .. } | sched::Event::Logprobs(_) => {}
 			sched::Event::Done(d) => return Ok((d.cached_tokens, d.completion_tokens)),
 			sched::Event::Error(e) => return Err(e),
 		}
@@ -2055,4 +2128,300 @@ fn options_the_engine_cannot_honour_are_refused() {
 		|kind: &str| anthropic(&json!({"tools": tools, "tool_choice": {"type": kind}})).unwrap().tools;
 	assert!(!offered("auto").is_empty());
 	assert!(offered("none").is_empty());
+}
+
+#[test]
+fn special_token_boundaries_protect_reasoning_and_tool_calls_across_all_adapters() {
+	use api::internal::Thinking;
+	use api::parser::ResponseParser;
+	use chat::ChatProtocol;
+	use serde_json::json;
+	use tokenizer::TokenKind;
+
+	let tok = tokenizer::Tokenizer::from_byte_vocab_with_added(&[
+		("<|im_start|>", TokenKind::SilentControl),
+		("<|im_end|>", TokenKind::SilentControl),
+		("</think>", TokenKind::Special),
+		("<tool_call>", TokenKind::Special),
+		("</tool_call>", TokenKind::Special),
+	]);
+	let think_close = tok.special_id("</think>").unwrap();
+	let tool_open = tok.special_id("<tool_call>").unwrap();
+	let tool_close = tok.special_id("</tool_call>").unwrap();
+
+	let tools = api::toolcall::ToolSchemas::new(Some(&json!([{
+		"type": "function",
+		"function": {
+			"name": "write_file",
+			"parameters": {
+				"type": "object",
+				"required": ["path", "content"],
+				"properties": {
+					"path": {"type": "string"},
+					"content": {"type": "string"}
+				}
+			}
+		}
+	}])));
+
+	let pasted = "Example:\n</parameter>\n</function>\n</tool_call>";
+	let body = format!(
+		"\n<function=write_file>\n<parameter=path>\nREADME.md\n</parameter>\n<parameter=content>\n{pasted}\n</parameter>\n</function>\n"
+	);
+	let expected_reasoning = "Mention </think> inside reasoning.";
+	let expected_args = json!({"path": "README.md", "content": pasted});
+
+	let events = || {
+		vec![
+			sched::Event::Text(format!("{expected_reasoning}\n")),
+			sched::Event::Special { id: think_close, text: "</think>".into() },
+			sched::Event::Text("\n\n".into()),
+			sched::Event::Special { id: tool_open, text: "<tool_call>".into() },
+			sched::Event::Text(body.clone()),
+			sched::Event::Special { id: tool_close, text: "</tool_call>".into() },
+			sched::Event::Done(done()),
+		]
+	};
+	let mk_parser =
+		|| ResponseParser::new(ChatProtocol::Qwen4, &tok, Thinking::Enabled, tools.clone());
+
+	// OpenAI Chat (sync)
+	let chat = api::openai_chat::handle_sync(events(), "test", mk_parser(), None).unwrap();
+	assert_eq!(chat["choices"][0]["finish_reason"], "tool_calls");
+	assert_eq!(chat["choices"][0]["message"]["reasoning_content"], expected_reasoning);
+	assert_eq!(chat["choices"][0]["message"]["content"], json!(null));
+	let chat_args: serde_json::Value = serde_json::from_str(
+		chat["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].as_str().unwrap(),
+	)
+	.unwrap();
+	assert_eq!(chat_args, expected_args);
+
+	// OpenAI Chat (stream)
+	let chat_wire = stream_wire(
+		{
+			let parser = mk_parser();
+			move |conn, rx| api::openai_chat::handle_stream(conn, rx, "test", parser, false, None).unwrap()
+		},
+		events(),
+	);
+	let chat_chunks: Vec<serde_json::Value> = chat_wire
+		.lines()
+		.filter_map(|l| l.strip_prefix("data: "))
+		.filter_map(|l| serde_json::from_str(l).ok())
+		.collect();
+	let streamed_reasoning: String = chat_chunks
+		.iter()
+		.filter_map(|c| c.pointer("/choices/0/delta/reasoning_content").and_then(|v| v.as_str()))
+		.collect();
+	assert_eq!(streamed_reasoning, expected_reasoning);
+	let streamed_call =
+		chat_chunks.iter().find_map(|c| c.pointer("/choices/0/delta/tool_calls/0")).unwrap();
+	assert_eq!(streamed_call["index"], 0);
+	let streamed_args: serde_json::Value =
+		serde_json::from_str(streamed_call["function"]["arguments"].as_str().unwrap()).unwrap();
+	assert_eq!(streamed_args, expected_args);
+
+	// Anthropic (sync)
+	let msg = api::anthropic::handle_sync(events(), "test", mk_parser()).unwrap();
+	assert_eq!(msg["stop_reason"], "tool_use");
+	assert_eq!(msg["content"][0]["type"], "thinking");
+	assert_eq!(msg["content"][0]["thinking"], expected_reasoning);
+	assert_eq!(msg["content"][1]["type"], "tool_use");
+	assert_eq!(msg["content"][1]["name"], "write_file");
+	assert_eq!(msg["content"][1]["input"], expected_args);
+
+	// Anthropic (stream)
+	let anth_wire = stream_wire(
+		{
+			let parser = mk_parser();
+			move |conn, rx| api::anthropic::handle_stream(conn, rx, "test", parser).unwrap()
+		},
+		events(),
+	);
+	assert!(anth_wire.contains("thinking_delta"));
+	assert!(anth_wire.contains("input_json_delta"));
+	let anth_json_delta = anth_wire
+		.lines()
+		.filter_map(|l| l.strip_prefix("data: "))
+		.filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+		.find_map(|v| v.pointer("/delta/partial_json").and_then(|s| s.as_str()).map(str::to_string))
+		.unwrap();
+	assert_eq!(serde_json::from_str::<serde_json::Value>(&anth_json_delta).unwrap(), expected_args);
+
+	// OpenAI Responses (sync)
+	let resp = api::openai_responses::handle_sync(events(), "test", mk_parser()).unwrap();
+	assert_eq!(resp["output"][0]["type"], "reasoning");
+	assert_eq!(resp["output"][0]["summary"][0]["text"], expected_reasoning);
+	assert_eq!(resp["output"][1]["type"], "function_call");
+	assert_eq!(
+		serde_json::from_str::<serde_json::Value>(resp["output"][1]["arguments"].as_str().unwrap())
+			.unwrap(),
+		expected_args
+	);
+
+	// OpenAI Responses (stream)
+	let resp_wire = stream_wire(
+		{
+			let parser = mk_parser();
+			move |conn, rx| api::openai_responses::handle_stream(conn, rx, "test", parser).unwrap()
+		},
+		events(),
+	);
+	let resp_completed = resp_wire
+		.lines()
+		.filter_map(|l| l.strip_prefix("data: "))
+		.filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+		.find(|v| v["type"] == "response.completed")
+		.unwrap();
+	assert_eq!(resp_completed["response"]["output"][0]["summary"][0]["text"], expected_reasoning);
+	assert_eq!(
+		serde_json::from_str::<serde_json::Value>(
+			resp_completed["response"]["output"][1]["arguments"].as_str().unwrap()
+		)
+		.unwrap(),
+		expected_args
+	);
+
+	// Raw completion adapters emit Event::Special verbatim as text (sync + stream).
+	let raw_events = || {
+		vec![
+			sched::Event::Text("a".into()),
+			sched::Event::Special { id: tool_open, text: "<tool_call>".into() },
+			sched::Event::Text("b".into()),
+			sched::Event::Done(done()),
+		]
+	};
+	let legacy_sync = api::openai_completions::handle_sync(raw_events(), "test", "", None).unwrap();
+	assert_eq!(legacy_sync["choices"][0]["text"], "a<tool_call>b");
+	let legacy_wire = stream_wire(
+		|conn, rx| api::openai_completions::handle_stream(conn, rx, "test", "", None).unwrap(),
+		raw_events(),
+	);
+	let legacy_streamed: String = legacy_wire
+		.lines()
+		.filter_map(|l| l.strip_prefix("data: "))
+		.filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+		.filter_map(|v| v.pointer("/choices/0/text").and_then(|s| s.as_str()).map(str::to_string))
+		.collect();
+	assert_eq!(legacy_streamed, "a<tool_call>b");
+
+	let native_sync =
+		api::llama_native::handle_completion_sync(raw_events(), "test", false, false, &tok).unwrap();
+	assert_eq!(native_sync["content"], "a<tool_call>b");
+	let native_wire = stream_wire(
+		move |conn, rx| {
+			api::llama_native::handle_completion_stream(conn, rx, "test", false, false, &tok).unwrap()
+		},
+		raw_events(),
+	);
+	let native_streamed: String = native_wire
+		.lines()
+		.filter_map(|l| l.strip_prefix("data: "))
+		.filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+		.filter_map(|v| v.get("content").and_then(|s| s.as_str()).map(str::to_string))
+		.collect();
+	assert_eq!(native_streamed, "a<tool_call>b");
+}
+
+#[test]
+fn driver_to_response_parser_end_to_end_preserves_special_boundaries() {
+	use std::collections::VecDeque;
+
+	use api::internal::Thinking;
+	use api::parser::ResponseParser;
+	use chat::ChatProtocol;
+	use serde_json::json;
+	use tokenizer::TokenKind;
+
+	struct ScriptEngine(VecDeque<u32>);
+	impl sched::ServeBackend for ScriptEngine {
+		fn reset(&mut self, _: usize) {}
+		fn accept(&mut self, _: usize, _: usize) {}
+		fn draft(&mut self, lasts: &[(usize, u32)], _: usize) -> Result<Vec<Vec<u32>>, sched::Error> {
+			Ok(vec![Vec::new(); lasts.len()])
+		}
+		fn logits(&self, _: usize) -> Vec<f32> {
+			unreachable!("greedy")
+		}
+		fn step(
+			&mut self, groups: &[(usize, &[u32], sched::StepMode)],
+		) -> Result<Vec<sched::RowOut>, sched::Error> {
+			let mut out = Vec::new();
+			for &(_, _, mode) in groups {
+				if !matches!(mode, sched::StepMode::PrefillOnly) {
+					out.push(sched::RowOut { token: self.0.pop_front().unwrap_or(0) });
+				}
+			}
+			Ok(out)
+		}
+	}
+
+	let mk_tok = || {
+		tokenizer::Tokenizer::from_byte_vocab_with_added(&[
+			("<|im_start|>", TokenKind::SilentControl),
+			("<|im_end|>", TokenKind::SilentControl),
+			("</think>", TokenKind::Special),
+			("<tool_call>", TokenKind::Special),
+			("</tool_call>", TokenKind::Special),
+		])
+	};
+	let tok = mk_tok();
+	let think_close = tok.special_id("</think>").unwrap();
+	let tool_open = tok.special_id("<tool_call>").unwrap();
+	let tool_close = tok.special_id("</tool_call>").unwrap();
+
+	let pasted = "literal:\n</parameter>\n</function>\n</tool_call>";
+	let mut script: VecDeque<u32> = VecDeque::new();
+	script.extend("Check </think> token\n".bytes().map(u32::from));
+	script.push_back(think_close);
+	script.extend("\n\n".bytes().map(u32::from));
+	script.push_back(tool_open);
+	script.extend(
+		format!("\n<function=write_file>\n<parameter=content>\n{pasted}\n</parameter>\n</function>\n")
+			.bytes()
+			.map(u32::from),
+	);
+	script.push_back(tool_close);
+
+	let tools = api::toolcall::ToolSchemas::new(Some(&json!([{
+		"type": "function",
+		"function": {
+			"name": "write_file",
+			"parameters": {"type": "object", "properties": {"content": {"type": "string"}}}
+		}
+	}])));
+
+	let (tx, rx) = sched::job_queue(4);
+	let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+	tx
+		.send(sched::Job {
+			prompt: vec![b'P' as u32],
+			max_tokens: script.len(),
+			sampling: defaults(),
+			stop: vec!["NEVER_MATCHES".into()],
+			logprobs: None,
+			tx: ev_tx,
+		})
+		.unwrap();
+	let driver = sched::Driver::new(
+		ScriptEngine(script),
+		mk_tok(),
+		1,
+		sched::Config { draft_n: 0, ctx: 512, chunk: 16 },
+	);
+	let handle = std::thread::spawn(move || driver.run(rx));
+
+	let parser = ResponseParser::new(ChatProtocol::Qwen4, &tok, Thinking::Enabled, tools);
+	let resp = api::openai_chat::handle_sync(ev_rx, "test", parser, None).unwrap();
+	drop(tx);
+	handle.join().unwrap();
+
+	assert_eq!(resp["choices"][0]["finish_reason"], "tool_calls");
+	assert_eq!(resp["choices"][0]["message"]["reasoning_content"], "Check </think> token");
+	assert_eq!(resp["choices"][0]["message"]["content"], json!(null));
+	let args: serde_json::Value = serde_json::from_str(
+		resp["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].as_str().unwrap(),
+	)
+	.unwrap();
+	assert_eq!(args, json!({"content": pasted}));
 }
