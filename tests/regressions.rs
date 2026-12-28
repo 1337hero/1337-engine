@@ -175,7 +175,8 @@ fn whitespace_matches_documented_regex() {
 #[test]
 fn malformed_tool_call_does_not_panic() {
 	let mut p = api::toolcall::ToolCallParser::new(one_tool());
-	let _ = p.push("<tool_call></function><function=x></tool_call>", true);
+	let _ = p.push("<tool_call></function><function=x></tool_call>");
+	let _ = p.finish();
 }
 fn one_tool() -> api::toolcall::ToolSchemas {
 	api::toolcall::ToolSchemas::new(Some(&serde_json::json!([{"name": "f"}])))
@@ -197,6 +198,56 @@ fn malformed_tool_calls_reach_the_client_as_text() {
 	let response = api::openai_responses::handle_sync(events(), "test", false, one_tool()).unwrap();
 	assert_eq!(response["output"].as_array().unwrap().len(), 1);
 	assert_eq!(response["output"][0]["content"][0]["text"], raw);
+}
+#[test]
+fn inline_closing_tags_and_missing_parameter_close_work_end_to_end() {
+	use serde_json::json;
+	let tools = api::toolcall::ToolSchemas::new(Some(&json!([{
+		"type": "function",
+		"function": {
+			"name": "write_file",
+			"parameters": {
+				"type": "object",
+				"required": ["path", "content"],
+				"properties": {
+					"path": {"type": "string"},
+					"content": {"type": "string"}
+				}
+			}
+		}
+	}])));
+	let raw = concat!(
+		"<tool_call>\n",
+		"<function=write_file>\n",
+		"<parameter=path>\n",
+		"src/parser.rs\n",
+		"<parameter=content>\n",
+		"let end = \"</tool_call>\";\n",
+		"</function>\n",
+		"</tool_call>"
+	);
+	let events = || [sched::Event::Text(raw.into()), sched::Event::Done(done())].into_iter();
+	let expected_args = json!({"path": "src/parser.rs", "content": "let end = \"</tool_call>\";"});
+
+	let chat = api::openai_chat::handle_sync(events(), "test", false, tools.clone(), None).unwrap();
+	assert_eq!(chat["choices"][0]["finish_reason"], "tool_calls");
+	assert_eq!(chat["choices"][0]["message"]["content"], json!(null));
+	let chat_args: serde_json::Value = serde_json::from_str(
+		chat["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"].as_str().unwrap(),
+	)
+	.unwrap();
+	assert_eq!(chat_args, expected_args);
+
+	let message = api::anthropic::handle_sync(events(), "test", false, tools.clone()).unwrap();
+	assert_eq!(message["stop_reason"], "tool_use");
+	assert_eq!(message["content"][0]["name"], "write_file");
+	assert_eq!(message["content"][0]["input"], expected_args);
+
+	let response = api::openai_responses::handle_sync(events(), "test", false, tools).unwrap();
+	assert_eq!(response["output"][0]["type"], "function_call");
+	let resp_args: serde_json::Value =
+		serde_json::from_str(response["output"][0]["arguments"].as_str().unwrap()).unwrap();
+	assert_eq!(resp_args, expected_args);
 }
 #[test]
 fn oversized_token_ids_are_rejected() {
@@ -307,7 +358,9 @@ fn streaming_tool_calls_have_indexes() {
 	client.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
 	let (server, _) = listener.accept().unwrap();
 	let (tx, rx) = std::sync::mpsc::channel();
-	tx.send(sched::Event::Text("<tool_call><function=f></function></tool_call>".into())).unwrap();
+	tx
+		.send(sched::Event::Text("<tool_call>\n<function=f>\n</function>\n</tool_call>".into()))
+		.unwrap();
 	tx.send(sched::Event::Done(done())).unwrap();
 	drop(tx);
 	let tools = one_tool();

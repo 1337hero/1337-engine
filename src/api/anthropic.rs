@@ -272,9 +272,9 @@ pub fn handle_sync(
 			Event::Text(t) => {
 				let (r, c) = split.push(&t, false);
 				reasoning.push_str(&r);
-				let (safe, found) = tool_parser.push(&c, false);
-				content.push_str(&safe);
-				calls.extend(found);
+				let parsed = tool_parser.push(&c);
+				content.push_str(&parsed.text);
+				calls.extend(parsed.calls);
 			}
 			Event::Logprobs(_) => {}
 			Event::Done(d) => done_info = Some(d),
@@ -284,9 +284,10 @@ pub fn handle_sync(
 
 	let (r, c) = split.push("", true);
 	reasoning.push_str(&r);
-	let (safe, found) = tool_parser.push(&c, true);
-	content.push_str(&safe);
-	calls.extend(found);
+	let mut parsed = tool_parser.push(&c);
+	parsed.extend(tool_parser.finish());
+	content.push_str(&parsed.text);
+	calls.extend(parsed.calls);
 
 	let Some(d) = done_info else {
 		return Err(Error::Stopped);
@@ -397,7 +398,9 @@ pub fn handle_stream(
 					)?;
 				}
 
-				let (safe, calls) = tool_parser.push(&c, false);
+				let parsed = tool_parser.push(&c);
+				let safe = parsed.text;
+				let calls = parsed.calls;
 
 				if !safe.is_empty() {
 					if !text_started {
@@ -467,8 +470,10 @@ pub fn handle_stream(
 					)?;
 				}
 
-				let (safe, calls) = tool_parser.push(&c, true);
-				all_calls.extend(calls);
+				let mut parsed = tool_parser.push(&c);
+				parsed.extend(tool_parser.finish());
+				let safe = parsed.text;
+				all_calls.extend(parsed.calls);
 
 				if !safe.is_empty() {
 					if !text_started {
