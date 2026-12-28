@@ -3805,58 +3805,320 @@ __global__ void k_fitq_plain8_sdot4_rowtile(const uint8_t * __restrict__ u8_w,
     plain8_sdot4_rowtile_warp<ROWS, PREFETCH>(u8_w, s_row, xq, xd, xs, y, K, b, blockIdx.x * ROWS, y_stride);
 }
 
-// One launch per HC mix: the norm/quant/inject producers (one 1024-thread block per token) and
-// the w_down tiles that consume their quantized rows. A tile waits on the release counter of the
-// token it reads, so no tile touches xq/xd before the producer published them. Both counters are
-// per token and advance only inside this kernel, so a varying batch or a step that fell back to
-// two launches cannot desynchronise them.
-constexpr int HC_DOWN_PRODUCERS = 2;
-constexpr int HC_DOWN_TOKENS_PER_BLOCK = 2;
+// The HC up half: the lora act+quant (FUSED_LORA), the w_up GEMV over the 4 streams, the
+// had128 + sigmoid * normed epilogue and the 4-stream combine into `mixed`. Shared by the
+// two-launch path and the fused down+up launch, which runs GROUPS of these inside one
+// 1024-thread block; `wid` and `tid_local` are the warp's and thread's index within their group,
+// and the shared buffers hold `BT` token slots each.
+template <int BT, int WPS, bool FUSED_LORA>
+static __device__ __forceinline__ void hc_up_combine_body(
+    const uint8_t * __restrict__ u8_w, const _Float16 * __restrict__ s_row,
+    const uint32_t * __restrict__ out_signs,
+    const int8_t * __restrict__ xq, const float * __restrict__ xd, int xs,
+    const float * __restrict__ lora_in,
+    const uint32_t * __restrict__ down_out_signs,
+    const uint32_t * __restrict__ up_in_signs,
+    const float * __restrict__ normed, float * __restrict__ mixed,
+    int H, int hc_rank, int g, int b0, int nb, int wid, int tid_local,
+    int (* __restrict__ xq_sh)[128], float (* __restrict__ xd_sh)[16],
+    float (* __restrict__ y_sh)[4][128]) {
+    const int lane = tid_local & 31;
+    const int s = wid / WPS;
+    const int w_in_s = wid % WPS;
+    const int d0 = g * 128;
+    const int r0 = s * H + d0;
+    const int hc_dim = 4 * H;
+    const int n_words = hc_rank >> 2;
+    const int n_blks = hc_rank >> 5;
+
+    if constexpr (FUSED_LORA) {
+
+        if (wid < 2 * nb) {
+            const int t = wid >> 1;
+            const int half = wid & 1;
+            const int off = half * 128;
+            const float4 lv = *(const float4 *) (lora_in + (int64_t) (b0 + t) * 256 + off + 4 * lane);
+            float v0 = lv.x, v1 = lv.y, v2 = lv.z, v3 = lv.w;
+            wave_had128_signs(v0, v1, v2, v3, down_out_signs, off, lane);
+            constexpr float INV_256 = 0.0625f;
+            v0 = silu_f(v0) * INV_256;
+            v1 = silu_f(v1) * INV_256;
+            v2 = silu_f(v2) * INV_256;
+            v3 = silu_f(v3) * INV_256;
+            if (up_in_signs) {
+                const int word = (off >> 5) + (lane >> 3);
+                const int bit = (lane & 7) << 2;
+                const uint32_t sw = up_in_signs[word] >> bit;
+                if (sw & 1u) v0 = -v0;
+                if (sw & 2u) v1 = -v1;
+                if (sw & 4u) v2 = -v2;
+                if (sw & 8u) v3 = -v3;
+            }
+
+            { float a0 = v0 + v1, a1 = v0 - v1, a2 = v2 + v3, a3 = v2 - v3;
+              v0 = a0 + a2; v2 = a0 - a2; v1 = a1 + a3; v3 = a1 - a3; }
+            #pragma unroll
+            for (int mask = 1; mask <= 16; mask <<= 1) {
+                const float p0 = __shfl_xor(v0, mask, 32), p1 = __shfl_xor(v1, mask, 32);
+                const float p2 = __shfl_xor(v2, mask, 32), p3 = __shfl_xor(v3, mask, 32);
+                const bool hi = (lane & mask) != 0;
+                v0 = hi ? (p0 - v0) : (v0 + p0);
+                v1 = hi ? (p1 - v1) : (v1 + p1);
+                v2 = hi ? (p2 - v2) : (v2 + p2);
+                v3 = hi ? (p3 - v3) : (v3 + p3);
+            }
+            *(float4 *) (&y_sh[t][half][4 * lane]) = make_float4(v0, v1, v2, v3);
+        }
+        __syncthreads();
+        if (wid < 2 * nb) {
+            const int t = wid >> 1;
+            const int half = wid & 1;
+            const float4 a = *(const float4 *) (&y_sh[t][0][4 * lane]);
+            const float4 c = *(const float4 *) (&y_sh[t][1][4 * lane]);
+            const float v0 = half ? (a.x - c.x) : (a.x + c.x);
+            const float v1 = half ? (a.y - c.y) : (a.y + c.y);
+            const float v2 = half ? (a.z - c.z) : (a.z + c.z);
+            const float v3 = half ? (a.w - c.w) : (a.w + c.w);
+            float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+            amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
+            amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
+            amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
+            const float d = amax * (1.0f / 127.0f);
+            auto qclamp = [&](float v) -> int8_t {
+                const int qi = __float2int_rn(d > 0.0f ? v / d : 0.0f);
+                return (int8_t) (qi < -127 ? -127 : (qi > 127 ? 127 : qi));
+            };
+            const uint32_t packed = (uint32_t) (uint8_t) qclamp(v0)
+                                  | ((uint32_t) (uint8_t) qclamp(v1) << 8)
+                                  | ((uint32_t) (uint8_t) qclamp(v2) << 16)
+                                  | ((uint32_t) (uint8_t) qclamp(v3) << 24);
+            const int blk = half * 4 + (lane >> 3);
+            xq_sh[t][blk * 8 + (lane & 7)] = (int) packed;
+            if ((lane & 7) == 0) xd_sh[t][blk] = d;
+        }
+        __syncthreads();
+    } else {
+        for (int t = 0; t < nb; t++) {
+            if (tid_local < n_words) {
+                const int blk = tid_local >> 3;
+                const int word = tid_local & 7;
+                const int64_t cell = (int64_t) blk * xs + (b0 + t);
+                xq_sh[t][tid_local] = *(const int *) (xq + cell * 32 + word * 4);
+            }
+            if (tid_local < n_blks) {
+                xd_sh[t][tid_local] = xd[(int64_t) tid_local * xs + (b0 + t)];
+            }
+        }
+        __syncthreads();
+    }
+
+    const uint8_t * w_row_base = u8_w + (int64_t) r0 * hc_rank;
+    const int rb = w_in_s * (128 / WPS);
+    if (hc_rank == 256 && BT >= 4) {
+
+        constexpr int TILES = (128 / WPS) / 16;
+        const int lo = lane & 15, hi = lane >> 4;
+        v8f acc[TILES] = {};
+        for (int blk = 0; blk < 8; blk++) {
+            const float dxv = (lo < nb) ? xd_sh[lo][blk] : 0.0f;
+            #pragma unroll
+            for (int tl = 0; tl < TILES; tl++) {
+                v8i c = {0, 0, 0, 0, 0, 0, 0, 0};
+                #pragma unroll
+                for (int kk = 0; kk < 2; kk++) {
+                    const int k = blk * 2 + kk;
+                    const uint2 u = *(const uint2 *) (w_row_base + (int64_t) (rb + tl * 16 + lo) * 256 + k * 16 + hi * 8);
+                    const v2i a = { (int) (u.x ^ 0x80808080u), (int) (u.y ^ 0x80808080u) };
+                    const v2i b = { xq_sh[lo][k * 4 + hi * 2], xq_sh[lo][k * 4 + hi * 2 + 1] };
+                    c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
+                }
+                #pragma unroll
+                for (int e = 0; e < 8; e++) acc[tl][e] = __builtin_fmaf((float) c[e], dxv, acc[tl][e]);
+            }
+        }
+        if (lo < nb) {
+            #pragma unroll
+            for (int tl = 0; tl < TILES; tl++) {
+                #pragma unroll
+                for (int e = 0; e < 8; e++) {
+                    const int r = rb + tl * 16 + hi * 8 + e;
+                    y_sh[lo][s][r] = acc[tl][e] * (float) s_row[r0 + r];
+                }
+            }
+        }
+    } else if (hc_rank == 256) {
+        int x0[BT], x1[BT];
+        #pragma unroll
+        for (int t = 0; t < BT; t++) {
+            if (t < nb) {
+                x0[t] = xq_sh[t][2 * lane + 0];
+                x1[t] = xq_sh[t][2 * lane + 1];
+            }
+        }
+        const uint2 * wbase = (const uint2 *) w_row_base;
+        #pragma unroll 4
+        for (int ri = 0; ri < 128 / WPS; ri += 4) {
+            const int r = rb + ri;
+            const uint2 a0 = wbase[(int64_t) (r + 0) * 32 + lane];
+            const uint2 a1 = wbase[(int64_t) (r + 1) * 32 + lane];
+            const uint2 a2 = wbase[(int64_t) (r + 2) * 32 + lane];
+            const uint2 a3 = wbase[(int64_t) (r + 3) * 32 + lane];
+            const int w00 = (int) (a0.x ^ 0x80808080u), w01 = (int) (a0.y ^ 0x80808080u);
+            const int w10 = (int) (a1.x ^ 0x80808080u), w11 = (int) (a1.y ^ 0x80808080u);
+            const int w20 = (int) (a2.x ^ 0x80808080u), w21 = (int) (a2.y ^ 0x80808080u);
+            const int w30 = (int) (a3.x ^ 0x80808080u), w31 = (int) (a3.y ^ 0x80808080u);
+            const float sr_lane = (lane < 4) ? (float) s_row[r0 + r + lane] : 0.0f;
+            #pragma unroll
+            for (int t = 0; t < BT; t++) {
+                if (t < nb) {
+                    int i0 = sdot4_i8(w01, x1[t], sdot4_i8(w00, x0[t], 0));
+                    int i1 = sdot4_i8(w11, x1[t], sdot4_i8(w10, x0[t], 0));
+                    int i2 = sdot4_i8(w21, x1[t], sdot4_i8(w20, x0[t], 0));
+                    int i3 = sdot4_i8(w31, x1[t], sdot4_i8(w30, x0[t], 0));
+                    #pragma unroll
+                    for (int m = 1; m <= 2; m <<= 1) {
+                        i0 += __shfl_xor(i0, m, 32);
+                        i1 += __shfl_xor(i1, m, 32);
+                        i2 += __shfl_xor(i2, m, 32);
+                        i3 += __shfl_xor(i3, m, 32);
+                    }
+                    const int sub = lane & 3;
+                    const int c_self = (sub == 0) ? i0 : (sub == 1) ? i1 : (sub == 2) ? i2 : i3;
+                    float acc = 0.0f;
+                    #pragma unroll
+                    for (int blk = 0; blk < 8; blk++) {
+                        const int c_blk = __shfl(c_self, blk * 4 + sub, 32);
+                        acc = __builtin_fmaf((float) c_blk, xd_sh[t][blk], acc);
+                    }
+                    if (lane < 4) {
+                        y_sh[t][s][r + lane] = acc * sr_lane;
+                    }
+                }
+            }
+        }
+    } else {
+        for (int ri = 0; ri < 128 / WPS; ri++) {
+            const int r = rb + ri;
+            const uint8_t * wr = w_row_base + (int64_t) r * hc_rank;
+            const float sr = (float) s_row[r0 + r];
+            float acc[BT] = {};
+            for (int blk0 = 0; blk0 < n_blks; blk0 += 8) {
+                const int blk = blk0 + (lane >> 2);
+                if (blk < n_blks) {
+                    const uint2 a = *(const uint2 *) (wr + (blk0 << 5) + (lane << 3));
+                    const int w0 = (int) (a.x ^ 0x80808080u), w1 = (int) (a.y ^ 0x80808080u);
+                    const int xi0 = (blk0 << 3) + 2 * lane;
+                    #pragma unroll
+                    for (int t = 0; t < BT; t++) {
+                        if (t < nb) {
+                            acc[t] += (float) sdot4_i8(w1, xq_sh[t][xi0 + 1],
+                                                       sdot4_i8(w0, xq_sh[t][xi0], 0)) * xd_sh[t][blk];
+                        }
+                    }
+                }
+            }
+            #pragma unroll
+            for (int t = 0; t < BT; t++) {
+                if (t < nb) {
+                    const float sv = fsum_wave(acc[t]);
+                    if (lane == 0) y_sh[t][s][r] = sv * sr;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int t = w_in_s; t < nb; t += WPS) {
+        float v0 = y_sh[t][s][4 * lane + 0];
+        float v1 = y_sh[t][s][4 * lane + 1];
+        float v2 = y_sh[t][s][4 * lane + 2];
+        float v3 = y_sh[t][s][4 * lane + 3];
+        wave_had128_signs(v0, v1, v2, v3, out_signs, r0, lane);
+        const float * nrow = normed + (int64_t) (b0 + t) * hc_dim + r0 + 4 * lane;
+        y_sh[t][s][4 * lane + 0] = sigmoid_f(v0) * nrow[0];
+        y_sh[t][s][4 * lane + 1] = sigmoid_f(v1) * nrow[1];
+        y_sh[t][s][4 * lane + 2] = sigmoid_f(v2) * nrow[2];
+        y_sh[t][s][4 * lane + 3] = sigmoid_f(v3) * nrow[3];
+    }
+    __syncthreads();
+
+    for (int t = 0; t < nb; t++) {
+        if (tid_local < 128) {
+            mixed[(int64_t) (b0 + t) * H + d0 + tid_local] =
+                0.25f * (y_sh[t][0][tid_local] + y_sh[t][1][tid_local] + y_sh[t][2][tid_local] + y_sh[t][3][tid_local]);
+        }
+    }
+}
+
+
+constexpr int SDOT4_ROWS = 2;
+constexpr int SDOT4_TOKENS = 4;
+constexpr int SDOT4_PREFETCH = 2;
+
+// One launch per HC side: the norm/quant/inject producer (one 1024-thread block per token, with
+// the peer residual push folded in), the w_down GEMV tiles, the lora act+quant, the w_up GEMV
+// tiles and the 4-stream combine, plus the next projection's rotated quant. Saber's
+// `qw4_hc_du_combine` shape: every block of the grid is resident (the caller gates on it), so the
+// consumer tiles spin on the producer's release counters instead of waiting on a kernel boundary.
+// Roles by blockIdx.x: [0, B) producers, [B, B + 8 * ceil(B/2)) w_down row tiles (two tokens a
+// block), then HC_DU_UP_TILES w_up column tiles.
 constexpr int HC_DOWN_ROWS_PER_BLOCK = 32;
 constexpr int HC_DOWN_MAX_TILES = 64;
+constexpr int HC_DU_DOWN_TILES = 8;
+constexpr int HC_DU_UP_TILES = 16;
 
-template <int TP, int ROWS, int PREFETCH>
-__global__ void __launch_bounds__(1024) k_fitq_hc_norm_quant_inject_down(
-    float * __restrict__ x, const uint16_t * __restrict__ hc_norm_w, const uint16_t * __restrict__ w_inject,
-    const uint32_t * __restrict__ sign_in, float * __restrict__ normed, float * __restrict__ inj_out,
-    int8_t * __restrict__ xq, float * __restrict__ xd, float * __restrict__ xtot, int xs,
+template <int TP, int GROUPS, int BT, int WPS, bool FUSE_Q>
+__global__ void __launch_bounds__(1024) k_fitq_hc_du_combine(
+    float * __restrict__ x, const uint16_t * __restrict__ hc_norm_w,
+    const uint16_t * __restrict__ w_inject, const uint32_t * __restrict__ sign_in,
+    float * __restrict__ normed, float * __restrict__ inj_out,
+    int8_t * __restrict__ xq, float * __restrict__ xd, int xs,
     const float * __restrict__ own_out, const uint64_t * __restrict__ my_scratch,
-    const uint64_t * __restrict__ my_flags, uint32_t * __restrict__ recv_seq, int my_rank, int spin_limit,
-    int * err, const uint8_t * __restrict__ u8_w, const _Float16 * __restrict__ s_row,
-    float * __restrict__ y, int M, int K, int B, int y_stride, uint32_t * __restrict__ ready,
-    uint32_t * __restrict__ produced, uint32_t * __restrict__ consumed,
-    const uint32_t * __restrict__ out_signs, int do_had_out128, float * __restrict__ push_own,
+    const uint64_t * __restrict__ my_flags, uint32_t * __restrict__ recv_seq, int my_rank,
+    int spin_limit, int * __restrict__ err,
+    const uint32_t * __restrict__ push_signs, int do_had_out128, float * __restrict__ push_own,
     uint32_t * __restrict__ push_seq, uint32_t * __restrict__ arrival_cnt,
     uint32_t * __restrict__ local_row_hash, uint64_t * __restrict__ peer0_scratch,
     uint64_t * __restrict__ peer0_flags, uint64_t * __restrict__ peer1_scratch,
-    uint64_t * __restrict__ peer1_flags, int do_push) {
-    const int t = threadIdx.x;
-    if (blockIdx.x < HC_DOWN_PRODUCERS) {
-        const int b = blockIdx.y * HC_DOWN_PRODUCERS + blockIdx.x;
-        if (b >= B) return;
-        // The residual push that the previous launch would have made on its own: this token's
-        // producer block writes it before waiting for the peer's push, so both ranks publish
-        // first. 512 of the 1024 threads cover the 2048-wide row, one 128-wide chunk per warp.
+    uint64_t * __restrict__ peer1_flags, int do_push,
+    const uint8_t * __restrict__ w_dn_u8, const _Float16 * __restrict__ w_dn_srow,
+    float * __restrict__ hc_lora, int hc_rank, int K,
+    uint32_t * __restrict__ ready, uint32_t * __restrict__ produced,
+    uint32_t * __restrict__ consumed, uint32_t * __restrict__ lora_done,
+    uint32_t * __restrict__ lora_ack,
+    const uint8_t * __restrict__ w_up_u8, const _Float16 * __restrict__ w_up_srow,
+    const uint32_t * __restrict__ up_sout, const uint32_t * __restrict__ down_sout,
+    const uint32_t * __restrict__ up_sin, float * __restrict__ mixed, int H,
+    const uint32_t * __restrict__ q_sign, int8_t * __restrict__ q_xq,
+    float * __restrict__ q_xd, float * __restrict__ q_xtot, int q_xs,
+    uint32_t * __restrict__ q_done, int B) {
+    const int tid = (int) threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int d_end = B + ((B + 1) >> 1) * HC_DU_DOWN_TILES;
+
+    if ((int) blockIdx.x < B) {
+        const int b = (int) blockIdx.x;
         if (do_push) {
             const uint32_t seq =
                 __hip_atomic_load(push_seq, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) + 1u;
             const int slot = (int) (seq & 1u);
             const int hidden_vec = 2048 >> 2;
             float4 * own4 = (float4 *) (push_own + (int64_t) b * 2048);
-            if (t < hidden_vec) {
-                const int l = t & 31;
-                const int g = t >> 5;
-                float4 v = own4[t];
-                if (do_had_out128) wave_had128_signs(v.x, v.y, v.z, v.w, out_signs, g * 128, l);
+            if (tid < hidden_vec) {
+                const int l = tid & 31;
+                const int g = tid >> 5;
+                float4 v = own4[tid];
+                if (do_had_out128) wave_had128_signs(v.x, v.y, v.z, v.w, push_signs, g * 128, l);
                 const uint64_t pk = f4_to_bf16_u64(v);
-                own4[t] = bf16_u64_to_f4(pk);
+                own4[tid] = bf16_u64_to_f4(pk);
                 const int64_t dst_off =
-                    ((int64_t) (slot * TP + my_rank) * P2P_BF16_MAX_B + b) * hidden_vec + t;
+                    ((int64_t) (slot * TP + my_rank) * P2P_BF16_MAX_B + b) * hidden_vec + tid;
                 __hip_atomic_store(&peer0_scratch[dst_off], pk, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
                 if constexpr (TP == 3) {
                     __hip_atomic_store(&peer1_scratch[dst_off], pk, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
                 }
-                const uint32_t rh = p2p_wave_sum(p2p_mix_u64(pk, (uint32_t) t));
+                const uint32_t rh = p2p_wave_sum(p2p_mix_u64(pk, (uint32_t) tid));
                 if (l == 0) {
                     __hip_atomic_fetch_add(&local_row_hash[slot * P2P_BF16_MAX_B + b], rh,
                                            __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
@@ -3865,49 +4127,132 @@ __global__ void __launch_bounds__(1024) k_fitq_hc_norm_quant_inject_down(
             p2p_bf16_finish_block<TP>(seq, slot, B, B, my_rank, push_seq, arrival_cnt,
                                       local_row_hash, peer0_flags, peer1_flags);
         }
-        hc_norm_quant_inject_body<TP>(x, hc_norm_w, w_inject, sign_in, normed, inj_out, xq, xd, xtot, xs,
-                                      own_out, my_scratch, my_flags, recv_seq, my_rank, spin_limit, err,
-                                      b);
+        hc_norm_quant_inject_body<TP>(x, hc_norm_w, w_inject, sign_in, normed, inj_out, xq, xd,
+                                      nullptr, xs, own_out, my_scratch, my_flags, recv_seq, my_rank,
+                                      spin_limit, err, b);
         __syncthreads();
-        if (t == 0) {
+        if (tid == 0) {
             __threadfence();
             atomicExch(&ready[b], atomicAdd(&produced[b], 1u) + 1u);
         }
         return;
     }
 
-    const int wid = t >> 5, lane = t & 31;
-    const int slot = blockIdx.x - HC_DOWN_PRODUCERS;
-    const int tb = wid & 1;
-    const int b = blockIdx.y * HC_DOWN_TOKENS_PER_BLOCK + tb;
-    const int m0 = slot * HC_DOWN_ROWS_PER_BLOCK + (wid >> 1) * ROWS;
-    // One expectation per (token, tile) per launch, taken by one thread of the token, and one
-    // polling thread per token: 1024 lanes spinning on `ready` cost more L2 atomic traffic than
-    // the producer's work, which made the fused launch slower than the two it replaces.
-    __shared__ uint32_t want_sh[HC_DOWN_TOKENS_PER_BLOCK];
-    if (wid < HC_DOWN_TOKENS_PER_BLOCK && lane == 0) {
-        const int own_b = blockIdx.y * HC_DOWN_TOKENS_PER_BLOCK + wid;
-        want_sh[wid] = own_b < B ? atomicAdd(&consumed[own_b * HC_DOWN_MAX_TILES + slot], 1u) + 1u : 0u;
+    if ((int) blockIdx.x < d_end) {
+        const int dd = (int) blockIdx.x - B;
+        const int pair = dd / HC_DU_DOWN_TILES;
+        const int slot = dd - pair * HC_DU_DOWN_TILES;
+        const int tb = wid & 1;
+        const int b = pair * 2 + tb;
+        const int m0 = slot * HC_DOWN_ROWS_PER_BLOCK + (wid >> 1) * SDOT4_ROWS;
+        // One expectation per (token, tile) per launch, taken by one thread of the token, and one
+        // polling thread per token: 1024 lanes spinning on `ready` cost more L2 atomic traffic than
+        // the producer's work, which made the fused launch slower than the two it replaces.
+        __shared__ uint32_t want_sh[2];
+        if (wid < 2 && lane == 0) {
+            const int own_b = pair * 2 + wid;
+            want_sh[wid] = own_b < B ? atomicAdd(&consumed[own_b * HC_DOWN_MAX_TILES + slot], 1u) + 1u : 0u;
+        }
+        __syncthreads();
+        if (tid < 2) {
+            const int own_b = pair * 2 + tid;
+            if (own_b < B) {
+                const uint32_t want = want_sh[tid];
+                int spins = 0;
+                for (;;) {
+                    const uint32_t got =
+                        __hip_atomic_load(&ready[own_b], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+                    if ((int32_t) (got - want) >= 0) break;
+                    if (++spins >= spin_limit) { atomicExch(err, 1); break; }
+                    __builtin_amdgcn_s_sleep(1);
+                }
+            }
+        }
+        __syncthreads();
+        if (b < B && m0 < hc_rank) {
+            plain8_sdot4_rowtile_warp<SDOT4_ROWS, SDOT4_PREFETCH>(
+                w_dn_u8, w_dn_srow, xq, xd, xs, hc_lora, K, b, m0, hc_rank);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            __threadfence();
+            for (int i = 0; i < 2; i++) {
+                const int bb = pair * 2 + i;
+                if (bb < B) atomicAdd(&lora_done[bb], 1u);
+            }
+        }
+        return;
     }
-    __syncthreads();
-    if (t < HC_DOWN_TOKENS_PER_BLOCK) {
-        const int own_b = blockIdx.y * HC_DOWN_TOKENS_PER_BLOCK + t;
-        if (own_b < B) {
-            const uint32_t want = want_sh[t];
+
+    {
+        // w_up column tiles: wait for every w_down tile of every token, then the up half. The
+        // 32 KB dynamic buffer holds the per-group quantized lora rows and the combine scratch.
+        extern __shared__ float sh[];
+        constexpr int WPG = 4 * WPS;
+        constexpr int XQ_FLOATS = GROUPS * BT * 128;
+        constexpr int XD_FLOATS = GROUPS * BT * 16;
+        const int g = (int) blockIdx.x - d_end;
+        const int gg = wid / WPG;
+        const int wid_l = wid - gg * WPG;
+        const int b0 = gg * BT;
+        const int nb = (B - b0) < BT ? (B - b0) : BT;
+        if (tid < B) {
             int spins = 0;
             for (;;) {
                 const uint32_t got =
-                    __hip_atomic_load(&ready[own_b], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
-                if ((int32_t) (got - want) >= 0) break;
+                    __hip_atomic_load(&lora_done[tid], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+                if (got >= (uint32_t) HC_DU_DOWN_TILES) break;
                 if (++spins >= spin_limit) { atomicExch(err, 1); break; }
                 __builtin_amdgcn_s_sleep(1);
             }
         }
+        __syncthreads();
+        int (*xq_sh)[128] = (int (*)[128]) sh;
+        float (*xd_sh)[16] = (float (*)[16]) (sh + XQ_FLOATS);
+        float (*y_sh)[4][128] = (float (*)[4][128]) (sh + XQ_FLOATS + XD_FLOATS);
+        hc_up_combine_body<BT, WPS, true>(w_up_u8, w_up_srow, up_sout, nullptr, nullptr, 0, hc_lora,
+                                          down_sout, up_sin, normed, mixed, H, hc_rank, g, b0, nb,
+                                          wid_l, wid_l * 32 + lane, xq_sh + gg * BT,
+                                          xd_sh + gg * BT, y_sh + gg * BT);
+        if (tid < B) {
+            const uint32_t ack = atomicAdd(&lora_ack[tid], 1u) + 1u;
+            if (ack == (uint32_t) HC_DU_UP_TILES) {
+                __hip_atomic_store(&lora_ack[tid], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                __hip_atomic_store(&lora_done[tid], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            }
+        }
+        if constexpr (FUSE_Q) {
+            float * qsh = sh;
+            float * qwtot = sh + 2048;
+            __syncthreads();
+            if (tid == 0) {
+                __threadfence();
+                atomicAdd(&q_done[0], 1u);
+            }
+            if (g < B) {
+                if (tid == 0) {
+                    int spins = 0;
+                    for (;;) {
+                        const uint32_t got =
+                            __hip_atomic_load(&q_done[0], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+                        if ((int32_t) (got - (uint32_t) HC_DU_UP_TILES) >= 0) break;
+                        if (++spins >= spin_limit) { atomicExch(err, 1); break; }
+                        __builtin_amdgcn_s_sleep(1);
+                    }
+                }
+                __syncthreads();
+                had_quant_2048_body32w(mixed + (int64_t) g * H, q_sign, q_xq, q_xd, q_xtot, q_xs, g,
+                                       qsh, qwtot);
+                if (tid == 0) {
+                    const uint32_t ack = atomicAdd(&q_done[1], 1u) + 1u;
+                    if (ack == (uint32_t) B) {
+                        __hip_atomic_store(&q_done[0], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                        __hip_atomic_store(&q_done[1], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                    }
+                }
+            }
+        }
     }
-    __syncthreads();
-    if (b >= B || m0 >= M) return;
-
-    plain8_sdot4_rowtile_warp<ROWS, PREFETCH>(u8_w, s_row, xq, xd, xs, y, K, b, m0, y_stride);
 }
 
 
@@ -4129,6 +4474,7 @@ __global__ void k_fitq_hc_lora_act_quant(const float * __restrict__ lora_in,
     if (t == 0) xtot[b] = wsum[0] + wsum[1] + wsum[2] + wsum[3];
 }
 
+// The HC up combine as its own launch: the two-launch path's second half.
 template <int BT, int WPS, bool FUSED_LORA>
 __global__ void k_fitq_hc_up_combine_impl(const uint8_t * __restrict__ u8_w, const _Float16 * __restrict__ s_row,
                                           const uint32_t * __restrict__ out_signs,
@@ -4145,236 +4491,15 @@ __global__ void k_fitq_hc_up_combine_impl(const uint8_t * __restrict__ u8_w, con
     const int g = blockIdx.x;
     const int b0 = blockIdx.y * BT;
     const int nb = (B - b0) < BT ? (B - b0) : BT;
-    const int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
-    const int s = wid / WPS;
-    const int w_in_s = wid % WPS;
-    const int d0 = g * 128;
-    const int r0 = s * H + d0;
-    const int hc_dim = 4 * H;
-    const int n_words = hc_rank >> 2;
-    const int n_blks = hc_rank >> 5;
+    const int tid = threadIdx.x, wid = tid >> 5;
 
     __shared__ int xq_sh[BT][128];
     __shared__ float xd_sh[BT][16];
     __shared__ float y_sh[BT][4][128];
 
-    if constexpr (FUSED_LORA) {
-
-        if (wid < 2 * nb) {
-            const int t = wid >> 1;
-            const int half = wid & 1;
-            const int off = half * 128;
-            const float4 lv = *(const float4 *) (lora_in + (int64_t) (b0 + t) * 256 + off + 4 * lane);
-            float v0 = lv.x, v1 = lv.y, v2 = lv.z, v3 = lv.w;
-            wave_had128_signs(v0, v1, v2, v3, down_out_signs, off, lane);
-            constexpr float INV_256 = 0.0625f;
-            v0 = silu_f(v0) * INV_256;
-            v1 = silu_f(v1) * INV_256;
-            v2 = silu_f(v2) * INV_256;
-            v3 = silu_f(v3) * INV_256;
-            if (up_in_signs) {
-                const int word = (off >> 5) + (lane >> 3);
-                const int bit = (lane & 7) << 2;
-                const uint32_t sw = up_in_signs[word] >> bit;
-                if (sw & 1u) v0 = -v0;
-                if (sw & 2u) v1 = -v1;
-                if (sw & 4u) v2 = -v2;
-                if (sw & 8u) v3 = -v3;
-            }
-
-            { float a0 = v0 + v1, a1 = v0 - v1, a2 = v2 + v3, a3 = v2 - v3;
-              v0 = a0 + a2; v2 = a0 - a2; v1 = a1 + a3; v3 = a1 - a3; }
-            #pragma unroll
-            for (int mask = 1; mask <= 16; mask <<= 1) {
-                const float p0 = __shfl_xor(v0, mask, 32), p1 = __shfl_xor(v1, mask, 32);
-                const float p2 = __shfl_xor(v2, mask, 32), p3 = __shfl_xor(v3, mask, 32);
-                const bool hi = (lane & mask) != 0;
-                v0 = hi ? (p0 - v0) : (v0 + p0);
-                v1 = hi ? (p1 - v1) : (v1 + p1);
-                v2 = hi ? (p2 - v2) : (v2 + p2);
-                v3 = hi ? (p3 - v3) : (v3 + p3);
-            }
-            *(float4 *) (&y_sh[t][half][4 * lane]) = make_float4(v0, v1, v2, v3);
-        }
-        __syncthreads();
-        if (wid < 2 * nb) {
-            const int t = wid >> 1;
-            const int half = wid & 1;
-            const float4 a = *(const float4 *) (&y_sh[t][0][4 * lane]);
-            const float4 c = *(const float4 *) (&y_sh[t][1][4 * lane]);
-            const float v0 = half ? (a.x - c.x) : (a.x + c.x);
-            const float v1 = half ? (a.y - c.y) : (a.y + c.y);
-            const float v2 = half ? (a.z - c.z) : (a.z + c.z);
-            const float v3 = half ? (a.w - c.w) : (a.w + c.w);
-            float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
-            amax = fmaxf(amax, __shfl_xor(amax, 1, 32));
-            amax = fmaxf(amax, __shfl_xor(amax, 2, 32));
-            amax = fmaxf(amax, __shfl_xor(amax, 4, 32));
-            const float d = amax * (1.0f / 127.0f);
-            auto qclamp = [&](float v) -> int8_t {
-                const int qi = __float2int_rn(d > 0.0f ? v / d : 0.0f);
-                return (int8_t) (qi < -127 ? -127 : (qi > 127 ? 127 : qi));
-            };
-            const uint32_t packed = (uint32_t) (uint8_t) qclamp(v0)
-                                  | ((uint32_t) (uint8_t) qclamp(v1) << 8)
-                                  | ((uint32_t) (uint8_t) qclamp(v2) << 16)
-                                  | ((uint32_t) (uint8_t) qclamp(v3) << 24);
-            const int blk = half * 4 + (lane >> 3);
-            xq_sh[t][blk * 8 + (lane & 7)] = (int) packed;
-            if ((lane & 7) == 0) xd_sh[t][blk] = d;
-        }
-        __syncthreads();
-    } else {
-        for (int t = 0; t < nb; t++) {
-            if (tid < n_words) {
-                const int blk = tid >> 3;
-                const int word = tid & 7;
-                const int64_t cell = (int64_t) blk * xs + (b0 + t);
-                xq_sh[t][tid] = *(const int *) (xq + cell * 32 + word * 4);
-            }
-            if (tid < n_blks) {
-                xd_sh[t][tid] = xd[(int64_t) tid * xs + (b0 + t)];
-            }
-        }
-        __syncthreads();
-    }
-
-    const uint8_t * w_row_base = u8_w + (int64_t) r0 * hc_rank;
-    const int rb = w_in_s * (128 / WPS);
-    if (hc_rank == 256 && BT >= 4) {
-
-        constexpr int TILES = (128 / WPS) / 16;
-        const int lo = lane & 15, hi = lane >> 4;
-        v8f acc[TILES] = {};
-        for (int blk = 0; blk < 8; blk++) {
-            const float dxv = (lo < nb) ? xd_sh[lo][blk] : 0.0f;
-            #pragma unroll
-            for (int tl = 0; tl < TILES; tl++) {
-                v8i c = {0, 0, 0, 0, 0, 0, 0, 0};
-                #pragma unroll
-                for (int kk = 0; kk < 2; kk++) {
-                    const int k = blk * 2 + kk;
-                    const uint2 u = *(const uint2 *) (w_row_base + (int64_t) (rb + tl * 16 + lo) * 256 + k * 16 + hi * 8);
-                    const v2i a = { (int) (u.x ^ 0x80808080u), (int) (u.y ^ 0x80808080u) };
-                    const v2i b = { xq_sh[lo][k * 4 + hi * 2], xq_sh[lo][k * 4 + hi * 2 + 1] };
-                    c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
-                }
-                #pragma unroll
-                for (int e = 0; e < 8; e++) acc[tl][e] = __builtin_fmaf((float) c[e], dxv, acc[tl][e]);
-            }
-        }
-        if (lo < nb) {
-            #pragma unroll
-            for (int tl = 0; tl < TILES; tl++) {
-                #pragma unroll
-                for (int e = 0; e < 8; e++) {
-                    const int r = rb + tl * 16 + hi * 8 + e;
-                    y_sh[lo][s][r] = acc[tl][e] * (float) s_row[r0 + r];
-                }
-            }
-        }
-    } else if (hc_rank == 256) {
-        int x0[BT], x1[BT];
-        #pragma unroll
-        for (int t = 0; t < BT; t++) {
-            if (t < nb) {
-                x0[t] = xq_sh[t][2 * lane + 0];
-                x1[t] = xq_sh[t][2 * lane + 1];
-            }
-        }
-        const uint2 * wbase = (const uint2 *) w_row_base;
-        #pragma unroll 4
-        for (int ri = 0; ri < 128 / WPS; ri += 4) {
-            const int r = rb + ri;
-            const uint2 a0 = wbase[(int64_t) (r + 0) * 32 + lane];
-            const uint2 a1 = wbase[(int64_t) (r + 1) * 32 + lane];
-            const uint2 a2 = wbase[(int64_t) (r + 2) * 32 + lane];
-            const uint2 a3 = wbase[(int64_t) (r + 3) * 32 + lane];
-            const int w00 = (int) (a0.x ^ 0x80808080u), w01 = (int) (a0.y ^ 0x80808080u);
-            const int w10 = (int) (a1.x ^ 0x80808080u), w11 = (int) (a1.y ^ 0x80808080u);
-            const int w20 = (int) (a2.x ^ 0x80808080u), w21 = (int) (a2.y ^ 0x80808080u);
-            const int w30 = (int) (a3.x ^ 0x80808080u), w31 = (int) (a3.y ^ 0x80808080u);
-            const float sr_lane = (lane < 4) ? (float) s_row[r0 + r + lane] : 0.0f;
-            #pragma unroll
-            for (int t = 0; t < BT; t++) {
-                if (t < nb) {
-                    int i0 = sdot4_i8(w01, x1[t], sdot4_i8(w00, x0[t], 0));
-                    int i1 = sdot4_i8(w11, x1[t], sdot4_i8(w10, x0[t], 0));
-                    int i2 = sdot4_i8(w21, x1[t], sdot4_i8(w20, x0[t], 0));
-                    int i3 = sdot4_i8(w31, x1[t], sdot4_i8(w30, x0[t], 0));
-                    #pragma unroll
-                    for (int m = 1; m <= 2; m <<= 1) {
-                        i0 += __shfl_xor(i0, m, 32);
-                        i1 += __shfl_xor(i1, m, 32);
-                        i2 += __shfl_xor(i2, m, 32);
-                        i3 += __shfl_xor(i3, m, 32);
-                    }
-                    const int sub = lane & 3;
-                    const int c_self = (sub == 0) ? i0 : (sub == 1) ? i1 : (sub == 2) ? i2 : i3;
-                    float acc = 0.0f;
-                    #pragma unroll
-                    for (int blk = 0; blk < 8; blk++) {
-                        const int c_blk = __shfl(c_self, blk * 4 + sub, 32);
-                        acc = __builtin_fmaf((float) c_blk, xd_sh[t][blk], acc);
-                    }
-                    if (lane < 4) {
-                        y_sh[t][s][r + lane] = acc * sr_lane;
-                    }
-                }
-            }
-        }
-    } else {
-        for (int ri = 0; ri < 128 / WPS; ri++) {
-            const int r = rb + ri;
-            const uint8_t * wr = w_row_base + (int64_t) r * hc_rank;
-            const float sr = (float) s_row[r0 + r];
-            float acc[BT] = {};
-            for (int blk0 = 0; blk0 < n_blks; blk0 += 8) {
-                const int blk = blk0 + (lane >> 2);
-                if (blk < n_blks) {
-                    const uint2 a = *(const uint2 *) (wr + (blk0 << 5) + (lane << 3));
-                    const int w0 = (int) (a.x ^ 0x80808080u), w1 = (int) (a.y ^ 0x80808080u);
-                    const int xi0 = (blk0 << 3) + 2 * lane;
-                    #pragma unroll
-                    for (int t = 0; t < BT; t++) {
-                        if (t < nb) {
-                            acc[t] += (float) sdot4_i8(w1, xq_sh[t][xi0 + 1],
-                                                       sdot4_i8(w0, xq_sh[t][xi0], 0)) * xd_sh[t][blk];
-                        }
-                    }
-                }
-            }
-            #pragma unroll
-            for (int t = 0; t < BT; t++) {
-                if (t < nb) {
-                    const float sv = fsum_wave(acc[t]);
-                    if (lane == 0) y_sh[t][s][r] = sv * sr;
-                }
-            }
-        }
-    }
-    __syncthreads();
-
-    for (int t = w_in_s; t < nb; t += WPS) {
-        float v0 = y_sh[t][s][4 * lane + 0];
-        float v1 = y_sh[t][s][4 * lane + 1];
-        float v2 = y_sh[t][s][4 * lane + 2];
-        float v3 = y_sh[t][s][4 * lane + 3];
-        wave_had128_signs(v0, v1, v2, v3, out_signs, r0, lane);
-        const float * nrow = normed + (int64_t) (b0 + t) * hc_dim + r0 + 4 * lane;
-        y_sh[t][s][4 * lane + 0] = sigmoid_f(v0) * nrow[0];
-        y_sh[t][s][4 * lane + 1] = sigmoid_f(v1) * nrow[1];
-        y_sh[t][s][4 * lane + 2] = sigmoid_f(v2) * nrow[2];
-        y_sh[t][s][4 * lane + 3] = sigmoid_f(v3) * nrow[3];
-    }
-    __syncthreads();
-
-    for (int t = 0; t < nb; t++) {
-        if (tid < 128) {
-            mixed[(int64_t) (b0 + t) * H + d0 + tid] =
-                0.25f * (y_sh[t][0][tid] + y_sh[t][1][tid] + y_sh[t][2][tid] + y_sh[t][3][tid]);
-        }
-    }
+    hc_up_combine_body<BT, WPS, FUSED_LORA>(u8_w, s_row, out_signs, xq, xd, xs, lora_in,
+                                            down_out_signs, up_in_signs, normed, mixed, H, hc_rank,
+                                            g, b0, nb, wid, tid, xq_sh, xd_sh, y_sh);
     // The next projection's rotated quant, one designated worker per token of the row: block g = t
     // waits until all `H / 128` blocks of the row have published their slice of `mixed`, then runs
     // the quant for token `b0 + t`. The launch is gated on the grid fitting resident, so the wait
@@ -8565,9 +8690,6 @@ void fk_p2p_recv_bf16(hipStream_t s, const float * own_in, float * hidden, const
 // warp and one token per warp keep enough waves resident to stream it, and PREFETCH weight
 // vectors hide the load latency. Measured 5.6 us against 12.4 us at the B=8 verify shape;
 // past 8 tokens the token-loop mapping below is faster (14.0 against 32.7 us at B=16).
-constexpr int SDOT4_ROWS = 2;
-constexpr int SDOT4_TOKENS = 4;
-constexpr int SDOT4_PREFETCH = 2;
 
 void fk_plain8_sdot4(hipStream_t s, const uint8_t * u8_w, const void * s_row,
                      const int8_t * xq, const float * xd, int xs,
@@ -8622,65 +8744,98 @@ void fk_hc_up_combine(hipStream_t s, const uint8_t * u8_w, const void * s_row, c
     }
 }
 
-// The HC mix front end as one launch when the whole grid can be resident (the tiles spin on the
-// producer, so a partially resident grid would deadlock), and as the two launches otherwise.
-void fk_hc_norm_quant_inject_down(hipStream_t s, float * x, const uint16_t * hc_norm_w,
-                                  const uint16_t * w_inject, const uint32_t * sign_in,
-                                  float * normed, float * inj_out, int8_t * xq, float * xd, float * xtot, int xs,
-                                  const float * own_out, const uint64_t * my_scratch, const uint64_t * my_flags,
-                                  uint32_t * recv_seq, int my_rank, int tp, int B, int spin_limit, int * err,
-                                  const uint8_t * u8_w, const void * s_row, float * y, int M, int K, int y_stride,
-                                  uint32_t * ready, uint32_t * produced, uint32_t * consumed,
-                                  const uint32_t * out_signs, int do_had_out128, float * push_own,
-                                  uint32_t * push_seq, uint32_t * arrival_cnt, uint32_t * local_row_hash,
-                                  uint64_t * peer0_scratch, uint64_t * peer0_flags,
-                                  uint64_t * peer1_scratch, uint64_t * peer1_flags, int do_push) {
-    if (tp >= 2 && B >= 1 && B <= 8 && M % HC_DOWN_ROWS_PER_BLOCK == 0
-        && K % (16 * 32 * SDOT4_PREFETCH) == 0) {
-        const dim3 grid((uint32_t) (HC_DOWN_PRODUCERS + M / HC_DOWN_ROWS_PER_BLOCK),
-                        (uint32_t) ((B + HC_DOWN_TOKENS_PER_BLOCK - 1) / HC_DOWN_TOKENS_PER_BLOCK));
-        constexpr size_t SMEM = 8192 * sizeof(float);
-        static int capacity[2] = { -1, -1 };
-        int *const slot = &capacity[tp == 2 ? 0 : 1];
-        if (*slot < 0) {
-            int per_sm = 0, nsm = 0, dev = 0;
-            hipGetDevice(&dev);
-            hipDeviceGetAttribute(&nsm, hipDeviceAttributeMultiprocessorCount, dev);
-            const hipError_t occ = (tp == 2)
-                                       ? hipOccupancyMaxActiveBlocksPerMultiprocessor(
-                                             &per_sm, k_fitq_hc_norm_quant_inject_down<2, SDOT4_ROWS, SDOT4_PREFETCH>,
-                                             1024, SMEM)
-                                       : hipOccupancyMaxActiveBlocksPerMultiprocessor(
-                                             &per_sm, k_fitq_hc_norm_quant_inject_down<3, SDOT4_ROWS, SDOT4_PREFETCH>,
-                                             1024, SMEM);
-            *slot = (occ == hipSuccess) ? per_sm * nsm : 0;
-        }
-        if ((int) (grid.x * grid.y) <= *slot) {
-            if (tp == 2) {
-                hipLaunchKernelGGL((k_fitq_hc_norm_quant_inject_down<2, SDOT4_ROWS, SDOT4_PREFETCH>), grid,
-                                   dim3(1024), SMEM, s, x, hc_norm_w, w_inject, sign_in, normed, inj_out, xq, xd,
-                                   xtot, xs, own_out, my_scratch, my_flags, recv_seq, my_rank, spin_limit, err,
-                                   u8_w, (const _Float16 *) s_row, y, M, K, B, y_stride, ready, produced, consumed,
-                                   out_signs, do_had_out128, push_own, push_seq, arrival_cnt, local_row_hash,
-                                   peer0_scratch, peer0_flags, peer1_scratch, peer1_flags, do_push);
-            } else {
-                hipLaunchKernelGGL((k_fitq_hc_norm_quant_inject_down<3, SDOT4_ROWS, SDOT4_PREFETCH>), grid,
-                                   dim3(1024), SMEM, s, x, hc_norm_w, w_inject, sign_in, normed, inj_out, xq, xd,
-                                   xtot, xs, own_out, my_scratch, my_flags, recv_seq, my_rank, spin_limit, err,
-                                   u8_w, (const _Float16 *) s_row, y, M, K, B, y_stride, ready, produced, consumed,
-                                   out_signs, do_had_out128, push_own, push_seq, arrival_cnt, local_row_hash,
-                                   peer0_scratch, peer0_flags, peer1_scratch, peer1_flags, do_push);
-            }
-            return;
-        }
+// The whole HC side as one launch when the grid fits resident (every consumer tile spins on a
+// producer, so a partially resident grid would deadlock). Returns 1 when the next projection's
+// rotated quant rode the up tiles' epilogue, 0 when it launched without one, and -1 when the
+// shape or the occupancy gate says to keep the separate launches.
+int fk_hc_du_combine(hipStream_t s, float * x, const uint16_t * hc_norm_w,
+                     const uint16_t * w_inject, const uint32_t * sign_in,
+                     float * normed, float * inj_out, int8_t * xq, float * xd, int xs,
+                     const float * own_out, const uint64_t * my_scratch, const uint64_t * my_flags,
+                     uint32_t * recv_seq, int my_rank, int tp, int B, int spin_limit, int * err,
+                     const uint8_t * w_dn_u8, const void * w_dn_srow, float * hc_lora,
+                     int hc_rank, int K,
+                     uint32_t * ready, uint32_t * produced, uint32_t * consumed,
+                     uint32_t * lora_done, uint32_t * lora_ack,
+                     const uint8_t * w_up_u8, const void * w_up_srow,
+                     const uint32_t * up_sout, const uint32_t * down_sout,
+                     const uint32_t * up_sin,
+                     const uint32_t * push_signs, int do_had_out128, float * push_own,
+                     uint32_t * push_seq, uint32_t * arrival_cnt, uint32_t * local_row_hash,
+                     uint64_t * peer0_scratch, uint64_t * peer0_flags,
+                     uint64_t * peer1_scratch, uint64_t * peer1_flags, int do_push,
+                     float * mixed, int H,
+                     const uint32_t * q_sign, int8_t * q_xq, float * q_xd, float * q_xtot,
+                     int q_xs, uint32_t * q_done) {
+    if (tp < 2 || B < 1 || B > 8 || H != 2048 || hc_rank != 256
+        || K % (16 * 32 * SDOT4_PREFETCH) != 0) {
+        return -1;
     }
-    if (do_push) {
-        fk_p2p_push_bf16(s, push_own, out_signs, do_had_out128, push_seq, arrival_cnt, local_row_hash,
-                         peer0_scratch, peer0_flags, peer1_scratch, peer1_flags, 2048, B, my_rank, tp);
+    const int blocks = B + ((B + 1) >> 1) * HC_DU_DOWN_TILES + HC_DU_UP_TILES;
+    const bool fuse_q = q_xq != nullptr && B >= 2;
+    const int key = (tp == 2 ? 0 : 3) + (B == 1 ? 0 : (fuse_q ? 1 : 2));
+    constexpr size_t SMEM = 8192 * sizeof(float);
+    static int capacity[6][8];
+    static bool cap_known[6][8];
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 8) dev = 0;
+    if (!cap_known[key][dev]) {
+        int per_sm = 0, nsm = 0;
+        hipDeviceGetAttribute(&nsm, hipDeviceAttributeMultiprocessorCount, dev);
+        hipError_t occ;
+        switch (key) {
+        case 0:
+            occ = hipOccupancyMaxActiveBlocksPerMultiprocessor(
+                &per_sm, k_fitq_hc_du_combine<2, 1, 1, 8, false>, 1024, SMEM);
+            break;
+        case 1:
+            occ = hipOccupancyMaxActiveBlocksPerMultiprocessor(
+                &per_sm, k_fitq_hc_du_combine<2, 2, 4, 4, true>, 1024, SMEM);
+            break;
+        case 2:
+            occ = hipOccupancyMaxActiveBlocksPerMultiprocessor(
+                &per_sm, k_fitq_hc_du_combine<2, 2, 4, 4, false>, 1024, SMEM);
+            break;
+        case 3:
+            occ = hipOccupancyMaxActiveBlocksPerMultiprocessor(
+                &per_sm, k_fitq_hc_du_combine<3, 1, 1, 8, false>, 1024, SMEM);
+            break;
+        case 4:
+            occ = hipOccupancyMaxActiveBlocksPerMultiprocessor(
+                &per_sm, k_fitq_hc_du_combine<3, 2, 4, 4, true>, 1024, SMEM);
+            break;
+        default:
+            occ = hipOccupancyMaxActiveBlocksPerMultiprocessor(
+                &per_sm, k_fitq_hc_du_combine<3, 2, 4, 4, false>, 1024, SMEM);
+            break;
+        }
+        capacity[key][dev] = (occ == hipSuccess) ? per_sm * nsm : 0;
+        cap_known[key][dev] = true;
     }
-    fk_hc_norm_quant_inject_p2p_bf16(s, x, hc_norm_w, w_inject, sign_in, normed, inj_out, xq, xd, xtot, xs,
-                                     own_out, my_scratch, my_flags, recv_seq, my_rank, tp, B, spin_limit, err);
-    fk_plain8_sdot4(s, u8_w, s_row, xq, xd, xs, y, M, K, B, y_stride);
+    if (blocks > capacity[key][dev]) return -1;
+#define HC_DU_LAUNCH(KERNEL)                                                                              \
+    hipLaunchKernelGGL((KERNEL), dim3((uint32_t) blocks), dim3(1024), SMEM, s, x, hc_norm_w, w_inject,    \
+                       sign_in, normed, inj_out, xq, xd, xs, own_out, my_scratch, my_flags, recv_seq, \
+                       my_rank, spin_limit, err, push_signs, do_had_out128, push_own, push_seq,       \
+                       arrival_cnt, local_row_hash, peer0_scratch, peer0_flags, peer1_scratch,        \
+                       peer1_flags, do_push, w_dn_u8, (const _Float16 *) w_dn_srow, hc_lora,          \
+                       hc_rank, K, ready, produced, consumed, lora_done, lora_ack, w_up_u8,           \
+                       (const _Float16 *) w_up_srow, up_sout, down_sout, up_sin, mixed, H, q_sign,    \
+                       q_xq, q_xd, q_xtot, q_xs, q_done, B)
+    if (B == 1) {
+        if (tp == 2) HC_DU_LAUNCH((k_fitq_hc_du_combine<2, 1, 1, 8, false>));
+        else HC_DU_LAUNCH((k_fitq_hc_du_combine<3, 1, 1, 8, false>));
+        return 0;
+    }
+    if (fuse_q) {
+        if (tp == 2) HC_DU_LAUNCH((k_fitq_hc_du_combine<2, 2, 4, 4, true>));
+        else HC_DU_LAUNCH((k_fitq_hc_du_combine<3, 2, 4, 4, true>));
+        return 1;
+    }
+    if (tp == 2) HC_DU_LAUNCH((k_fitq_hc_du_combine<2, 2, 4, 4, false>));
+    else HC_DU_LAUNCH((k_fitq_hc_du_combine<3, 2, 4, 4, false>));
+    return 0;
+#undef HC_DU_LAUNCH
 }
 // Returns 1 when the next projection's rotated quant rode this launch's epilogue, 0 when the
 // caller still has to launch it. The epilogue's worker blocks wait on the peers of their own row,
