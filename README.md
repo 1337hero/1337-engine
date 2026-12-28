@@ -74,30 +74,6 @@ curl http://127.0.0.1:8996/v1/chat/completions -d '{
 
 Bench protocol numbers above, measured 2026-12-20 at `3ecb8c6` on GPUs 1+2.
 
-### Concurrent Serving
-
-served over HTTP on `:8996`, greedy, 64 output tokens, cold ~30-token prompts, `TP=2`, `--ctx 65536`; 27B at `8ddb129`, 35B no-draft at `b50afe0`, 35B with DFlash2 at `46060d2`)
-
-| concurrency | 27B `--slots 8` | 35B `--slots 8` (no draft) | 35B `--slots 8` (`--draft-n 7`) | 35B `--slots 1` (no draft / draft) |
-|---|---|---|---|---|
-| 1 | 38.8 tok/s | 112.6 | 126.1 | 112.7 / 146.1 |
-| 2 | 73.3 | 225.9 | 201.9 | 122.7 / 170.3 |
-| 4 | 122.9 | 347.1 | 286.2 | 124.4 / 199.2 |
-| 8 | 185.0 | 495.1 | 381.6 | 124.8 / 208.1 |
-
-- 35B `--slots 8` step breakdown with DFlash2: draft **4.7 ms/step**, 64-row verify **28-34 ms/step**, acceptance **1.1-1.9 of 7** (~2.3 tok/update) on these generic prompts; at the `3.9 tok/update` the same-protocol gate sees, the 64-row update would land around 800 tok/s.
-- Re-measured the 35B `--slots 8` rows on 2026-12-21 at `e1d27b8` with the same probe (c=1 and c=8, greedy, 64 tok): **131.7** no draft / **244.6** draft at c=1, **692.7** / **592.3** at c=8.
-Those are 1.2-2x the table's cells, so the table and this re-measure are not the same protocol.
-The table's absolute values have not been reproduced and want a single-protocol re-run across every cell before being compared to anything.
-- 64k long context (27B, `--ctx 65536`, `--slots 8`): a 63.1k-token prompt completes (TTFT 83.5 s, ~760 tok/s prefill at depth); two 30.8k prompts run concurrently.
-Two 38.6k prompts (77k > pool) get one 200 and one `503 engine is at capacity`; a 67.5k prompt gets `400 prompt is too long`.
-Engine-level: two 32.7k slots fill 65,416 of 65,536 pool tokens and decode batched with identical tokens.
-
-### Comparison vs Saber engine
-
-Served same-protocol comparison vs Saber (BetterBench `--quick`, temp 0.7, thinking off, TP=2, same checkpoint/drafter), measured 2026-12-17 before the launch-fusion session: decode **295 vs 440 tok/s** (update p50 14.6 vs 9.6 ms, tok/update parity), prefill **3.8k vs 15.6k tok/s** at 8k depth.
-Numbers only mean something with their protocol attached, see `ROADMAP.md` for full tables and caveats.
-
 ## HTTP Endpoints
 
 - `GET /health`, `GET /v1/models`, `GET /props`, `GET /slots`
@@ -106,30 +82,6 @@ Numbers only mean something with their protocol attached, see `ROADMAP.md` for f
 - `POST /v1/messages`, `POST /v1/messages/count_tokens` (Anthropic Messages API)
 - `POST /v1/completions`, `POST /completion`, `POST /tokenize`, `POST /detokenize`, `POST /apply-template`
 
-Serving is multi-slot: `--slots N` (1..8) admits up to N concurrent sequences on one engine.
-`--ctx` is both the per-request context limit and the total KV token budget shared by every slot (16-token pages, per-slot page tables; `--slots N` reserves N spare pages for per-slot page rounding).
-A single sequence can still use the full `--ctx`; the pool costs ~2 GiB/card on 27B and ~0.7 GiB/card on 35B at `--ctx 65536` (the 35B QSA indexer cache adds ~40 MB per slot per card), independent of slot count.
-
-- Each admission reserves the request's whole prompt up front.
-Idle slots' cached prefixes are evicted to make room.
-A request that cannot fit beside the active ones returns `503 engine is at capacity` (retryable).
-A prompt longer than `--ctx - 1` returns `400`.
-- With `--slots 2..8`, `finish` snapshots the finished sequence into a 4-entry LRU pool (35B, TP=2, `--ctx 65536`: `4 x 123.7 MiB = 494.9 MiB` across both cards).
-A snapshot copies the slot's flat recurrent state device-to-device (GDN conv ring and state, QSA indexer tail and committed key groups, PLE conv ring, drafter context rings) and **pins** its KV pages instead of copying them.
-The partial tail page is stored separately so a branch gets a page of its own to write into.
-A later request whose prompt extends a snapshotted prefix restores it instead of re-prefilling with token 0 (a 2066-token follow-up turn reused 2039 cached tokens).
-Restore is bit-identical to the un-restored run for tokens, row logits, `idx_kc` and drafter output.
-Snapshots give up their pages before a live slot's cached state does, and only when that actually returns room.
-Limits: a slot restored from a snapshot is charged its whole prefix against `--ctx`, so several branches off one snapshot over-count those shared pages; `--slots 1` keeps no snapshots.
-- Decode batches one row per active slot.
-Speculative decode is on by default when a drafter is loaded (`--draft-n 7`); each update is a batched up-to-64-row verify followed by one batched draft pass across slots.
-`--no-draft` disables it.
-`--slots > 1` with a drafter keeps drafting enabled; verify rows are capped at `MAX_VERIFY_ROWS = 64` (8 slots x 8).
-- Speculative drafting requires a drafter anchored to the served target (the local DFlash2 drafter is anchored to Qwen4-35B-A3B).
-Serve Qwen3.8-27B with `--no-draft`; the sibling auto-drafter lookup would otherwise pick the 35B drafter and fail the anchor check.
-`--slots > 1` is supported for the dense 27B and the MoE+QSA 35B; the Flash-Next path (host-mapped PLE) shares the same code but has no local checkpoint.
-- Long-context behaviour: prefills of multiple long prompts serialize (one prefill chunk runs per step, alternating with decode of the other slots).
-The pool is a shared `--ctx` budget rather than a per-slot one.
 
 ## CLI reference
 
@@ -190,30 +142,9 @@ cargo test --release --bin 1337-engine qwen4_qsa -- --ignored --nocapture
 cargo test --release --bin 1337-engine qwen38_27b -- --ignored --nocapture
 ```
 
-### Fixture environment variables
-
-The GPU and oracle tests below do not hardcode machine paths; they read fixture directories
-from the environment. Tests that skip cleanly when a fixture is unset leave a `skipping:` line
-in the log; ignored tests that need a fixture fail with a message naming the variable.
-
-| Variable | Points at |
-|---|---|
-| `QWEN4_MODEL_DIR` | `Qwen4-35B-A3B-FITQ` directory |
-| `DFLASH_DIR` | `Qwen4-35B-A3B-DFlash2-FITQ-t6` drafter directory |
-| `QWEN38_MODEL_DIR` | `Qwen3.8-27B-FITQ` directory |
-| `QWEN38_HF_DIR` | HF Signal-3.8-27B directory |
-| `FITQ_VECTORS_DIR` | FITQ conformance vectors directory |
-| `QSA_ORACLE_DIR` | oracle dump directory (default `/tmp/qsa_oracle`) |
-| `QWEN38_TOK_GOLDEN` | Qwen3.8 tokenizer/chat golden file (default `/tmp/qwen38_tok_golden.json`) |
-| `QWEN4_TOK_GOLDEN` | Qwen4 tokenizer/chat golden file (default `/tmp/qwen4_tok_golden.json`) |
-
-The CPU reference oracle (`src/oracle/`) runs on any supported `QwenGeom` via `1337-engine qsa-oracle <model-dir> full 6000` (flags: `parity [N]`, `--out DIR`, `--perturb R`). It is an fp32 reference sharing only the FITQ decoder with the GPU engine.
-
 
 ---
 
 ## License
 
 1337 Engine is licensed under the [**Apache License 2.0**](LICENSE) (Copyright 2026 1337 Hero, LLC). If you redistribute it or a fork, keep [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE) intact.
-
-Exceptions: downloaded model weights retain their respective upstream licenses.
