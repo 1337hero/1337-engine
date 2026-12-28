@@ -21,6 +21,7 @@ __pycache__/
 *.safetensors
 
 # research notes, not product
+ROADMAP.md
 PROMPT.md
 PLAN.md
 ledger.jsonl

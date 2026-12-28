@@ -4,7 +4,6 @@
 
 use std::io::Write;
 use std::net::TcpStream;
-use std::sync::mpsc::Receiver;
 
 use serde_json::{Map, Value, json};
 
@@ -13,9 +12,12 @@ use crate::sampler::SampleParams;
 use crate::sched::{Done, Error, Event};
 use crate::tokenizer::Tokenizer;
 
-use super::internal::{GenRequest, Thinking, extract_sampling, merge_kwargs, openai_error_body};
+use super::internal::{
+	GenRequest, Prompt, Thinking, merge_kwargs, openai_error_body, parse_sampling, parse_stop,
+	reject_unsupported, tools_allowed,
+};
 use super::openai_chat::ThinkSplit;
-use super::toolcall::{ToolCall, ToolCallParser};
+use super::toolcall::{ToolCall, ToolCallParser, ToolSchemas};
 
 /// Parse a responses request into a GenRequest.
 pub fn parse_request(
@@ -35,29 +37,26 @@ pub fn parse_request(
 		});
 	}
 
+	reject_unsupported(req)?;
+
 	let messages = convert_input_to_messages(req)?;
-	let tools = convert_tools(req.get("tools"));
+	let tools = if tools_allowed(req)? { convert_tools(req.get("tools")) } else { None };
 
 	let kwargs = merge_kwargs(default_kwargs, req.get("chat_template_kwargs"));
 
-	let prompt_text = template.render(&messages, tools.as_ref(), &kwargs)?;
-	let prompt_ids = Some(template.encode(tok, &messages, tools.as_ref(), &kwargs)?);
+	let prompt = Prompt::Ids(template.encode(tok, &messages, tools.as_ref(), &kwargs)?);
 	let thinking = template.thinking_enabled(&kwargs);
 
-	let sampling = extract_sampling(req, defaults);
+	let sampling = parse_sampling(req, defaults)?;
 
-	let stop = match req.get("stop_sequences") {
-		Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
-		_ => Vec::new(),
-	};
+	let stop = parse_stop(req, "stop_sequences")?;
 
 	let max_tokens =
 		req.get("max_output_tokens").and_then(Value::as_u64).map_or(usize::MAX, |v| v as usize);
 	let stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
 	Ok(GenRequest {
-		prompt_text,
-		prompt_ids,
+		prompt,
 		max_tokens,
 		sampling,
 		stop,
@@ -66,7 +65,7 @@ pub fn parse_request(
 		stream_include_usage: false,
 		echo: false,
 		return_tokens: false,
-		has_tools: tools.is_some(),
+		tools: ToolSchemas::new(tools.as_ref()),
 		logprobs: None,
 	})
 }
@@ -248,14 +247,14 @@ fn error_event_data(err: &Error) -> Value {
 
 /// Handle non-streaming response.
 pub fn handle_sync(
-	rx: Receiver<Event>, model: &str, thinking_enabled: bool, _has_tools: bool,
+	events: impl IntoIterator<Item = Event>, model: &str, thinking_enabled: bool, tools: ToolSchemas,
 ) -> Result<Value, Error> {
 	let id = gen_id();
 	let mut split = ThinkSplit::new(thinking_enabled);
-	let mut tool_parser = ToolCallParser::new();
+	let mut tool_parser = ToolCallParser::new(tools);
 	let (mut reasoning, mut content, mut calls) = (String::new(), String::new(), Vec::new());
 	let mut done_info = None;
-	for ev in rx {
+	for ev in events {
 		match ev {
 			Event::Text(t) => {
 				let (r, c) = split.push(&t, false);
@@ -284,7 +283,8 @@ pub fn handle_sync(
 /// tool calls are announced as whole items once known.
 #[allow(unused_assignments)] // the macro's last expansion sets a flag nothing reads afterwards
 pub fn handle_stream(
-	mut conn: TcpStream, rx: Receiver<Event>, model: &str, thinking_enabled: bool, _has_tools: bool,
+	mut conn: TcpStream, events: impl IntoIterator<Item = Event>, model: &str, thinking_enabled: bool,
+	tools: ToolSchemas,
 ) -> std::io::Result<()> {
 	let id = gen_id();
 	write!(
@@ -306,7 +306,7 @@ pub fn handle_stream(
 	send(&mut conn, "response.in_progress", json!({"response": skeleton}))?;
 
 	let mut split = ThinkSplit::new(thinking_enabled);
-	let mut tool_parser = ToolCallParser::new();
+	let mut tool_parser = ToolCallParser::new(tools);
 	let (mut reasoning, mut content, mut calls) =
 		(String::new(), String::new(), Vec::<ToolCall>::new());
 	// Output index of the message item once its first text has been sent.
@@ -349,7 +349,7 @@ pub fn handle_stream(
         };
     }
 
-	for ev in rx {
+	for ev in events {
 		match ev {
 			Event::Text(t) => {
 				let (r, c) = split.push(&t, false);

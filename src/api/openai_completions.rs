@@ -4,7 +4,6 @@
 
 use std::io::Write;
 use std::net::TcpStream;
-use std::sync::mpsc::Receiver;
 
 use serde_json::{Value, json};
 
@@ -13,9 +12,10 @@ use crate::sched::{Done, Error, Event};
 use crate::tokenizer::Tokenizer;
 
 use super::internal::{
-	GenRequest, Thinking, extract_sampling, extract_stop, finite_logprob, openai_error_body,
-	parse_top_logprobs,
+	GenRequest, Prompt, Thinking, finite_logprob, openai_error_body, parse_sampling, parse_stop,
+	parse_top_logprobs, reject_unsupported,
 };
+use super::toolcall::ToolSchemas;
 use crate::sampler::TokenLogprob;
 
 /// Parse a completions request into a GenRequest.
@@ -31,8 +31,10 @@ pub fn parse_request(
 		});
 	}
 
-	let (prompt_text, prompt_ids) = match req.get("prompt") {
-		Some(Value::String(s)) => (s.clone(), None),
+	reject_unsupported(req)?;
+
+	let prompt = match req.get("prompt") {
+		Some(Value::String(s)) => Prompt::Text(s.clone()),
 		Some(Value::Array(arr)) => {
 			let all_numbers = arr.iter().all(Value::is_number);
 			if all_numbers {
@@ -40,7 +42,7 @@ pub fn parse_request(
 					.iter()
 					.map(|value| super::internal::parse_token_id(value, tok))
 					.collect::<Result<Vec<_>, _>>()?;
-				(String::new(), Some(ids))
+				Prompt::Ids(ids)
 			} else {
 				let text = arr
 					.iter()
@@ -52,7 +54,7 @@ pub fn parse_request(
 					})
 					.collect::<Result<Vec<_>, _>>()?
 					.join("");
-				(text, None)
+				Prompt::Text(text)
 			}
 		}
 		_ => {
@@ -63,16 +65,15 @@ pub fn parse_request(
 		}
 	};
 
-	let sampling = extract_sampling(req, defaults);
-	let stop = extract_stop(req);
+	let sampling = parse_sampling(req, defaults)?;
+	let stop = parse_stop(req, "stop")?;
 	let max_tokens = req.get("max_tokens").and_then(Value::as_u64).map_or(16, |v| v as usize); // Default 16 for completions
 	let stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
 	let echo = req.get("echo").and_then(Value::as_bool).unwrap_or(false);
 	let logprobs = parse_top_logprobs(req, "logprobs")?;
 
 	Ok(GenRequest {
-		prompt_text,
-		prompt_ids,
+		prompt,
 		max_tokens,
 		sampling,
 		stop,
@@ -81,7 +82,7 @@ pub fn parse_request(
 		stream_include_usage: false,
 		echo,
 		return_tokens: false,
-		has_tools: false,
+		tools: ToolSchemas::default(),
 		logprobs,
 	})
 }
@@ -136,7 +137,7 @@ impl LegacyLogprobs<'_> {
 /// Handle non-streaming completion. `logprobs` holds the tokenizer when the request asked for
 /// log-probabilities.
 pub fn handle_sync(
-	rx: Receiver<Event>,
+	events: impl IntoIterator<Item = Event>,
 	model: &str,
 	echo_prefix: &str, // The prompt text to echo if echo=true
 	logprobs: Option<&Tokenizer>,
@@ -151,7 +152,7 @@ pub fn handle_sync(
 	let mut scored = Vec::new();
 	let mut done_info = None;
 
-	for ev in rx {
+	for ev in events {
 		match ev {
 			Event::Text(t) => text.push_str(&t),
 			Event::Logprobs(l) => scored.extend(l),
@@ -185,7 +186,7 @@ pub fn handle_sync(
 /// Handle streaming completion. With `logprobs` (see `handle_sync`), each chunk carries the
 /// tokens scored since the previous chunk.
 pub fn handle_stream(
-	mut conn: TcpStream, rx: Receiver<Event>, model: &str, echo_prefix: &str,
+	mut conn: TcpStream, events: impl IntoIterator<Item = Event>, model: &str, echo_prefix: &str,
 	logprobs: Option<&Tokenizer>,
 ) -> std::io::Result<()> {
 	let (id, created) = gen_ids();
@@ -220,7 +221,7 @@ pub fn handle_stream(
 		send(&mut conn, &chunk(echo_prefix, Value::Null, &mut Vec::new()))?;
 	}
 
-	for ev in rx {
+	for ev in events {
 		match ev {
 			Event::Text(t) => {
 				send(&mut conn, &chunk(&t, Value::Null, &mut scored))?;

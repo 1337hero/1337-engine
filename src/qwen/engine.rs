@@ -467,6 +467,10 @@ pub(super) struct RankState {
 	pub(super) hc_down_ready: DevBuf<u32>,
 	pub(super) hc_down_produced: DevBuf<u32>,
 	pub(super) hc_down_consumed: DevBuf<u32>,
+	/// `hc_lora_done` counts the `w_down` tiles of a token that have landed, `hc_lora_ack` the
+	/// `w_up` tiles that read them; the last ack clears both.
+	pub(super) hc_lora_done: DevBuf<u32>,
+	pub(super) hc_lora_ack: DevBuf<u32>,
 	/// Per-token arrival counters of the rotated quants that ride a producer's epilogue (the HC
 	/// up-combine and the GDN norm/gate launches), strided by 32 `u32` and cleared by the worker
 	/// of each token.
@@ -806,6 +810,8 @@ impl QwenEngine {
 					if has_hc && tp > 1 { MAX_BATCH * HC_DOWN_MAX_TILES } else { 0 },
 					s,
 				),
+				hc_lora_done: DevBuf::zeroed(if has_hc && tp > 1 { MAX_BATCH } else { 0 }, s),
+				hc_lora_ack: DevBuf::zeroed(if has_hc && tp > 1 { MAX_BATCH } else { 0 }, s),
 				quant_done: DevBuf::zeroed(if has_hc { VERIFY_MAX_BATCH * 32 } else { 0 }, s),
 				mixed: DevBuf::new(MAX_BATCH * hidden),
 				ple_emb: DevBuf::new(MAX_BATCH * ple_embed),
@@ -1049,6 +1055,8 @@ impl QwenEngine {
 			r.hc_down_ready.zero(r.s);
 			r.hc_down_produced.zero(r.s);
 			r.hc_down_consumed.zero(r.s);
+			r.hc_lora_done.zero(r.s);
+			r.hc_lora_ack.zero(r.s);
 			r.quant_done.zero(r.s);
 			r.moe_pair_gu_done.zero(r.s);
 			r.moe_grp_sw_done.zero(r.s);
@@ -1438,6 +1446,8 @@ impl QwenEngine {
 			r.hc_down_ready.zero(r.s);
 			r.hc_down_produced.zero(r.s);
 			r.hc_down_consumed.zero(r.s);
+			r.hc_lora_done.zero(r.s);
+			r.hc_lora_ack.zero(r.s);
 			r.quant_done.zero(r.s);
 			r.moe_pair_gu_done.zero(r.s);
 			r.moe_grp_sw_done.zero(r.s);
@@ -1970,6 +1980,13 @@ impl QwenEngine {
 		}
 	}
 
+	/// Diagnostic switch: `LEET_HC_DU=0` keeps the separate HC launches so the fused side can be
+	/// A/B'd against the path it replaces in the same binary.
+	fn hc_du_enabled() -> bool {
+		static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+		*ON.get_or_init(|| std::env::var("LEET_HC_DU").map_or(true, |v| v != "0"))
+	}
+
 	pub(super) fn run_hc_mix(
 		r: &RankState, hc: &HcWeights, b: usize, geom: &QwenGeom, p2p_recv: Option<(usize, usize)>,
 		next_quant: Option<NextQuant>, push: Option<PushSide>,
@@ -1985,16 +2002,115 @@ impl QwenEngine {
 			let up_sout = hc.w_up.out_signs.as_ref().map_or(std::ptr::null(), |b| b.ptr());
 			let hc_p2p_shape = h == 2048 && hc.w_down.rot_in == 8192;
 			let fused_down = p2p_recv.is_some() && hc_p2p_shape && b < 64;
+			let can_fuse_lora =
+				b <= 16 && hc_rank == 256 && hc.w_down.rot_out == 128 && hc.w_up.rot_in == 256;
+			let next_q = match &next_quant {
+				Some(nq) => (
+					nq.sign_in,
+					r.xq.ptr(),
+					r.xd.ptr(),
+					if nq.with_xtot { r.xtot.ptr() } else { std::ptr::null_mut() },
+					nq.xs,
+				),
+				None => (std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0),
+			};
+			if let Some((rank_idx, tp)) = p2p_recv
+				&& hc_p2p_shape
+				&& fused_down
+				&& can_fuse_lora
+				&& b <= 8
+				&& Self::hc_du_enabled()
+			{
+				let (p_sout, p_had, p_on) = match &push {
+					Some(ps) => (ps.out_signs, i32::from(ps.do_had_out128), 1),
+					None => (std::ptr::null(), 0, 0),
+				};
+				let (q_sign, q_xq, q_xd, q_xtot, q_xs) = next_q;
+				let ret = hip::fk_hc_du_combine(
+					r.s,
+					r.h4.ptr(),
+					hc.hc_norm.ptr(),
+					hc.w_inject.ptr(),
+					down_sin,
+					r.hc_normed.ptr(),
+					r.hc_inj.ptr(),
+					r.xq.ptr(),
+					r.xd.ptr(),
+					xs,
+					r.own_out.ptr(),
+					r.p2p.bf16_scratch.ptr(),
+					r.p2p.bf16_flags.ptr(),
+					r.p2p.bf16_recv_seq.ptr(),
+					rank_idx as i32,
+					tp as i32,
+					b as i32,
+					hip::P2P_DEFAULT_SPIN,
+					r.err.ptr(),
+					hc.w_down.u8_w.ptr(),
+					hc.w_down.s_row.ptr(),
+					r.hc_lora.ptr(),
+					hc_rank,
+					hc_dim,
+					r.hc_down_ready.ptr(),
+					r.hc_down_produced.ptr(),
+					r.hc_down_consumed.ptr(),
+					r.hc_lora_done.ptr(),
+					r.hc_lora_ack.ptr(),
+					hc.w_up.u8_w.ptr(),
+					hc.w_up.s_row.ptr(),
+					up_sout,
+					down_sout,
+					up_sin,
+					p_sout,
+					p_had,
+					r.own_out.ptr(),
+					r.p2p.bf16_push_seq.ptr(),
+					r.p2p.bf16_arrival.ptr(),
+					r.p2p.bf16_row_hash.ptr(),
+					r.p2p.peer_bf16_scratch[0],
+					r.p2p.peer_bf16_flags[0],
+					r.p2p.peer_bf16_scratch[1],
+					r.p2p.peer_bf16_flags[1],
+					p_on,
+					r.mixed.ptr(),
+					h,
+					q_sign,
+					q_xq,
+					q_xd,
+					q_xtot,
+					q_xs,
+					r.quant_done.ptr(),
+				);
+				if ret >= 0 {
+					return ret != 0;
+				}
+			}
 			if let Some((rank_idx, tp)) = p2p_recv
 				&& hc_p2p_shape
 			{
 				if fused_down {
-					debug_assert!(push.is_some() || true);
-					let (p_sout, p_had, p_on) = match &push {
-						Some(ps) => (ps.out_signs, i32::from(ps.do_had_out128), 1),
-						None => (std::ptr::null(), 0, 0),
-					};
-					hip::fk_hc_norm_quant_inject_down(
+					// The fused launch's fallback for the shapes it does not cover: the same push,
+					// norm/quant/inject and `w_down` launches it replaced.
+					if let Some(ps) = &push {
+						hip::fk_p2p_push_bf16(
+							r.s,
+							r.own_out.ptr(),
+							ps.out_signs,
+							i32::from(ps.do_had_out128),
+							r.p2p.bf16_push_seq.ptr(),
+							r.p2p.bf16_arrival.ptr(),
+							r.p2p.bf16_row_hash.ptr(),
+							r.p2p.peer_bf16_scratch[0],
+							r.p2p.peer_bf16_flags[0],
+							r.p2p.peer_bf16_scratch[1],
+							r.p2p.peer_bf16_flags[1],
+							h,
+							b as i32,
+							rank_idx as i32,
+							tp as i32,
+						);
+					}
+					hip::fk_hc_norm_quant_inject_p2p_bf16(
 						r.s,
 						r.h4.ptr(),
 						hc.hc_norm.ptr(),
@@ -2015,26 +2131,6 @@ impl QwenEngine {
 						b as i32,
 						hip::P2P_DEFAULT_SPIN,
 						r.err.ptr(),
-						hc.w_down.u8_w.ptr(),
-						hc.w_down.s_row.ptr(),
-						r.hc_lora.ptr(),
-						hc_rank,
-						hc_dim,
-						hc_rank,
-						r.hc_down_ready.ptr(),
-						r.hc_down_produced.ptr(),
-						r.hc_down_consumed.ptr(),
-						p_sout,
-						p_had,
-						r.own_out.ptr(),
-						r.p2p.bf16_push_seq.ptr(),
-						r.p2p.bf16_arrival.ptr(),
-						r.p2p.bf16_row_hash.ptr(),
-						r.p2p.peer_bf16_scratch[0],
-						r.p2p.peer_bf16_flags[0],
-						r.p2p.peer_bf16_scratch[1],
-						r.p2p.peer_bf16_flags[1],
-						p_on,
 					);
 				} else {
 					debug_assert!(push.is_none(), "deferred push needs the fused HC mix");
@@ -2095,7 +2191,7 @@ impl QwenEngine {
 					b as i32,
 					hc_rank,
 				);
-			} else if !fused_down {
+			} else {
 				hip::fk_plain8_sdot4(
 					r.s,
 					hc.w_down.u8_w.ptr(),
@@ -2110,26 +2206,9 @@ impl QwenEngine {
 					hc_rank,
 				);
 			}
-			let can_fuse_lora =
-				b <= 16 && hc_rank == 256 && hc.w_down.rot_out == 128 && hc.w_up.rot_in == 256;
 			let mut q_on = false;
 			if can_fuse_lora {
-				const NONE: (*const u32, *mut i8, *mut f32, *mut f32) =
-					(std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
-				let (q_sign, q_xq, q_xd, q_xtot, q_xs) = match &next_quant {
-					Some(nq) => (
-						nq.sign_in,
-						r.xq.ptr(),
-						r.xd.ptr(),
-						if nq.with_xtot { r.xtot.ptr() } else { std::ptr::null_mut() },
-						nq.xs,
-					),
-					None => {
-						let _ = NONE;
-						(NONE.0, NONE.1, NONE.2, NONE.3, 0)
-					}
-				};
-				let _ = xs;
+				let (q_sign, q_xq, q_xd, q_xtot, q_xs) = next_q;
 				q_on = hip::fk_hc_lora_up_combine(
 					r.s,
 					hc.w_up.u8_w.ptr(),

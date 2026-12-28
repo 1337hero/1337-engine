@@ -108,20 +108,25 @@ unsafe extern "C" {
 		own_out: *const f32, my_scratch: *const u64, my_flags: *const u64, recv_seq: *mut u32,
 		my_rank: i32, tp: i32, b: i32, spin_limit: i32, err: *mut i32,
 	);
-	/// One launch for the HC norm/quant/inject and the `w_down` GEMV when the whole grid fits
-	/// resident, otherwise the same two launches the separate entry points make.
+	/// A whole HC side in one launch when the grid fits resident: the norm/quant/inject producer
+	/// per token, the `w_down` GEMV, the lora act+quant, the `w_up` GEMV with the 4-stream combine,
+	/// and the next projection's rotated quant when the shape allows it. Returns 1 when that quant
+	/// ran here, 0 when it launched without one, and -1 when the caller must keep the separate
+	/// launches.
 	#[allow(clippy::too_many_arguments)]
-	pub fn fk_hc_norm_quant_inject_down(
+	pub fn fk_hc_du_combine(
 		s: Stream, x: *mut f32, hc_norm_w: *const u16, w_inject: *const u16, sign_in: *const u32,
-		normed: *mut f32, inj_out: *mut f32, xq: *mut i8, xd: *mut f32, xtot: *mut f32, xs: i32,
-		own_out: *const f32, my_scratch: *const u64, my_flags: *const u64, recv_seq: *mut u32,
-		my_rank: i32, tp: i32, b: i32, spin_limit: i32, err: *mut i32, u8_w: *const u8,
-		s_row: *const u16, y: *mut f32, m: i32, k: i32, y_stride: i32, ready: *mut u32,
-		produced: *mut u32, consumed: *mut u32, out_signs: *const u32, do_had_out128: i32,
-		push_own: *mut f32, push_seq: *mut u32, arrival_cnt: *mut u32, local_row_hash: *mut u32,
-		peer0_scratch: *mut u64, peer0_flags: *mut u64, peer1_scratch: *mut u64, peer1_flags: *mut u64,
-		do_push: i32,
-	);
+		normed: *mut f32, inj_out: *mut f32, xq: *mut i8, xd: *mut f32, xs: i32, own_out: *const f32,
+		my_scratch: *const u64, my_flags: *const u64, recv_seq: *mut u32, my_rank: i32, tp: i32, b: i32,
+		spin_limit: i32, err: *mut i32, w_dn_u8: *const u8, w_dn_srow: *const u16, hc_lora: *mut f32,
+		hc_rank: i32, k: i32, ready: *mut u32, produced: *mut u32, consumed: *mut u32,
+		lora_done: *mut u32, lora_ack: *mut u32, w_up_u8: *const u8, w_up_srow: *const u16,
+		up_sout: *const u32, down_sout: *const u32, up_sin: *const u32, push_signs: *const u32,
+		do_had_out128: i32, push_own: *mut f32, push_seq: *mut u32, arrival_cnt: *mut u32,
+		local_row_hash: *mut u32, peer0_scratch: *mut u64, peer0_flags: *mut u64,
+		peer1_scratch: *mut u64, peer1_flags: *mut u64, do_push: i32, mixed: *mut f32, h: i32,
+		q_sign: *const u32, q_xq: *mut i8, q_xd: *mut f32, q_xtot: *mut f32, q_xs: i32, q_done: *mut u32,
+	) -> i32;
 	#[allow(clippy::too_many_arguments)]
 	pub fn fk_p2p_push_bf16(
 		s: Stream, own_inout: *mut f32, out_signs: *const u32, do_had_out128: i32, push_seq: *mut u32,
