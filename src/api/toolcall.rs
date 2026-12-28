@@ -112,120 +112,121 @@ fn strip_edge_newlines(raw: &str) -> &str {
 	text.strip_suffix("\r\n").or_else(|| text.strip_suffix('\n')).unwrap_or(text)
 }
 
-/// Incrementally parses tool calls from streamed text.
+/// Tags around a run of calls. The model sometimes leaves out the outer `<tool_call>`.
+struct BlockTags {
+	open: &'static str,
+	close: &'static str,
+}
+
+const FUNCTION_OPEN: &str = "<function=";
+const FUNCTION_CLOSE: &str = "</function>";
+const PARAMETER_OPEN: &str = "<parameter=";
+const PARAMETER_CLOSE: &str = "</parameter>";
+
+const TOOL_CALL: BlockTags = BlockTags { open: "<tool_call>", close: "</tool_call>" };
+const BARE_FUNCTION: BlockTags = BlockTags { open: FUNCTION_OPEN, close: FUNCTION_CLOSE };
+
+/// Position and tags of the first block opened in `text`.
+fn first_block(text: &str) -> Option<(usize, BlockTags)> {
+	[TOOL_CALL, BARE_FUNCTION]
+		.into_iter()
+		.filter_map(|tags| Some((text.find(tags.open)?, tags)))
+		.min_by_key(|&(start, _)| start)
+}
+
+/// Length of the tail of `text` that could be the start of an opening tag.
+fn partial_open_len(text: &str) -> usize {
+	text
+		.rfind('<')
+		.map(|at| &text[at..])
+		.filter(|tail| [TOOL_CALL, BARE_FUNCTION].iter().any(|tags| tags.open.starts_with(tail)))
+		.map_or(0, str::len)
+}
+
+/// Split `<tag=NAME>rest` into its name and the rest.
+fn named_tag<'t>(text: &'t str, open: &str) -> Option<(&'t str, &'t str)> {
+	let (name, rest) = text.strip_prefix(open)?.split_once('>')?;
+	let name = name.trim();
+	(!name.is_empty() && !name.contains('<')).then_some((name, rest))
+}
+
+/// Parse a block that holds complete calls and nothing else. A partly readable block yields
+/// `None`: running a call that lost some of its arguments is worse than running none.
+fn parse_functions(block: &str, schemas: &ToolSchemas) -> Option<Vec<(String, Value)>> {
+	let mut functions = Vec::new();
+	let mut rest = block.trim();
+	while !rest.is_empty() {
+		let (name, mut body) = named_tag(rest, FUNCTION_OPEN)?;
+		let mut arguments = Map::new();
+		loop {
+			body = body.trim_start();
+			if let Some(after) = body.strip_prefix(FUNCTION_CLOSE) {
+				rest = after.trim_start();
+				break;
+			}
+			let (parameter, value) = named_tag(body, PARAMETER_OPEN)?;
+			let (raw, after) = value.split_once(PARAMETER_CLOSE)?;
+			arguments.insert(parameter.to_string(), argument_value(raw, schemas.parameter(name, parameter)));
+			body = after;
+		}
+		functions.push((name.to_string(), Value::Object(arguments)));
+	}
+	(!functions.is_empty()).then_some(functions)
+}
+
+/// Incrementally parses tool calls from streamed text. Malformed and unclosed blocks come back
+/// verbatim as text, as does everything when the request offered no tools.
 pub struct ToolCallParser {
 	schemas: ToolSchemas,
+	/// Text not yet returned: an open block, or a tail that may be the start of one.
 	buf: String,
 	next_id: u32,
-	/// Text that is safe to emit as content (before any tool_call start).
-	pending_text: String,
-	/// Completed tool calls ready to emit.
-	pending_calls: Vec<ToolCall>,
-	in_tool_call: bool,
 }
 
 impl ToolCallParser {
 	pub fn new(schemas: ToolSchemas) -> Self {
-		Self {
-			schemas,
-			buf: String::new(),
-			next_id: 0,
-			pending_text: String::new(),
-			pending_calls: Vec::new(),
-			in_tool_call: false,
-		}
+		Self { schemas, buf: String::new(), next_id: 0 }
 	}
 
 	/// Push new text from the stream. Returns (safe_text, completed_calls).
 	/// `last` indicates this is the final chunk (flushes any held-back text).
-	pub fn push(&mut self, text: &str, last: bool) -> (String, Vec<ToolCall>) {
-		self.buf.push_str(text);
-		self.parse_buffer(last);
+	pub fn push(&mut self, chunk: &str, last: bool) -> (String, Vec<ToolCall>) {
+		if self.schemas.is_empty() {
+			return (chunk.to_string(), Vec::new());
+		}
+		self.buf.push_str(chunk);
+		let (mut text, mut calls) = (String::new(), Vec::new());
 
-		let text_out = std::mem::take(&mut self.pending_text);
-		let calls_out = std::mem::take(&mut self.pending_calls);
-		(text_out, calls_out)
-	}
-
-	fn parse_buffer(&mut self, last: bool) {
-		loop {
-			if !self.in_tool_call {
-				if let Some(pos) = self.buf.find("<tool_call>") {
-					self.pending_text.push_str(&self.buf[..pos]);
-					self.buf.drain(..pos + "<tool_call>".len());
-					self.in_tool_call = true;
-					continue;
-				}
-				// Hold back a tail that could be the start of <tool_call>
-				let hold = if last { 0 } else { "<tool_call>".len().saturating_sub(1).min(self.buf.len()) };
-				let safe = self.buf.len().saturating_sub(hold);
-				let mut safe = safe;
-				while safe > 0 && !self.buf.is_char_boundary(safe) {
-					safe -= 1;
-				}
-				if safe > 0 {
-					self.pending_text.push_str(&self.buf[..safe]);
-					self.buf.drain(..safe);
-				}
-				break;
-			} else {
-				if let Some(end_pos) = self.buf.find("</tool_call>") {
-					let call_text = self.buf[..end_pos].to_string();
-					if let Some(call) = self.parse_tool_call(&call_text) {
-						self.pending_calls.push(call);
-					}
-					self.buf.drain(..end_pos + "</tool_call>".len());
-					self.in_tool_call = false;
-					continue;
-				}
-				// Not complete yet; if last, discard malformed content
+		while let Some((start, tags)) = first_block(&self.buf) {
+			text.extend(self.buf.drain(..start));
+			let Some(close) = self.buf.find(tags.close) else {
 				if last {
-					self.buf.clear();
-					self.in_tool_call = false;
+					text.push_str(&std::mem::take(&mut self.buf));
 				}
-				break;
+				return (text, calls);
+			};
+			let block: String = self.buf.drain(..close + tags.close.len()).collect();
+			let functions = block
+				.strip_prefix(TOOL_CALL.open)
+				.map_or(Some(block.as_str()), |inner| inner.strip_suffix(TOOL_CALL.close))
+				.and_then(|functions| parse_functions(functions, &self.schemas));
+			match functions {
+				Some(functions) => {
+					calls.extend(functions.into_iter().map(|(name, arguments)| self.call(name, arguments)));
+				}
+				None => text.push_str(&block),
 			}
 		}
+
+		let held = if last { 0 } else { partial_open_len(&self.buf) };
+		text.extend(self.buf.drain(..self.buf.len() - held));
+		(text, calls)
 	}
 
-	fn parse_tool_call(&mut self, text: &str) -> Option<ToolCall> {
-		let func_start = text.find("<function=")?;
-		let name_start = func_start + "<function=".len();
-		let name_end = text[name_start..].find('>')? + name_start;
-		let name = text[name_start..name_end].trim().to_string();
-
-		if name.is_empty() {
-			return None;
-		}
-
-		let mut arguments = Map::new();
-		let func_content_start = name_end + 1;
-		let func_end = text[func_content_start..].find("</function>")? + func_content_start;
-		let func_body = &text[func_content_start..func_end];
-
-		let mut rest = func_body;
-		while let Some(param_start) = rest.find("<parameter=") {
-			let after_tag = param_start + "<parameter=".len();
-			let Some(name_end_rel) = rest[after_tag..].find('>') else {
-				break;
-			};
-			let param_name = rest[after_tag..after_tag + name_end_rel].trim();
-
-			let value_start = after_tag + name_end_rel + 1;
-			let Some(end_tag) = rest[value_start..].find("</parameter>") else {
-				break;
-			};
-			let raw = &rest[value_start..value_start + end_tag];
-			let value = argument_value(raw, self.schemas.parameter(&name, param_name));
-
-			arguments.insert(param_name.to_string(), value);
-			rest = &rest[value_start + end_tag + "</parameter>".len()..];
-		}
-
+	fn call(&mut self, name: String, arguments: Value) -> ToolCall {
 		let id = format!("call_{}", self.next_id);
 		self.next_id += 1;
-
-		Some(ToolCall { id, name, arguments: Value::Object(arguments) })
+		ToolCall { id, name, arguments }
 	}
 }
 
@@ -264,9 +265,108 @@ pub fn tool_calls_to_anthropic(calls: &[ToolCall]) -> Vec<Value> {
 mod tests {
 	use super::*;
 
+	fn parser() -> ToolCallParser {
+		ToolCallParser::new(ToolSchemas::new(Some(&json!([{"name": "f"}]))))
+	}
+
+	/// Parse `input` whole and in small chunks, requiring the same result every time.
+	fn parse(input: &str) -> (String, Vec<(String, Value)>) {
+		let run = |chunk_chars: usize| {
+			let mut p = parser();
+			let (mut text, mut calls) = (String::new(), Vec::new());
+			let chars: Vec<char> = input.chars().collect();
+			for chunk in chars.chunks(chunk_chars) {
+				let (t, c) = p.push(&chunk.iter().collect::<String>(), false);
+				text.push_str(&t);
+				calls.extend(c);
+			}
+			let (t, c) = p.push("", true);
+			text.push_str(&t);
+			calls.extend(c);
+			(text, calls.into_iter().map(|c| (c.name, c.arguments)).collect::<Vec<_>>())
+		};
+		let whole = run(usize::MAX);
+		for chunk_chars in [1, 3, 7] {
+			assert_eq!(run(chunk_chars), whole, "chunks of {chunk_chars}: {input}");
+		}
+		whole
+	}
+
+	#[test]
+	fn malformed_blocks_pass_through_verbatim() {
+		for block in [
+			"<tool_call>\nnot a call\n</tool_call>",
+			"<tool_call></tool_call>",
+			"<tool_call><function=></function></tool_call>",
+			"<tool_call><function=f></tool_call>",
+			"<tool_call><function=f><parameter=a>1</parameter><parameter=b>2</function></tool_call>",
+			"<tool_call><function=f>stray<parameter=a>1</parameter></function></tool_call>",
+			"<tool_call><function=f></function><function=g></tool_call>",
+			"<function=f>stray</function>",
+		] {
+			let input = format!("é before {block} after");
+			assert_eq!(parse(&input), (input.clone(), vec![]));
+		}
+	}
+
+	#[test]
+	fn unclosed_blocks_pass_through_verbatim() {
+		for input in [
+			"text <tool_call>",
+			"text <tool_call>\n<function=f>\n<parameter=a>\nhalf a val",
+			"text <function=f><parameter=a>1</parameter>",
+			"text <tool_",
+			"a < b",
+		] {
+			assert_eq!(parse(input), (input.to_string(), vec![]));
+		}
+	}
+
+	#[test]
+	fn a_malformed_block_leaves_its_neighbours_intact() {
+		let good = |name: &str| format!("<tool_call><function={name}></function></tool_call>");
+		let bad = "<tool_call>oops</tool_call>";
+		let (text, calls) = parse(&format!("{}{bad}{}", good("f"), good("g")));
+		assert_eq!(text, bad);
+		assert_eq!(calls, [("f".to_string(), json!({})), ("g".to_string(), json!({}))]);
+	}
+
+	#[test]
+	fn one_block_may_hold_several_functions() {
+		let (text, calls) = parse(
+			"<tool_call>\n<function=f>\n<parameter=a>\n1\n</parameter>\n</function>\n<function=g>\n</function>\n</tool_call>",
+		);
+		assert_eq!(text, "");
+		assert_eq!(calls, [("f".to_string(), json!({"a": 1})), ("g".to_string(), json!({}))]);
+	}
+
+	#[test]
+	fn a_function_outside_tool_call_tags_is_still_a_call() {
+		let (text, calls) = parse("Sure. <function=f><parameter=a>1</parameter></function> ok");
+		assert_eq!(text, "Sure.  ok");
+		assert_eq!(calls, [("f".to_string(), json!({"a": 1}))]);
+	}
+
+	#[test]
+	fn a_value_may_contain_the_function_closing_tag() {
+		let (text, calls) =
+			parse("<tool_call><function=f><parameter=a>x</function>y</parameter></function></tool_call>");
+		assert_eq!(text, "");
+		assert_eq!(calls, [("f".to_string(), json!({"a": "x</function>y"}))]);
+	}
+
+	#[test]
+	fn requests_without_tools_get_their_text_untouched() {
+		let mut p = ToolCallParser::new(ToolSchemas::default());
+		let input = "Format: <tool_call><function=f></function></tool_call> or <tool_";
+		let (text, calls) = p.push(input, false);
+		assert_eq!(text, input);
+		assert!(calls.is_empty());
+	}
+
 	#[test]
 	fn parse_single_call() {
-		let mut p = ToolCallParser::new(ToolSchemas::default());
+		let mut p = parser();
 		let input = r#"Sure! <tool_call>
 <function=get_weather>
 <parameter=location>
@@ -327,7 +427,7 @@ mod tests {
 
 	#[test]
 	fn parse_multiple_calls() {
-		let mut p = ToolCallParser::new(ToolSchemas::default());
+		let mut p = parser();
 		let input = r#"<tool_call>
 <function=foo>
 <parameter=a>1</parameter>
@@ -349,25 +449,21 @@ mod tests {
 
 	#[test]
 	fn incremental_across_chunks() {
-		let mut p = ToolCallParser::new(ToolSchemas::default());
+		let mut p = parser();
 
-		// Split right in the middle of <tool_call>
-		// We hold back up to 10 chars to detect partial tags, so "hello <tool_" (12 chars)
-		// emits only "he" (12 - 10 = 2).
 		let (t1, c1) = p.push("hello <tool_", false);
-		assert_eq!(t1, "he");
+		assert_eq!(t1, "hello ");
 		assert!(c1.is_empty());
 
 		let (t2, c2) = p.push("call>\n<function=test>\n</function>\n</tool_call>done", true);
-		// "llo <tool_call>..." completes the tag, so "llo " goes before it and "done" after.
-		assert_eq!(t2, "llo done");
+		assert_eq!(t2, "done");
 		assert_eq!(c2.len(), 1);
 		assert_eq!(c2[0].name, "test");
 	}
 
 	#[test]
 	fn no_tool_calls() {
-		let mut p = ToolCallParser::new(ToolSchemas::default());
+		let mut p = parser();
 		let (text, calls) = p.push("Just regular text with no calls", true);
 		assert_eq!(text, "Just regular text with no calls");
 		assert!(calls.is_empty());
@@ -375,7 +471,7 @@ mod tests {
 
 	#[test]
 	fn json_number_parameter() {
-		let mut p = ToolCallParser::new(ToolSchemas::default());
+		let mut p = parser();
 		let input = r#"<tool_call>
 <function=calculate>
 <parameter=x>42</parameter>
@@ -386,14 +482,5 @@ mod tests {
 		let (_, calls) = p.push(input, true);
 		assert_eq!(calls[0].arguments["x"], 42);
 		assert!((calls[0].arguments["y"].as_f64().unwrap() - 1.25).abs() < 0.001);
-	}
-
-	#[test]
-	fn malformed_incomplete() {
-		let mut p = ToolCallParser::new(ToolSchemas::default());
-		// Incomplete tool call at end, no closing tag
-		let (text, calls) = p.push("text<tool_call><function=bad>", true);
-		assert_eq!(text, "text");
-		assert!(calls.is_empty()); // Malformed is discarded
 	}
 }

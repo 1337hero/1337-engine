@@ -174,7 +174,6 @@ pub fn handle_sync(
 	logprobs: Option<&Tokenizer>,
 ) -> Result<Value, Error> {
 	let (id, created) = gen_ids();
-	let has_tools = !tools.is_empty();
 	let mut split = ThinkSplit::new(thinking_enabled);
 	let mut tool_parser = ToolCallParser::new(tools);
 
@@ -229,7 +228,7 @@ pub fn handle_sync(
 		msg["reasoning_content"] = Value::String(reasoning);
 	}
 
-	let finish_reason = if !calls.is_empty() && has_tools { "tool_calls" } else { d.finish_reason };
+	let finish_reason = if !calls.is_empty() { "tool_calls" } else { d.finish_reason };
 
 	Ok(json!({
 					"id": id,
@@ -258,7 +257,6 @@ pub fn handle_stream(
 	tools: ToolSchemas, include_usage: bool, logprobs: Option<&Tokenizer>,
 ) -> std::io::Result<()> {
 	let (id, created) = gen_ids();
-	let has_tools = !tools.is_empty();
 
 	write!(
 		conn,
@@ -348,8 +346,7 @@ pub fn handle_stream(
 					send(&mut conn, &chunk(json!({"tool_calls": tc}), Value::Null, &mut scored))?;
 				}
 
-				let finish_reason =
-					if !all_calls.is_empty() && has_tools { "tool_calls" } else { d.finish_reason };
+				let finish_reason = if !all_calls.is_empty() { "tool_calls" } else { d.finish_reason };
 
 				let mut fin = chunk(json!({}), json!(finish_reason), &mut scored);
 				fin["timings"] = timings(&d);
