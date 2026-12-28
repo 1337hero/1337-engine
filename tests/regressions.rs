@@ -1866,6 +1866,233 @@ fn a_snapshot_taken_at_a_decode_finish_holds_every_committed_token() {
 	);
 }
 
+#[test]
+fn done_accepted_counts_drafts_on_final_speculative_step() {
+	struct DraftingEngine;
+
+	impl sched::ServeBackend for DraftingEngine {
+		fn reset(&mut self, _slot: usize) {}
+
+		fn step(
+			&mut self, groups: &[(usize, &[u32], sched::StepMode)],
+		) -> Result<Vec<sched::RowOut>, sched::Error> {
+			let mut rows = Vec::new();
+			for &(_, tokens, mode) in groups {
+				match mode {
+					sched::StepMode::PrefillOnly => {}
+					sched::StepMode::PrefillLast(_) | sched::StepMode::DecodeOne(_) => {
+						rows.push(sched::RowOut { token: OUT_TOKEN });
+					}
+					sched::StepMode::VerifyAll(_) => {
+						for _ in tokens {
+							rows.push(sched::RowOut { token: OUT_TOKEN });
+						}
+					}
+				}
+			}
+			Ok(rows)
+		}
+
+		fn draft(&mut self, lasts: &[(usize, u32)], n: usize) -> Result<Vec<Vec<u32>>, sched::Error> {
+			Ok(vec![vec![OUT_TOKEN; n]; lasts.len()])
+		}
+
+		fn accept(&mut self, _slot: usize, _n: usize) {}
+
+		fn logits(&self, _row: usize) -> Vec<f32> {
+			unreachable!("greedy requests read no logits")
+		}
+	}
+
+	let (tx, rx) = sched::job_queue(8);
+	let driver =
+		sched::Driver::new(DraftingEngine, byte_tok(), 1, sched::Config { draft_n: 2, ctx: 64, chunk: 16 });
+	let thread = std::thread::spawn(move || driver.run(rx));
+
+	let recv_done = |out: &mut std::sync::mpsc::Receiver<sched::Event>| loop {
+		match out.recv_timeout(std::time::Duration::from_secs(2)).expect("job stalled") {
+			sched::Event::Done(d) => return d,
+			sched::Event::Error(e) => panic!("unexpected error: {e:?}"),
+			_ => {}
+		}
+	};
+
+	// Prefill (1) + first verify step (3) hits max_tokens = 4: 2/2 drafts accepted on the final step.
+	let mut out = submit(&tx, vec![10, 11], 4);
+	let d1 = recv_done(&mut out);
+	assert_eq!(d1.completion_tokens, 4);
+	assert_eq!(d1.drafted, 2);
+	assert_eq!(d1.accepted, 2, "final speculative step's accepted drafts must be counted in Done");
+
+	// Two speculative steps, finishing on the second (prefill 1 + 3 + 3 = 7): 4/4 drafts accepted.
+	let mut out = submit(&tx, vec![10, 11], 7);
+	let d2 = recv_done(&mut out);
+	assert_eq!(d2.completion_tokens, 7);
+	assert_eq!(d2.drafted, 4);
+	assert_eq!(d2.accepted, 4);
+
+	drop(tx);
+	thread.join().unwrap();
+}
+
+#[test]
+fn drop_snapshots_reclaims_pages_pinned_by_multiple_branching_snapshots() {
+	const PAGE: usize = 16;
+
+	struct SharedPinEngine {
+		holds: Vec<u32>,
+		pins: Vec<u32>,
+		slot_pages: Vec<Vec<usize>>,
+		slot_tokens: Vec<Vec<u32>>,
+		snaps: std::collections::BTreeMap<usize, (Vec<u32>, Vec<usize>)>,
+		next_id: usize,
+	}
+
+	impl SharedPinEngine {
+		fn new(n_slots: usize, pages_total: usize) -> Self {
+			Self {
+				holds: vec![0; pages_total],
+				pins: vec![0; pages_total],
+				slot_pages: vec![Vec::new(); n_slots],
+				slot_tokens: vec![Vec::new(); n_slots],
+				snaps: std::collections::BTreeMap::new(),
+				next_id: 0,
+			}
+		}
+
+		fn alloc_for(&mut self, slot: usize, end: usize) {
+			let need = end.div_ceil(PAGE);
+			while self.slot_pages[slot].len() < need {
+				let p = self.holds.iter().position(|&h| h == 0).expect("KV pool exhausted");
+				self.holds[p] = 1;
+				self.slot_pages[slot].push(p);
+			}
+		}
+	}
+
+	impl sched::ServeBackend for SharedPinEngine {
+		fn reset(&mut self, slot: usize) {
+			for p in std::mem::take(&mut self.slot_pages[slot]) {
+				self.holds[p] -= 1;
+			}
+			self.slot_tokens[slot].clear();
+		}
+
+		fn step(
+			&mut self, groups: &[(usize, &[u32], sched::StepMode)],
+		) -> Result<Vec<sched::RowOut>, sched::Error> {
+			let mut rows = Vec::new();
+			for &(slot, tokens, mode) in groups {
+				let end = self.slot_tokens[slot].len() + tokens.len();
+				self.alloc_for(slot, end);
+				self.slot_tokens[slot].extend_from_slice(tokens);
+				if !matches!(mode, sched::StepMode::PrefillOnly) {
+					rows.push(sched::RowOut { token: OUT_TOKEN });
+				}
+			}
+			Ok(rows)
+		}
+
+		fn draft(&mut self, lasts: &[(usize, u32)], _n: usize) -> Result<Vec<Vec<u32>>, sched::Error> {
+			Ok(vec![Vec::new(); lasts.len()])
+		}
+
+		fn accept(&mut self, _slot: usize, _n: usize) {}
+		fn logits(&self, _row: usize) -> Vec<f32> {
+			unreachable!()
+		}
+		fn snapshot_bytes(&self) -> usize {
+			1000
+		}
+		fn snapshot_budget(&self) -> usize {
+			4000
+		}
+
+		fn pinned_tokens(&self) -> usize {
+			self.pins.iter().zip(&self.holds).filter(|&(&p, &h)| p > 0 && h == p).count() * PAGE
+		}
+
+		fn snapshot_free_tokens(&self, id: usize) -> usize {
+			self.snaps.get(&id).map_or(0, |(_, pages)| {
+				pages.iter().filter(|&&p| self.pins[p] == 1 && self.holds[p] == 1).count() * PAGE
+			})
+		}
+
+		fn snapshot_shares(&self, id: usize) -> bool {
+			self.snaps.get(&id).is_some_and(|(_, pages)| {
+				pages.iter().any(|&p| self.pins[p] > 1 && self.holds[p] == self.pins[p])
+			})
+		}
+
+		fn snapshot(&mut self, slot: usize, pos: usize) -> Option<usize> {
+			assert_eq!(self.slot_tokens[slot].len(), pos);
+			let full = pos / PAGE;
+			let pages = self.slot_pages[slot][..full].to_vec();
+			for &p in &pages {
+				self.pins[p] += 1;
+				self.holds[p] += 1;
+			}
+			let id = self.next_id;
+			self.next_id += 1;
+			self.snaps.insert(id, (self.slot_tokens[slot].clone(), pages));
+			Some(id)
+		}
+
+		fn restore(&mut self, slot: usize, id: usize) -> bool {
+			let Some((tokens, pages)) = self.snaps.get(&id).cloned() else {
+				return false;
+			};
+			self.reset(slot);
+			for &p in &pages {
+				self.holds[p] += 1;
+			}
+			self.slot_pages[slot] = pages;
+			if !tokens.len().is_multiple_of(PAGE) {
+				let p = self.holds.iter().position(|&h| h == 0).expect("free tail page");
+				self.holds[p] = 1;
+				self.slot_pages[slot].push(p);
+			}
+			self.slot_tokens[slot] = tokens;
+			true
+		}
+
+		fn drop_snapshot(&mut self, id: usize) {
+			let (_, pages) = self.snaps.remove(&id).expect("known snapshot");
+			for p in pages {
+				self.pins[p] -= 1;
+				self.holds[p] -= 1;
+			}
+		}
+	}
+
+	// ctx = 48 (3 pages of 16), 2 slots -> pages_total = 5.
+	let (tx, rx) = sched::job_queue(8);
+	let driver = sched::Driver::new(
+		SharedPinEngine::new(2, 5),
+		byte_tok(),
+		2,
+		sched::Config { draft_n: 0, ctx: 48, chunk: 64 },
+	);
+	let thread = std::thread::spawn(move || driver.run(rx));
+
+	// Branch 1: 16-token prefix A pins full page p0 in snapshot 0.
+	let mut out = submit(&tx, vec![10; 16], 1);
+	assert_eq!(done_of(&mut out), Ok((0, 1)));
+	// Branch 2: extends A to 17 tokens on the same slot, pinning p0 a second time in snapshot 1.
+	let mut p2 = vec![10; 16];
+	p2.push(90);
+	let mut out = submit(&tx, p2, 1);
+	assert_eq!(done_of(&mut out), Ok((16, 1)));
+	// Disjoint 47-token prompt needs all 48 tokens of ctx: slot 0 resets, leaving p0 pinned by
+	// both snapshots (snapshot_free_tokens == 0 for each). drop_snapshots must break the shared
+	// pin group and admit the job rather than failing AtCapacity.
+	let mut out = submit(&tx, vec![50; 47], 1);
+	assert_eq!(done_of(&mut out), Ok((0, 1)));
+
+	drop(tx);
+	thread.join().unwrap();
+}
+
 /// Endless one-token-per-step backend that records what the server fed it.
 struct PacedEngine {
 	/// Every prefilled token, and the number of engine steps.

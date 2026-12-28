@@ -190,6 +190,17 @@ impl KvPool {
 			.count()
 	}
 
+	fn pages_share_pins(&self, pages: &[i32]) -> bool {
+		pages.iter().any(|&p| {
+			let idx = p as usize;
+			self.pins[idx] > 1 && self.holds[idx] == self.pins[idx]
+		})
+	}
+
+	fn slot_would_free_a_page(&self, slot: usize) -> bool {
+		self.slot_pages[slot].iter().any(|&p| self.holds[p as usize] == 1)
+	}
+
 	/// Take one page from the pool for a snapshot's stored tail page.
 	fn take_page(&mut self) -> Option<i32> {
 		let p = self.free.pop()?;
@@ -197,8 +208,9 @@ impl KvPool {
 		Some(p)
 	}
 
-	/// Give `slot` the snapshot's pinned pages plus `fresh`, releasing whatever it held before.
-	fn restore_slot(&mut self, slot: usize, pages: &[i32], fresh: Option<i32>) {
+	/// Give `slot` the snapshot's pinned pages plus a fresh tail page when `need_tail` is set,
+	/// releasing whatever `slot` held first so its own unpinned pages can supply that tail page.
+	fn restore_slot(&mut self, slot: usize, pages: &[i32], need_tail: bool) -> Option<i32> {
 		assert!(self.slot_pages.len() > 1, "single-slot engines keep an identity page map");
 		for p in std::mem::take(&mut self.slot_pages[slot]) {
 			self.release(p);
@@ -206,6 +218,11 @@ impl KvPool {
 		for &p in pages {
 			self.hold(p);
 		}
+		let fresh = if need_tail {
+			Some(self.take_page().expect("caller verified a free or releasable tail page"))
+		} else {
+			None
+		};
 		let mut list = pages.to_vec();
 		if let Some(p) = fresh {
 			list.push(p);
@@ -213,6 +230,7 @@ impl KvPool {
 		// The caller rewrites the whole page-table row, so every entry is uploaded at once.
 		self.uploaded[slot] = list.len();
 		self.slot_pages[slot] = list;
+		fresh
 	}
 }
 
@@ -1142,6 +1160,14 @@ impl QwenEngine {
 		self.kv.pages_freed_by_one_unpin(&entry.pages) * KV_PAGE_TOKENS
 	}
 
+	/// Whether snapshot `id` shares a pinned-only page with another snapshot.
+	pub fn snapshot_shares(&self, id: usize) -> bool {
+		let Some(entry) = self.snap.entries.get(id).and_then(Option::as_ref) else {
+			return false;
+		};
+		self.kv.pages_share_pins(&entry.pages)
+	}
+
 	/// Snapshot `slot`'s decode state into a free pool entry and return the entry id.
 	///
 	/// `pos` is the committed prefix length the scheduler expects the slot to hold; it must match
@@ -1292,16 +1318,11 @@ impl QwenEngine {
 			return false;
 		};
 		let partial = !snap.pos.is_multiple_of(KV_PAGE_TOKENS);
-		let fresh = if partial {
-			let Some(p) = self.kv.take_page() else {
-				return false;
-			};
-			Some(p)
-		} else {
-			None
-		};
+		if partial && self.kv.free.is_empty() && !self.kv.slot_would_free_a_page(slot) {
+			return false;
+		}
 		self.sync_all();
-		self.kv.restore_slot(slot, &snap.pages, fresh);
+		let fresh = self.kv.restore_slot(slot, &snap.pages, partial);
 		let pages_per_slot = self.kv.pages_per_slot;
 		// Rewrite the whole row: entries past the snapshot's pages stay zero so a stale position
 		// index can never reach a page another slot owns.
@@ -2583,6 +2604,10 @@ impl ServeBackend for QwenEngine {
 		QwenEngine::snapshot_free_tokens(self, id)
 	}
 
+	fn snapshot_shares(&self, id: usize) -> bool {
+		QwenEngine::snapshot_shares(self, id)
+	}
+
 	fn snapshot(&mut self, slot: usize, pos: usize) -> Option<usize> {
 		self.snapshot_slot(slot, pos)
 	}
@@ -2719,8 +2744,7 @@ mod kv_pool_tests {
 		assert!(!kv.free.contains(&0), "a pinned-only page must stay out of the free list");
 
 		// Restoring the snapshot into another slot shares the page with that slot again.
-		let fresh = kv.take_page().expect("one free page left");
-		kv.restore_slot(1, &pinned, Some(fresh));
+		assert!(kv.restore_slot(1, &pinned, true).is_some());
 		assert_eq!(kv.pinned_only_pages(), 0);
 
 		// Dropping the restored slot and then the snapshot returns the page once.
@@ -2740,9 +2764,31 @@ mod kv_pool_tests {
 		assert_eq!(first, second);
 		kv.reset_slot(0);
 		assert_eq!(kv.pinned_only_pages(), 1, "one page, not one charge per snapshot");
+		assert_eq!(kv.pages_freed_by_one_unpin(&first), 0);
+		assert!(kv.pages_share_pins(&first));
+		assert!(kv.pages_share_pins(&second));
 		kv.unpin(&first);
 		assert_eq!(kv.pinned_only_pages(), 1);
+		assert_eq!(kv.pages_freed_by_one_unpin(&second), 1);
+		assert!(!kv.pages_share_pins(&second));
 		kv.unpin(&second);
 		assert_eq!(kv.pinned_only_pages(), 0);
+	}
+
+	#[test]
+	fn restore_slot_reuses_slots_own_unpinned_page_when_free_list_is_empty() {
+		// Two slots and a 32-token context: pages_total = 4.
+		let mut kv = KvPool::new(2, 32);
+		kv.prepare(0, 32).unwrap(); // 2 pages held by slot 0
+		let pinned = kv.pin_pages(0, 1);
+		kv.prepare(1, 32).unwrap(); // 2 pages held by slot 1 -> free list is now empty
+		assert!(kv.free.is_empty());
+		assert!(kv.slot_would_free_a_page(0));
+
+		// Restoring a partial-tail snapshot into slot 0 releases slot 0's unpinned page first,
+		// supplying the tail page without failing.
+		let tail = kv.restore_slot(0, &pinned, true);
+		assert!(tail.is_some());
+		assert_eq!(kv.slot_pages[0].len(), 2);
 	}
 }

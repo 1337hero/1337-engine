@@ -108,6 +108,12 @@ pub trait ServeBackend {
 		0
 	}
 
+	/// Whether pool entry `id` shares a pinned-only page with another snapshot, so dropping it
+	/// alone frees nothing yet but helps release a shared pinned group.
+	fn snapshot_shares(&self, _id: usize) -> bool {
+		false
+	}
+
 	/// Capture `slot`'s decode state into a free pool entry and return its id.
 	///
 	/// `pos` is the committed prefix length the scheduler expects the slot to hold; the backend
@@ -547,9 +553,34 @@ impl<E: ServeBackend> Driver<E> {
 			(None, Some(_)) => true,
 			_ => false,
 		};
+		let (target_slot, est_keep) = if restore_snap {
+			let (i, _) = idle_least(&self.slots).expect("admit called without an idle slot");
+			let (_, snap_len) = snap_pick.expect("restore_snap is set only by a snapshot pick");
+			(i, snap_len)
+		} else if let Some((i, len)) = slot_pick.filter(|&(_, len)| len > 0) {
+			(i, len)
+		} else {
+			let (i, _) = idle_least(&self.slots).expect("admit called without an idle slot");
+			(i, 0)
+		};
+		let est_need = job.prompt.len() - est_keep + 1;
+		let idle_reclaim: usize = self
+			.slots
+			.iter()
+			.enumerate()
+			.filter(|&(j, s)| s.active.is_none() && (j != target_slot || restore_snap || est_keep == 0))
+			.map(|(_, s)| s.cached.len())
+			.sum();
+		if self.free() + idle_reclaim + self.eng.pinned_tokens() < est_need {
+			if must_share {
+				return Some(queued);
+			}
+			let _ = job.tx.send(Event::Error(Error::AtCapacity));
+			return None;
+		}
 		let (i, keep) = if restore_snap {
 			let (k, snap_len) = snap_pick.expect("restore_snap is set only by a snapshot pick");
-			let (i, _) = idle_least(&self.slots).expect("admit called without an idle slot");
+			let i = target_slot;
 			self.snap_clock += 1;
 			self.snaps[k].used = self.snap_clock;
 			let (id, tokens) = (self.snaps[k].id, self.snaps[k].tokens.clone());
@@ -565,7 +596,7 @@ impl<E: ServeBackend> Driver<E> {
 		} else if let Some((i, len)) = slot_pick.filter(|&(_, len)| len > 0) {
 			(i, len)
 		} else {
-			let (i, _) = idle_least(&self.slots).expect("admit called without an idle slot");
+			let i = target_slot;
 			self.eng.reset(i);
 			self.slots[i].cached.clear();
 			(i, 0)
@@ -729,10 +760,7 @@ impl<E: ServeBackend> Driver<E> {
 				// nothing read `cached` here, so the order would be unobservable.
 				self.slots[i].cached.push(r[0]);
 			}
-			let n = self.emit(i, &toks, logprobs, if n_draft == 0 { 0 } else { r.len() });
-			if let Some(a) = self.slots[i].active.as_mut() {
-				a.accepted += n - 1;
-			}
+			self.emit(i, &toks, logprobs, if n_draft == 0 { 0 } else { r.len() });
 			row0 += r.len();
 		}
 		Ok(())
@@ -740,10 +768,8 @@ impl<E: ServeBackend> Driver<E> {
 
 	/// Take `toks` (targets of consecutive rows of the last step) as output for slot `i`: accept
 	/// their rows, stream the text, finish on a stop condition. `step_rows` is 0 after a commit
-	/// step. `logprobs` is empty or parallel to `toks`. Returns how many tokens were consumed.
-	fn emit(
-		&mut self, i: usize, toks: &[u32], logprobs: Vec<TokenLogprob>, step_rows: usize,
-	) -> usize {
+	/// step. `logprobs` is empty or parallel to `toks`.
+	fn emit(&mut self, i: usize, toks: &[u32], logprobs: Vec<TokenLogprob>, step_rows: usize) {
 		let slot = &mut self.slots[i];
 		let a = slot.active.as_mut().expect("driver steps only active slots");
 		let prev_last = a.last;
@@ -793,6 +819,7 @@ impl<E: ServeBackend> Driver<E> {
 		// the previous last token followed by the tokens just taken (all but the newest).
 		if step_rows > 0 {
 			self.eng.accept(i, used);
+			a.accepted += used - 1;
 			slot.cached.push(prev_last.expect("decode enters with a sampled token"));
 			slot.cached.extend(&toks[..used - 1]);
 		}
@@ -830,7 +857,6 @@ impl<E: ServeBackend> Driver<E> {
 		if finish.is_some() || !ok {
 			self.finish(i, finish.unwrap_or("abort"));
 		}
-		used
 	}
 
 	/// End slot `i`'s request and report its totals. The slot keeps its cached state, which is
@@ -952,7 +978,20 @@ impl<E: ServeBackend> Driver<E> {
 				.enumerate()
 				.filter(|(_, s)| self.eng.snapshot_free_tokens(s.id) > 0)
 				.min_by_key(|(_, s)| s.used)
-				.map(|(k, _)| k);
+				.map(|(k, _)| k)
+				.or_else(|| {
+					if self.eng.pinned_tokens() == 0 {
+						return None;
+					}
+					self
+						.snaps
+						.iter()
+						.enumerate()
+						.filter(|(_, s)| self.eng.snapshot_shares(s.id))
+						.min_by_key(|(_, s)| s.used)
+						.or_else(|| self.snaps.iter().enumerate().min_by_key(|(_, s)| s.used))
+						.map(|(k, _)| k)
+				});
 			let Some(k) = k else {
 				break;
 			};
