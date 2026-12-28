@@ -166,7 +166,7 @@ fn close_unterminated<'a>(
 		return None;
 	}
 	let last = value_lines.last()?;
-	if last.starts_with("</") {
+	if last.starts_with("</") || value_lines.contains(&TOOL_CALL_OPEN) {
 		return None;
 	}
 	values.push((key, value_lines.join("\n")));
@@ -742,7 +742,16 @@ impl QwenXmlParser {
 								out.calls.push(self.next_call(fn_name, arguments));
 							}
 						}
-						None => self.emit_content(&raw, &mut out.content),
+						None => {
+							if let Some(rel) = raw[TOOL_CALL_OPEN.len()..].find(TOOL_CALL_OPEN) {
+								let split = TOOL_CALL_OPEN.len() + rel;
+								let tail = raw.split_off(split);
+								self.buf.insert_str(0, &tail);
+								self.emit_content(&raw, &mut out.content);
+							} else {
+								self.emit_content(&raw, &mut out.content);
+							}
+						}
 					}
 				}
 				ToolScanState::InTokenBlock { .. } => {
@@ -1148,6 +1157,16 @@ mod tests {
 		let bad_header = "<tool_call>\n<function=bad\nprose ";
 		let (text, calls) = parse(&format!("{bad_header}{}", good("g")));
 		assert_eq!(text, bad_header);
+		assert_eq!(calls, [("g".to_string(), json!({}))]);
+
+		let bad_stray = "<tool_call>\n<function=f>\nstray\n";
+		let (text, calls) = parse(&format!("{bad_stray}{}", good("g")));
+		assert_eq!(text, bad_stray);
+		assert_eq!(calls, [("g".to_string(), json!({}))]);
+
+		let bad_unclosed = "<tool_call>\n<function=f>\n<parameter=a>\n1\n</wrong>\n";
+		let (text, calls) = parse(&format!("{bad_unclosed}{}", good("g")));
+		assert_eq!(text, bad_unclosed);
 		assert_eq!(calls, [("g".to_string(), json!({}))]);
 	}
 
