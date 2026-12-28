@@ -1,7 +1,10 @@
 //! The driver: owns the engine, multiplexes requests onto sequence slots, runs the
 //! draft → verify → accept loop, and streams text back. All GPU work happens on this thread.
 
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::Instant;
 
 use crate::sampler::{Rng, SampleParams, TokenLogprob, sample, token_logprob};
@@ -170,6 +173,69 @@ pub struct Job {
 	pub tx: Sender<Event>,
 }
 
+/// Raised by a request's HTTP side once nobody is waiting for the answer. The driver checks it
+/// before every engine step.
+#[derive(Clone, Debug, Default)]
+pub struct CancelFlag(Arc<AtomicBool>);
+
+impl CancelFlag {
+	pub fn cancel(&self) {
+		self.0.store(true, Ordering::Relaxed);
+	}
+
+	fn is_cancelled(&self) -> bool {
+		self.0.load(Ordering::Relaxed)
+	}
+}
+
+/// A job waiting for a slot, holding its place in the bounded queue.
+pub struct Queued {
+	job: Job,
+	cancel: CancelFlag,
+	place: QueuePlace,
+}
+
+/// One taken place in the queue, given back on drop so that every way out of it counts.
+struct QueuePlace(Arc<AtomicUsize>);
+
+impl Drop for QueuePlace {
+	fn drop(&mut self) {
+		self.0.fetch_sub(1, Ordering::Relaxed);
+	}
+}
+
+/// Submitting side of the job queue.
+pub struct JobSender {
+	tx: Sender<Queued>,
+	waiting: Arc<AtomicUsize>,
+	capacity: usize,
+}
+
+/// A queue holding at most `capacity` jobs that have not reached a slot yet.
+pub fn job_queue(capacity: usize) -> (JobSender, Receiver<Queued>) {
+	let (tx, rx) = channel();
+	(JobSender { tx, waiting: Arc::default(), capacity }, rx)
+}
+
+impl JobSender {
+	/// Queue `job` and return the flag that cancels it.
+	///
+	/// # Errors
+	///
+	/// `QueueFull` when every place is taken, `Stopped` when the driver is gone.
+	pub fn send(&self, job: Job) -> Result<CancelFlag, Error> {
+		// Claim the place first: a failed send drops it again.
+		let taken = self.waiting.fetch_add(1, Ordering::Relaxed);
+		let place = QueuePlace(self.waiting.clone());
+		if taken >= self.capacity {
+			return Err(Error::QueueFull);
+		}
+		let cancel = CancelFlag::default();
+		self.tx.send(Queued { job, cancel: cancel.clone(), place }).map_err(|_| Error::Stopped)?;
+		Ok(cancel)
+	}
+}
+
 pub enum Event {
 	Text(String),
 	/// Tokens behind text that is being sent, in generation order. Sent only when the job asked
@@ -195,8 +261,10 @@ pub enum Error {
 	Invalid { param: Option<&'static str>, message: String },
 	Unsupported { param: &'static str, message: String },
 	PromptTooLong { got: usize, max: usize },
+	BodyTooLarge { got: u64, max: u64 },
 	Device(String),
 	AtCapacity,
+	QueueFull,
 	Stopped,
 }
 
@@ -204,6 +272,8 @@ impl Error {
 	pub fn status(&self) -> u16 {
 		match self {
 			Error::Invalid { .. } | Error::Unsupported { .. } | Error::PromptTooLong { .. } => 400,
+			Error::BodyTooLarge { .. } => 413,
+			Error::QueueFull => 429,
 			Error::Device(_) => 500,
 			Error::AtCapacity | Error::Stopped => 503,
 		}
@@ -219,7 +289,11 @@ impl std::fmt::Display for Error {
 			Error::PromptTooLong { got, max } => {
 				write!(f, "prompt is {got} tokens, longer than the model's {max}")
 			}
+			Error::BodyTooLarge { got, max } => {
+				write!(f, "request body is {got} bytes, larger than the {max} byte limit")
+			}
 			Error::AtCapacity => f.write_str("engine is at capacity"),
+			Error::QueueFull => f.write_str("request queue is full"),
 			Error::Stopped => f.write_str("engine stopped"),
 		}
 	}
@@ -235,6 +309,7 @@ impl From<String> for Error {
 
 struct Active {
 	job: Job,
+	cancel: CancelFlag,
 	/// Prompt tokens already in the engine.
 	fed: usize,
 	cached_tokens: usize,
@@ -261,6 +336,18 @@ struct Slot {
 	/// Tokens whose effects are in the engine state for this slot.
 	cached: Vec<u32>,
 	active: Option<Active>,
+}
+
+impl Slot {
+	/// Tokens promised to this slot: what its state holds plus the still-unfed prompt while it
+	/// is prefilling.
+	fn reserved(&self) -> usize {
+		let unfed = match &self.active {
+			Some(a) if a.last.is_none() => a.job.prompt.len() - a.fed,
+			_ => 0,
+		};
+		self.cached.len() + unfed
+	}
 }
 
 /// A slot snapshot held in the engine's pool, with the prefix it restores and its LRU stamp.
@@ -312,28 +399,27 @@ impl<E: ServeBackend> Driver<E> {
 		}
 	}
 
-	pub fn run(mut self, rx: Receiver<Job>) {
-		let mut queue: Vec<Job> = Vec::new();
+	pub fn run(mut self, rx: Receiver<Queued>) {
+		let mut queue: VecDeque<Queued> = VecDeque::new();
 		loop {
 			if queue.is_empty() && self.slots.iter().all(|s| s.active.is_none()) {
 				match rx.recv() {
-					Ok(j) => queue.push(j),
+					Ok(j) => queue.push_back(j),
 					Err(_) => return,
 				}
 			}
 			loop {
 				match rx.try_recv() {
-					Ok(j) => queue.push(j),
+					Ok(j) => queue.push_back(j),
 					Err(TryRecvError::Empty) => break,
 					Err(TryRecvError::Disconnected) => return,
 				}
 			}
-			while !queue.is_empty() && self.slots.iter().any(|s| s.active.is_none()) {
-				let job = queue.remove(0);
-				self.admit(job);
-			}
+			queue.retain(|q| !q.cancel.is_cancelled());
+			self.stop_cancelled();
+			self.admit_waiting(&mut queue);
 			if let Err(err) = self.tick() {
-				for job in queue {
+				for Queued { job, .. } in queue {
 					let _ = job.tx.send(Event::Error(Error::Stopped));
 				}
 				self.fail_stop(err);
@@ -352,11 +438,35 @@ impl<E: ServeBackend> Driver<E> {
 		}
 	}
 
+	/// End every active request whose client is gone.
+	fn stop_cancelled(&mut self) {
+		for i in 0..self.slots.len() {
+			if self.slots[i].active.as_ref().is_some_and(|a| a.cancel.is_cancelled()) {
+				self.finish(i, "abort");
+			}
+		}
+	}
+
+	/// Admit queued jobs in arrival order while slots are idle. A job short of KV room blocks the
+	/// ones behind it, so a stream of small prompts cannot starve a large one.
+	fn admit_waiting(&mut self, queue: &mut VecDeque<Queued>) {
+		while self.slots.iter().any(|s| s.active.is_none())
+			&& let Some(next) = queue.pop_front()
+		{
+			if let Some(waiting) = self.admit(next) {
+				queue.push_front(waiting);
+				return;
+			}
+		}
+	}
+
 	/// Place a job on an idle slot: reuse the longest cached prefix an idle slot holds, else
 	/// restore the longest snapshot that is a prefix of the prompt, else clear the idle slot.
 	/// The KV pool is shared, so snapshots and other idle slots give up their state if the
-	/// prompt would not fit otherwise.
-	fn admit(&mut self, job: Job) {
+	/// prompt would not fit otherwise. Returns the job when it has to wait for an active sequence
+	/// to give up its room.
+	fn admit(&mut self, queued: Queued) -> Option<Queued> {
+		let job = &queued.job;
 		if job.max_tokens == 0 {
 			let _ = job.tx.send(Event::Done(Done {
 				finish_reason: "length",
@@ -368,19 +478,26 @@ impl<E: ServeBackend> Driver<E> {
 				drafted: 0,
 				accepted: 0,
 			}));
-			return;
+			return None;
 		}
 		if job.prompt.is_empty() {
 			let _ =
 				job.tx.send(Event::Error(Error::Invalid { param: None, message: "prompt is empty".into() }));
-			return;
+			return None;
 		}
 		if job.prompt.len() + 1 > self.cfg.ctx {
 			let _ = job.tx.send(Event::Error(Error::PromptTooLong {
 				got: job.prompt.len(),
 				max: self.cfg.ctx.saturating_sub(1),
 			}));
-			return;
+			return None;
+		}
+		let active = || self.slots.iter().filter(|s| s.active.is_some());
+		let must_share = active().next().is_some();
+		// Checked before touching any state: evicting caches for a job that waits buys nothing.
+		if must_share && active().map(Slot::reserved).sum::<usize>() + job.prompt.len() + 1 > self.cfg.ctx
+		{
+			return Some(queued);
 		}
 		let reusable = |s: &Slot| s.cached.len() < job.prompt.len() && job.prompt.starts_with(&s.cached);
 		// The idle slot holding the least, which is the one to clear or restore into.
@@ -440,12 +557,18 @@ impl<E: ServeBackend> Driver<E> {
 		// The prompt (beyond what the slot already holds) and one generated row must fit.
 		let need = job.prompt.len() - keep + 1;
 		if self.make_room(need, Some(i)) < need {
+			if must_share {
+				return Some(queued);
+			}
 			let _ = job.tx.send(Event::Error(Error::AtCapacity));
-			return;
+			return None;
 		}
+		let Queued { job, cancel, place } = queued;
+		drop(place);
 		let rng = Rng::new(job.sampling.seed);
 		self.slots[i].active = Some(Active {
 			job,
+			cancel,
 			fed: keep,
 			cached_tokens: keep,
 			last: None,
@@ -461,6 +584,7 @@ impl<E: ServeBackend> Driver<E> {
 			accepted: 0,
 			timing: StepTiming::default(),
 		});
+		None
 	}
 
 	/// One engine step: a prefill chunk for one slot, or a decode step for all decoding slots.
@@ -706,7 +830,11 @@ impl<E: ServeBackend> Driver<E> {
 			drafted: a.drafted,
 			accepted: a.accepted,
 		}));
-		self.snapshot_slot(i);
+		// A request cancelled mid-prefill leaves its partial prompt in the slot for a retry; it is
+		// not worth evicting a finished sequence's snapshot.
+		if a.last.is_some() {
+			self.snapshot_slot(i);
+		}
 	}
 
 	/// Snapshot `i`'s cached sequence when the backend's pool can hold it, evicting least
@@ -748,17 +876,7 @@ impl<E: ServeBackend> Driver<E> {
 	/// slot that is prefilling. Counting the unfinished prompt keeps a second admission (or a
 	/// decoding slot's growth) from taking rows a prefilling slot is about to need.
 	fn reserved(&self) -> usize {
-		self
-			.slots
-			.iter()
-			.map(|s| {
-				let cached = s.cached.len();
-				match &s.active {
-					Some(a) if a.last.is_none() => cached + (a.job.prompt.len() - a.fed),
-					_ => cached,
-				}
-			})
-			.sum()
+		self.slots.iter().map(Slot::reserved).sum()
 	}
 
 	/// Free KV slots: the pool is one, shared by every sequence and by the pages only

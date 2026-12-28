@@ -45,6 +45,7 @@ usage: 1337-engine <command> <model-dir|model.fitq> [args]
   parity   <out-dir>              fp32 CPU oracle checkpoints, same layout as dump-oracle
   serve    [flags]                OpenAI / Anthropic / llama-native HTTP server
              --host H --port P --ctx N --alias NAME --slots N
+             --queue N (requests waiting for a slot before 429, default 32)
              --draft <dir> --draft-n K --no-draft --no-think --tp N --ple-host
   kbench   [flags]                graph-timed cold-MALL kernel microbenchmarks
              --kernel NAME --verify-only --bench-only --iters N --trials N"
@@ -1185,7 +1186,7 @@ fn serve_cmd(dir: &Path, args: &[String]) -> ExitCode {
 	let effective_draft = if eng.has_drafter() { draft_n } else { 0 };
 	let defaults =
 		sampler::SampleParams { temperature: 1.0, top_k: 20, top_p: 0.95, min_p: 0.0, seed: 0 };
-	let (jobs, rx) = std::sync::mpsc::channel();
+	let (jobs, rx) = sched::job_queue(num("--queue", 32).max(1));
 	let template = match chat::ChatTemplate::from_model_dir(dir) {
 		Ok(t) => t,
 		Err(e) => {
