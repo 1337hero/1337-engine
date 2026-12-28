@@ -259,9 +259,9 @@ pub fn handle_sync(
 			Event::Text(t) => {
 				let (r, c) = split.push(&t, false);
 				reasoning.push_str(&r);
-				let (safe, found) = tool_parser.push(&c, false);
-				content.push_str(&safe);
-				calls.extend(found);
+				let parsed = tool_parser.push(&c);
+				content.push_str(&parsed.text);
+				calls.extend(parsed.calls);
 			}
 			Event::Logprobs(_) => {}
 			Event::Done(d) => done_info = Some(d),
@@ -270,9 +270,10 @@ pub fn handle_sync(
 	}
 	let (r, c) = split.push("", true);
 	reasoning.push_str(&r);
-	let (safe, found) = tool_parser.push(&c, true);
-	content.push_str(&safe);
-	calls.extend(found);
+	let mut parsed = tool_parser.push(&c);
+	parsed.extend(tool_parser.finish());
+	content.push_str(&parsed.text);
+	calls.extend(parsed.calls);
 	let Some(d) = done_info else {
 		return Err(Error::Stopped);
 	};
@@ -354,9 +355,9 @@ pub fn handle_stream(
 			Event::Text(t) => {
 				let (r, c) = split.push(&t, false);
 				reasoning.push_str(&r);
-				let (safe, found) = tool_parser.push(&c, false);
-				calls.extend(found);
-				text_delta!(safe);
+				let parsed = tool_parser.push(&c);
+				calls.extend(parsed.calls);
+				text_delta!(parsed.text);
 			}
 			Event::Logprobs(_) => {}
 			Event::Done(d) => done_info = Some(d),
@@ -368,9 +369,10 @@ pub fn handle_stream(
 	}
 	let (r, c) = split.push("", true);
 	reasoning.push_str(&r);
-	let (safe, found) = tool_parser.push(&c, true);
-	calls.extend(found);
-	text_delta!(safe);
+	let mut parsed = tool_parser.push(&c);
+	parsed.extend(tool_parser.finish());
+	calls.extend(parsed.calls);
+	text_delta!(parsed.text);
 	flush_reasoning!();
 
 	let Some(d) = done_info else {

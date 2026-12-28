@@ -187,9 +187,9 @@ pub fn handle_sync(
 			Event::Text(t) => {
 				let (r, c) = split.push(&t, false);
 				reasoning.push_str(&r);
-				let (safe_text, found) = tool_parser.push(&c, false);
-				content.push_str(&safe_text);
-				calls.extend(found);
+				let parsed = tool_parser.push(&c);
+				content.push_str(&parsed.text);
+				calls.extend(parsed.calls);
 			}
 			Event::Logprobs(l) => {
 				if let Some(tok) = logprobs {
@@ -203,9 +203,10 @@ pub fn handle_sync(
 
 	let (r, c) = split.push("", true);
 	reasoning.push_str(&r);
-	let (safe_text, found) = tool_parser.push(&c, true);
-	content.push_str(&safe_text);
-	calls.extend(found);
+	let mut parsed = tool_parser.push(&c);
+	parsed.extend(tool_parser.finish());
+	content.push_str(&parsed.text);
+	calls.extend(parsed.calls);
 
 	let Some(d) = done_info else {
 		return Err(Error::Stopped);
@@ -302,11 +303,11 @@ pub fn handle_stream(
 				if !r.is_empty() {
 					send(&mut conn, &chunk(json!({"reasoning_content": r}), Value::Null, &mut scored))?;
 				}
-				let (safe_text, calls) = tool_parser.push(&c, false);
-				if !safe_text.is_empty() {
-					send(&mut conn, &chunk(json!({"content": safe_text}), Value::Null, &mut scored))?;
+				let parsed = tool_parser.push(&c);
+				if !parsed.text.is_empty() {
+					send(&mut conn, &chunk(json!({"content": parsed.text}), Value::Null, &mut scored))?;
 				}
-				all_calls.extend(calls);
+				all_calls.extend(parsed.calls);
 			}
 			Event::Logprobs(l) => {
 				if let Some(tok) = logprobs {
@@ -318,9 +319,10 @@ pub fn handle_stream(
 				if !r.is_empty() {
 					send(&mut conn, &chunk(json!({"reasoning_content": r}), Value::Null, &mut scored))?;
 				}
-				let (safe_text, _) = tool_parser.push(&c, true);
-				if !safe_text.is_empty() {
-					send(&mut conn, &chunk(json!({"content": safe_text}), Value::Null, &mut scored))?;
+				let mut parsed = tool_parser.push(&c);
+				parsed.extend(tool_parser.finish());
+				if !parsed.text.is_empty() {
+					send(&mut conn, &chunk(json!({"content": parsed.text}), Value::Null, &mut scored))?;
 				}
 				send(&mut conn, &openai_error_body(&e))?;
 				break;
@@ -330,11 +332,12 @@ pub fn handle_stream(
 				if !r.is_empty() {
 					send(&mut conn, &chunk(json!({"reasoning_content": r}), Value::Null, &mut scored))?;
 				}
-				let (safe_text, calls) = tool_parser.push(&c, true);
-				if !safe_text.is_empty() {
-					send(&mut conn, &chunk(json!({"content": safe_text}), Value::Null, &mut scored))?;
+				let mut parsed = tool_parser.push(&c);
+				parsed.extend(tool_parser.finish());
+				if !parsed.text.is_empty() {
+					send(&mut conn, &chunk(json!({"content": parsed.text}), Value::Null, &mut scored))?;
 				}
-				all_calls.extend(calls);
+				all_calls.extend(parsed.calls);
 
 				if !all_calls.is_empty() {
 					let mut tc = tool_calls_to_openai(&all_calls);
