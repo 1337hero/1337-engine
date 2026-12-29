@@ -74,8 +74,10 @@ pub(super) struct KvPool {
 impl KvPool {
 	fn new(n_slots: usize, max_ctx: usize) -> Self {
 		let pages_per_slot = max_ctx.div_ceil(KV_PAGE_TOKENS) + 1;
-		// One spare page per slot absorbs per-slot rounding against the scheduler's token accounting.
-		let pages_total = max_ctx.div_ceil(KV_PAGE_TOKENS) + n_slots;
+		// The scheduler counts tokens; a slot's pages can exceed them by a partial page plus the
+		// rows of a rejected draft (15 + 7 tokens), so each shared slot gets two spare pages.
+		let spare_pages = if n_slots == 1 { 1 } else { 2 * n_slots };
+		let pages_total = max_ctx.div_ceil(KV_PAGE_TOKENS) + spare_pages;
 		let mut slot_pages = vec![Vec::new(); n_slots];
 		let mut free: Vec<i32> = Vec::new();
 		let mut holds = vec![0u32; pages_total];
@@ -2730,7 +2732,7 @@ mod kv_pool_tests {
 
 	#[test]
 	fn pinned_pages_shared_with_a_slot_are_not_charged_twice() {
-		// Two slots and a 32-token context: pages_per_slot 3, pages_total 4.
+		// Two slots and a 32-token context: pages_per_slot 3, pages_total 6.
 		let mut kv = KvPool::new(2, 32);
 		kv.prepare(0, 17).unwrap();
 		let pinned = kv.pin_pages(0, 1);
@@ -2777,11 +2779,11 @@ mod kv_pool_tests {
 
 	#[test]
 	fn restore_slot_reuses_slots_own_unpinned_page_when_free_list_is_empty() {
-		// Two slots and a 32-token context: pages_total = 4.
+		// Two slots and a 32-token context: pages_total = 6.
 		let mut kv = KvPool::new(2, 32);
-		kv.prepare(0, 32).unwrap(); // 2 pages held by slot 0
+		kv.prepare(0, 48).unwrap(); // 3 pages held by slot 0
 		let pinned = kv.pin_pages(0, 1);
-		kv.prepare(1, 32).unwrap(); // 2 pages held by slot 1 -> free list is now empty
+		kv.prepare(1, 48).unwrap(); // 3 pages held by slot 1 -> free list is now empty
 		assert!(kv.free.is_empty());
 		assert!(kv.slot_would_free_a_page(0));
 
@@ -2790,5 +2792,14 @@ mod kv_pool_tests {
 		let tail = kv.restore_slot(0, &pinned, true);
 		assert!(tail.is_some());
 		assert_eq!(kv.slot_pages[0].len(), 2);
+	}
+
+	#[test]
+	fn kv_pool_covers_rows_stranded_by_rejected_drafts() {
+		let mut kv = KvPool::new(4, 256);
+		for slot in 0..3 {
+			assert!(kv.prepare(slot, 17).unwrap().is_some());
+		}
+		assert!(kv.prepare(3, 225).unwrap().is_some());
 	}
 }

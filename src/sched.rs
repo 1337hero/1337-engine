@@ -774,6 +774,7 @@ impl<E: ServeBackend> Driver<E> {
 		let a = slot.active.as_mut().expect("driver steps only active slots");
 		let prev_last = a.last;
 		let mut finish = None;
+		let mut stop_at = None;
 		let mut used = 0;
 		let mut logprobs = logprobs.into_iter();
 		for &t in toks {
@@ -810,6 +811,11 @@ impl<E: ServeBackend> Driver<E> {
 				}
 			}
 			a.last = Some(t);
+			drain_complete_utf8(&mut a.pending, &mut a.text);
+			stop_at = earliest_stop(a);
+			if stop_at.is_some() {
+				break;
+			}
 			if a.n_gen >= a.job.max_tokens {
 				finish = Some("length");
 				break;
@@ -823,17 +829,13 @@ impl<E: ServeBackend> Driver<E> {
 			slot.cached.push(prev_last.expect("decode enters with a sampled token"));
 			slot.cached.extend(&toks[..used - 1]);
 		}
-		// Move complete UTF-8 into the text buffer.
-		drain_complete_utf8(&mut a.pending, &mut a.text);
-
 		let mut ok = true;
 		// Unsent text always covers the last `hold` bytes, so a stop string can only start there.
 		let hold = a.job.stop.iter().map(|s| s.len()).max().unwrap_or(0);
-		if let Some(pos) = a.job.stop.iter().filter_map(|s| a.text[a.sent..].find(s.as_str())).min() {
-			a.text.truncate(a.sent + pos);
+		if let Some(kept) = stop_at {
+			a.text.truncate(kept);
 			a.pending.clear();
 			// Tokens that begin inside the stop string were never part of the output.
-			let kept = a.text.len();
 			a.held_logprobs.retain(|&(start, _)| start < kept);
 			a.held_specials.retain(|s| s.end <= kept);
 			finish = Some("stop");
@@ -1001,6 +1003,10 @@ impl<E: ServeBackend> Driver<E> {
 	}
 }
 
+fn earliest_stop(a: &Active) -> Option<usize> {
+	a.job.stop.iter().filter_map(|s| a.text[a.sent..].find(s.as_str()).map(|pos| a.sent + pos)).min()
+}
+
 /// Move complete UTF-8 prefixes (and complete invalid sequences) from `pending` into `text`,
 /// leaving only a trailing incomplete multi-byte UTF-8 prefix in `pending`.
 fn drain_complete_utf8(pending: &mut Vec<u8>, text: &mut String) {
@@ -1097,8 +1103,8 @@ mod tests {
 	impl ServeBackend for ScriptedBackend {
 		fn reset(&mut self, _: usize) {}
 		fn accept(&mut self, _: usize, _: usize) {}
-		fn draft(&mut self, lasts: &[(usize, u32)], _: usize) -> Result<Vec<Vec<u32>>, Error> {
-			Ok(vec![Vec::new(); lasts.len()])
+		fn draft(&mut self, lasts: &[(usize, u32)], n: usize) -> Result<Vec<Vec<u32>>, Error> {
+			Ok(lasts.iter().map(|_| self.script.iter().take(n).copied().collect()).collect())
 		}
 		fn step(&mut self, groups: &[(usize, &[u32], StepMode)]) -> Result<Vec<RowOut>, Error> {
 			self.last_tokens.clear();
@@ -1139,6 +1145,13 @@ mod tests {
 	fn run_script(
 		tok: Tokenizer, script: Vec<u32>, stop: Vec<String>, logprobs: Option<usize>,
 	) -> (Vec<OutEv>, Vec<u32>, &'static str) {
+		let (events, logprobs, reason, _) = run_script_with_drafts(tok, script, stop, logprobs, 0);
+		(events, logprobs, reason)
+	}
+
+	fn run_script_with_drafts(
+		tok: Tokenizer, script: Vec<u32>, stop: Vec<String>, logprobs: Option<usize>, draft_n: usize,
+	) -> (Vec<OutEv>, Vec<u32>, &'static str, usize) {
 		let vocab = tok.vocab_size();
 		let max_tokens = script.len().max(1);
 		let (tx, rx) = job_queue(4);
@@ -1157,12 +1170,13 @@ mod tests {
 			ScriptedBackend::new(script, vocab),
 			tok,
 			1,
-			Config { draft_n: 0, ctx: 256, chunk: 16 },
+			Config { draft_n, ctx: 256, chunk: 16 },
 		);
 		let handle = std::thread::spawn(move || driver.run(rx));
 		let mut out = Vec::new();
 		let mut lp_ids = Vec::new();
 		let mut reason = "";
+		let mut completion_tokens = 0;
 		while let Ok(ev) = ev_rx.recv() {
 			match ev {
 				Event::Text(s) => out.push(OutEv::Text(s)),
@@ -1170,6 +1184,7 @@ mod tests {
 				Event::Logprobs(l) => lp_ids.extend(l.into_iter().map(|lp| lp.token)),
 				Event::Done(d) => {
 					reason = d.finish_reason;
+					completion_tokens = d.completion_tokens;
 					break;
 				}
 				Event::Error(e) => panic!("unexpected driver error: {e:?}"),
@@ -1177,7 +1192,7 @@ mod tests {
 		}
 		drop(tx);
 		handle.join().unwrap();
-		(out, lp_ids, reason)
+		(out, lp_ids, reason, completion_tokens)
 	}
 
 	fn test_tok() -> (Tokenizer, u32, u32, u32) {
@@ -1290,6 +1305,23 @@ mod tests {
 		assert_eq!(reason, "length");
 		assert!(events.contains(&OutEv::Special(open, "<tool_call>".into())));
 		assert!(events.contains(&OutEv::Special(close, "</tool_call>".into())));
+	}
+
+	#[test]
+	fn drafting_changes_neither_the_stop_text_nor_completion_tokens() {
+		for draft_n in [0, 7] {
+			let (tok, _, _, _) = test_tok();
+			let (events, _, reason, completion_tokens) = run_script_with_drafts(
+				tok,
+				bytes("abcdefghijklmnop"),
+				vec!["bcde".into(), "cd".into()],
+				None,
+				draft_n,
+			);
+			assert_eq!(events, vec![OutEv::Text("ab".into())], "draft_n={draft_n}");
+			assert_eq!(reason, "stop", "draft_n={draft_n}");
+			assert_eq!(completion_tokens, 4, "draft_n={draft_n}");
+		}
 	}
 
 	#[test]

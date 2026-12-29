@@ -29,12 +29,7 @@ pub fn parse_request(
 	let messages = convert_messages_to_openai(req)?;
 	let tools = if tools_allowed(req)? { convert_tools(req.get("tools")) } else { None };
 
-	// The Messages API thinks only when asked: {"type": "enabled", ...} turns it on, and a
-	// request without a `thinking` field gets none, whatever the server's own default is.
-	let mut kwargs = default_kwargs.clone();
-	kwargs.remove("reasoning_effort");
-	let wants_thinking = req.pointer("/thinking/type").and_then(Value::as_str) == Some("enabled");
-	kwargs.insert("enable_thinking".into(), Value::Bool(wants_thinking));
+	let kwargs = template_kwargs(req, default_kwargs);
 
 	let prompt = Prompt::Ids(template.encode(tok, &messages, tools.as_ref(), &kwargs)?);
 	let thinking_enabled = template.thinking_enabled(&kwargs);
@@ -58,6 +53,16 @@ pub fn parse_request(
 		tools: ToolSchemas::new(tools.as_ref()),
 		logprobs: None,
 	})
+}
+
+fn template_kwargs(req: &Value, default_kwargs: &Map<String, Value>) -> Map<String, Value> {
+	// The Messages API thinks only when asked: {"type": "enabled", ...} turns it on, and a
+	// request without a `thinking` field gets none, whatever the server's own default is.
+	let mut kwargs = default_kwargs.clone();
+	kwargs.remove("reasoning_effort");
+	let wants_thinking = req.pointer("/thinking/type").and_then(Value::as_str) == Some("enabled");
+	kwargs.insert("enable_thinking".into(), Value::Bool(wants_thinking));
+	kwargs
 }
 
 /// Convert Anthropic messages format to OpenAI format.
@@ -237,7 +242,7 @@ fn gen_id() -> String {
 
 fn usage(d: &Done) -> Value {
 	json!({
-					"input_tokens": d.prompt_tokens,
+					"input_tokens": d.prompt_tokens.saturating_sub(d.cached_tokens),
 					"output_tokens": d.completion_tokens,
 					"cache_creation_input_tokens": 0,
 					"cache_read_input_tokens": d.cached_tokens
@@ -438,7 +443,7 @@ impl StreamBlocks {
 					"stop_reason": stop_reason(d, !self.calls.is_empty()),
 					"stop_sequence": Value::Null
 				},
-				"usage": {"output_tokens": d.completion_tokens}
+				"usage": usage(d)
 			}),
 		)?;
 		send_sse(conn, "message_stop", &json!({"type": "message_stop"}))
@@ -504,15 +509,8 @@ pub fn count_tokens(
 	req: &Value, template: &ChatTemplate, tok: &Tokenizer, default_kwargs: &Map<String, Value>,
 ) -> Result<Value, Error> {
 	let messages = convert_messages_to_openai(req)?;
-	let tools = convert_tools(req.get("tools"));
-
-	let mut kwargs = default_kwargs.clone();
-	if let Some(thinking) = req.get("thinking")
-		&& let Some(enabled) = thinking.get("enabled").and_then(Value::as_bool)
-	{
-		kwargs.remove("reasoning_effort");
-		kwargs.insert("enable_thinking".into(), Value::Bool(enabled));
-	}
+	let tools = if tools_allowed(req)? { convert_tools(req.get("tools")) } else { None };
+	let kwargs = template_kwargs(req, default_kwargs);
 
 	let tokens = template.encode(tok, &messages, tools.as_ref(), &kwargs)?;
 

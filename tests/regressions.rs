@@ -378,6 +378,93 @@ fn done() -> sched::Done {
 		accepted: 0,
 	}
 }
+
+#[test]
+fn anthropic_count_tokens_uses_the_messages_prompt() {
+	let tok = byte_tok();
+	let template = chat::ChatTemplate::qwen4();
+	let default_kwargs = serde_json::json!({"reasoning_effort": "high"}).as_object().unwrap().clone();
+	let base = serde_json::json!({"messages": [{"role": "user", "content": "A"}], "max_tokens": 1});
+	for extra in [
+		serde_json::json!({}),
+		serde_json::json!({"thinking": {"type": "enabled", "budget_tokens": 1024}}),
+		serde_json::json!({"thinking": {"type": "disabled"}}),
+		serde_json::json!({"tools": [{"name": "f", "input_schema": {"type": "object"}}]}),
+		serde_json::json!({
+			"tool_choice": {"type": "none"},
+			"tools": [{"name": "f", "input_schema": {"type": "object"}}]
+		}),
+	] {
+		let mut req = base.clone();
+		req.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+		let counted = api::anthropic::count_tokens(&req, &template, &tok, &default_kwargs).unwrap();
+		let parsed =
+			api::anthropic::parse_request(&req, &template, &tok, &default_kwargs, &defaults()).unwrap();
+		assert_eq!(
+			counted["input_tokens"].as_u64().unwrap() as usize,
+			parsed.prompt.to_ids(&tok).len(),
+			"{req}"
+		);
+	}
+}
+
+#[test]
+fn anthropic_usage_excludes_cached_tokens() {
+	let mut d = done();
+	d.prompt_tokens = 207;
+	d.cached_tokens = 129;
+	d.completion_tokens = 3;
+	let response = api::anthropic::handle_sync(
+		vec![sched::Event::Done(d)],
+		"test",
+		text_parser(api::internal::Thinking::Disabled, Default::default()),
+	)
+	.unwrap();
+	assert_eq!(
+		response["usage"],
+		serde_json::json!({
+			"input_tokens": 78,
+			"output_tokens": 3,
+			"cache_creation_input_tokens": 0,
+			"cache_read_input_tokens": 129
+		})
+	);
+}
+
+#[test]
+fn anthropic_stream_reports_full_usage() {
+	let mut d = done();
+	d.prompt_tokens = 207;
+	d.cached_tokens = 129;
+	d.completion_tokens = 3;
+	let wire = stream_wire(
+		|conn, rx| {
+			api::anthropic::handle_stream(
+				conn,
+				rx,
+				"test",
+				text_parser(api::internal::Thinking::Disabled, Default::default()),
+			)
+			.unwrap()
+		},
+		vec![sched::Event::Done(d)],
+	);
+	let delta = wire
+		.lines()
+		.filter_map(|l| l.strip_prefix("data: "))
+		.filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+		.find(|v| v["type"] == "message_delta")
+		.unwrap();
+	assert_eq!(
+		delta["usage"],
+		serde_json::json!({
+			"input_tokens": 78,
+			"output_tokens": 3,
+			"cache_creation_input_tokens": 0,
+			"cache_read_input_tokens": 129
+		})
+	);
+}
 #[test]
 fn streaming_tool_calls_have_indexes() {
 	use std::io::Read;
@@ -1905,8 +1992,12 @@ fn done_accepted_counts_drafts_on_final_speculative_step() {
 	}
 
 	let (tx, rx) = sched::job_queue(8);
-	let driver =
-		sched::Driver::new(DraftingEngine, byte_tok(), 1, sched::Config { draft_n: 2, ctx: 64, chunk: 16 });
+	let driver = sched::Driver::new(
+		DraftingEngine,
+		byte_tok(),
+		1,
+		sched::Config { draft_n: 2, ctx: 64, chunk: 16 },
+	);
 	let thread = std::thread::spawn(move || driver.run(rx));
 
 	let recv_done = |out: &mut std::sync::mpsc::Receiver<sched::Event>| loop {
