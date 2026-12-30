@@ -279,7 +279,11 @@ pub(super) fn load_plain8_rows(
 	};
 	let mut os_sub = os_all.as_ref().map(|_| Vec::<u32>::with_capacity(total_rows / 32));
 	for &(r0, r1) in row_ranges {
-		let sub_span = Span { offset: u8_part.offset + (r0 * cols) as u64, len: (r1 - r0) * cols };
+		let sub_span = Span {
+			shard: u8_part.shard,
+			offset: u8_part.offset + (r0 * cols) as u64,
+			len: (r1 - r0) * cols,
+		};
 		let chunk = fq.read_span(sub_span).map_err(|e| format!("{name}: {e}"))?;
 		u8_sub.extend_from_slice(&chunk);
 		sr_sub.extend_from_slice(slice(&sr_all, r0..r1, name, "s_row rows")?);
@@ -416,6 +420,7 @@ pub(super) fn load_plain8_concat_rows(
 		for &(r0, r1) in ranges {
 			let byte_off = r0.checked_mul(cols).ok_or_else(|| format!("{name}: row offset overflow"))?;
 			let sub_span = Span {
+				shard: u8_part.shard,
 				offset: u8_part
 					.offset
 					.checked_add(byte_off as u64)
@@ -837,7 +842,7 @@ mod tests {
 	use super::*;
 
 	fn span(len: usize) -> Span {
-		Span { offset: 0, len }
+		Span { shard: 0, offset: 0, len }
 	}
 
 	#[test]

@@ -41,6 +41,21 @@ pub enum CodeName {
 	T4,
 	T5,
 	T6,
+	Fq0p5,
+	Fq0p75,
+	Fq1,
+	Fq1p25,
+	Fq1p5,
+	Fq1p75,
+	Fq2,
+	Fq2p5,
+	Fq3,
+	Fq3p5,
+	Fq4,
+	Fq4p5,
+	Fq5,
+	Fq5p5,
+	Fq6,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +83,37 @@ impl CodeType {
 			"t4" => Self::split(CodeName::T4, 32, 16, 32, 7296, 8, 2, false, 1, 4),
 			"t5" => Self::split(CodeName::T5, 32, 20, 40, 29312, 8, 3, false, 4, 7),
 			"t6" => Self::split(CodeName::T6, 32, 24, 48, 28800, 8, 4, false, 4, 3),
+			_ => return None,
+		})
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	/// FITQ 2.0 ladder (`FORMAT.md` §2): `(V, L, kS_c, f_bits, sc, delta, W, centre*256)`.
+	/// `ks` is the total `kS_c + V * f_bits`; `is_q2` marks the Q2 coarse family.
+	const fn fq(
+		name: CodeName, v: usize, l: usize, ks_c: usize, f_bits: usize, is_q2: bool, sc: u32, delta: u32,
+		w: usize, c256: u32,
+	) -> Self {
+		Self { name, v, l, ks: ks_c + v * f_bits, w, c256, ks_c, f_bits, is_q2, sc, delta }
+	}
+
+	pub fn from_str_v2(s: &str) -> Option<Self> {
+		Some(match s {
+			"fq0p5" => Self::fq(CodeName::Fq0p5, 16, 32, 8, 0, false, 1, 0, 4, 384),
+			"fq0p75" => Self::fq(CodeName::Fq0p75, 16, 32, 12, 0, false, 1, 0, 6, 256),
+			"fq1" => Self::fq(CodeName::Fq1, 8, 32, 8, 0, false, 1, 0, 8, 1920),
+			"fq1p25" => Self::fq(CodeName::Fq1p25, 8, 32, 10, 0, true, 1, 0, 10, 3840),
+			"fq1p5" => Self::fq(CodeName::Fq1p5, 8, 32, 12, 0, true, 1, 0, 12, 3840),
+			"fq1p75" => Self::fq(CodeName::Fq1p75, 4, 32, 7, 0, true, 1, 0, 14, 3840),
+			"fq2" => Self::fq(CodeName::Fq2, 4, 32, 8, 0, false, 1, 0, 16, 5760),
+			"fq2p5" => Self::fq(CodeName::Fq2p5, 4, 32, 10, 0, false, 1, 0, 20, 5760),
+			"fq3" => Self::fq(CodeName::Fq3, 4, 32, 8, 1, true, 1, 8, 24, 4864),
+			"fq3p5" => Self::fq(CodeName::Fq3p5, 4, 24, 6, 2, true, 1, 4, 28, 5376),
+			"fq4" => Self::fq(CodeName::Fq4, 4, 32, 8, 2, false, 1, 4, 32, 7296),
+			"fq4p5" => Self::fq(CodeName::Fq4p5, 4, 32, 10, 2, false, 1, 4, 36, 7296),
+			"fq5" => Self::fq(CodeName::Fq5, 4, 32, 8, 3, false, 4, 7, 40, 29312),
+			"fq5p5" => Self::fq(CodeName::Fq5p5, 4, 24, 6, 4, false, 3, 4, 44, 24960),
+			"fq6" => Self::fq(CodeName::Fq6, 4, 32, 8, 4, false, 3, 4, 48, 30720),
 			_ => return None,
 		})
 	}
@@ -365,29 +411,90 @@ pub fn unrotate_in_place(
 	data.copy_from_slice(&orig);
 }
 
-pub(crate) fn sha256_hex(data: &[u8]) -> String {
-	const K: [u32; 64] = [
-		0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-		0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-		0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-		0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-		0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-		0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-		0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-		0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-	];
-	let mut h: [u32; 8] =
-		[0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
-	let bit_len = (data.len() as u64) * 8;
-	let mut msg = data.to_vec();
-	msg.push(0x80);
-	while (msg.len() % 64) != 56 {
-		msg.push(0);
+pub(crate) struct Sha256 {
+	h: [u32; 8],
+	buf: [u8; 64],
+	buf_len: usize,
+	total: u64,
+}
+
+impl Sha256 {
+	pub(crate) fn new() -> Self {
+		Self {
+			h: [
+				0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+			],
+			buf: [0; 64],
+			buf_len: 0,
+			total: 0,
+		}
 	}
-	msg.extend_from_slice(&bit_len.to_be_bytes());
-	for chunk in msg.as_chunks::<64>().0 {
+
+	pub(crate) fn update(&mut self, mut data: &[u8]) {
+		self.total = self.total.wrapping_add(data.len() as u64);
+		if self.buf_len > 0 {
+			let take = (64 - self.buf_len).min(data.len());
+			self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+			self.buf_len += take;
+			data = &data[take..];
+			if self.buf_len == 64 {
+				let block = self.buf;
+				Self::compress(&mut self.h, &block);
+				self.buf_len = 0;
+			}
+			if data.is_empty() {
+				return;
+			}
+		}
+		while data.len() >= 64 {
+			Self::compress(&mut self.h, &data[..64]);
+			data = &data[64..];
+		}
+		self.buf[..data.len()].copy_from_slice(data);
+		self.buf_len = data.len();
+	}
+
+	pub(crate) fn finish(mut self) -> String {
+		let bit_len = self.total.wrapping_mul(8);
+		self.update(&[0x80]);
+		while self.buf_len != 56 {
+			self.update(&[0]);
+		}
+		let mut len_bytes = [0u8; 8];
+		len_bytes.copy_from_slice(&bit_len.to_be_bytes());
+		// Feed the length directly: update() would count it in `total`, but `total`
+		// is no longer read after this point.
+		for chunk in len_bytes.chunks(64 - self.buf_len) {
+			self.buf[self.buf_len..self.buf_len + chunk.len()].copy_from_slice(chunk);
+			self.buf_len += chunk.len();
+			if self.buf_len == 64 {
+				let block = self.buf;
+				Self::compress(&mut self.h, &block);
+				self.buf_len = 0;
+			}
+		}
+		let mut out = String::with_capacity(64);
+		for word in self.h {
+			use std::fmt::Write;
+			let _ = write!(&mut out, "{word:08x}");
+		}
+		out
+	}
+
+	fn compress(h: &mut [u32; 8], chunk: &[u8]) {
+		debug_assert_eq!(chunk.len(), 64);
+		const K: [u32; 64] = [
+			0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+			0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+			0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+			0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+			0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+			0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+			0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+			0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+		];
 		let mut w = [0u32; 64];
-		for (dst, &word) in w[..16].iter_mut().zip(chunk.as_chunks::<4>().0) {
+		for (dst, &word) in w[..16].iter_mut().zip(chunk[..64].as_chunks::<4>().0) {
 			*dst = u32::from_be_bytes(word);
 		}
 		for i in 16..64 {
@@ -395,7 +502,7 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
 			let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
 			w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
 		}
-		let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+		let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
 		for i in 0..64 {
 			let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
 			let ch = (e & f) ^ ((!e) & g);
@@ -416,10 +523,32 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
 			*dst = dst.wrapping_add(add);
 		}
 	}
-	let mut out = String::with_capacity(64);
-	for word in h {
-		use std::fmt::Write;
-		let _ = write!(&mut out, "{word:08x}");
+}
+
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
+	let mut h = Sha256::new();
+	h.update(data);
+	h.finish()
+}
+
+#[cfg(test)]
+mod sha256_tests {
+	use super::*;
+
+	#[test]
+	fn sha256_streaming_matches_known_digests() {
+		assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+		assert_eq!(
+			sha256_hex(b"abc"),
+			"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+		);
+		let data = vec![b'a'; 100_000];
+		assert_eq!(sha256_hex(&data), "6d1cf22d7cc09b085dfc25ee1a1f3ae0265804c607bc2074ad253bcc82fd81ee");
+		// chunked updates must agree with one-shot
+		let mut h = Sha256::new();
+		for chunk in data.chunks(7) {
+			h.update(chunk);
+		}
+		assert_eq!(h.finish(), sha256_hex(&data));
 	}
-	out
 }

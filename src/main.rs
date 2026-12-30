@@ -73,7 +73,8 @@ fn main() -> ExitCode {
 }
 
 fn resolve_model_dir(path: &Path) -> Option<PathBuf> {
-	if path.is_dir() && path.join("model.fitq").exists() {
+	if path.is_dir() && (path.join("model.fitq").exists() || path.join("fitq_manifest.json").exists())
+	{
 		return Some(path.to_path_buf());
 	}
 	if path.extension().and_then(|s| s.to_str()) == Some("fitq") {
@@ -149,7 +150,7 @@ fn auto_drafter_path(dir: &Path, args: &[String]) -> Option<PathBuf> {
 	dir
 		.parent()
 		.map(|p| p.join("Qwen4-35B-A3B-DFlash2-FITQ-t6"))
-		.filter(|p| p.join("drafter.fitq").exists())
+		.filter(|p| p.join("drafter.fitq").exists() || p.join("fitq_manifest.json").exists())
 }
 
 fn dispatch(cmd: &str, dir: &Path, args: &[String]) -> ExitCode {

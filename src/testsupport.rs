@@ -12,6 +12,7 @@
 //! | `QWEN38_MODEL_DIR` | Qwen3.8-27B-FITQ directory |
 //! | `QWEN38_HF_DIR` | HF Signal-3.8-27B directory (tokenizer and chat tests) |
 //! | `FITQ_VECTORS_DIR` | FITQ conformance vectors directory |
+//! | `FITQ_VECTORS2_DIR` | upstream FITQ 2.0 `vectors_v2` directory |
 //! | `QSA_ORACLE_DIR` | oracle dump directory (default `<temp>/qsa_oracle`) |
 //! | `QWEN38_TOK_GOLDEN` | Qwen3.8 tokenizer/chat golden file (default `<temp>/qwen38_tok_golden.json`) |
 //! | `QWEN4_TOK_GOLDEN` | Qwen4 tokenizer/chat golden file (default `<temp>/qwen4_tok_golden.json`) |

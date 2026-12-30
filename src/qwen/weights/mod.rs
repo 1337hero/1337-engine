@@ -648,7 +648,7 @@ mod tests {
 			layer: 0,
 			role: "weight".into(),
 			shape: shape.to_vec(),
-			kind: RecordKind::Exact { dtype: "BF16".into(), data: Span { offset: 0, len: 0 } },
+			kind: RecordKind::Exact { dtype: "BF16".into(), data: Span { shard: 0, offset: 0, len: 0 } },
 		}
 	}
 

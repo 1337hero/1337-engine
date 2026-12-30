@@ -1,10 +1,12 @@
-//! FITQ v1 container reader (`FORMAT.md` §§3–5).
+//! FITQ container reader: v1 `.fitq` files and v2 `fitq_manifest.json` + sharded
+//! `safetensors` folders.
 //!
-//! Opens either a `.fitq` file or a model directory holding a single `*.fitq` plus
-//! companion config/tokenizer files. Tensor parts are read via `pread` on demand so
-//! multi-tens-of-gigabyte checkpoints stream straight to GPU without pinning page cache.
+//! Tensor parts are read via `pread` on demand so multi-tens-of-gigabyte checkpoints
+//! stream straight to GPU without pinning page cache. v2 packed/plain8 decoding lands
+//! with the `fq` codec; until then those records open but refuse to decode.
 
 pub mod codec;
+mod v2;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -20,6 +22,9 @@ pub const FITQ_MAGIC: &[u8; 4] = b"FITQ";
 
 #[derive(Debug, Clone, Copy)]
 pub struct Span {
+	/// Shard index into `meta.shards` (always 0 for v1).
+	pub shard: usize,
+	/// Byte offset relative to the shard's data start (`payload_offset` for v1).
 	pub offset: u64,
 	pub len: usize,
 }
@@ -74,10 +79,37 @@ pub struct TensorRec {
 	pub kind: RecordKind,
 }
 
+impl TensorRec {
+	fn part_spans(&self) -> Vec<(&'static str, Span)> {
+		match &self.kind {
+			RecordKind::Packed { s_row, streams, out_signs, .. } => {
+				let mut v = vec![("s_row", *s_row), ("streams", *streams)];
+				if let Some(sp) = out_signs {
+					v.push(("out_signs", *sp));
+				}
+				v
+			}
+			RecordKind::Plain8 { s_row, u8_part, out_signs, .. } => {
+				let mut v = vec![("s_row", *s_row), ("u8", *u8_part)];
+				if let Some(sp) = out_signs {
+					v.push(("out_signs", *sp));
+				}
+				v
+			}
+			RecordKind::Int8Row { scale, u8_part } => vec![("scale", *scale), ("u8", *u8_part)],
+			RecordKind::PackedRow { scale, streams, .. } => vec![("scale", *scale), ("streams", *streams)],
+			RecordKind::Exact { data, .. } => vec![("data", *data)],
+			RecordKind::Signs { bits, .. } => vec![("bits", *bits)],
+		}
+	}
+}
+
 pub struct Fitq {
 	pub path: PathBuf,
 	pub folder: PathBuf,
-	file: File,
+	pub version: u32,
+	files: Vec<File>,
+	data_offsets: Vec<u64>,
 	pub file_len: u64,
 	pub payload_offset: u64,
 	pub meta: Value,
@@ -87,6 +119,13 @@ pub struct Fitq {
 impl Fitq {
 	pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
 		let p = path.as_ref();
+		if p.is_dir() && p.join("fitq_manifest.json").is_file() {
+			return v2::open_v2(p);
+		}
+		if p.file_name().is_some_and(|n| n == "fitq_manifest.json") {
+			let folder = p.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
+			return v2::open_v2(&folder);
+		}
 		let (folder, file_path) = if p.is_dir() {
 			let mut fitqs: Vec<PathBuf> = fs::read_dir(p)
 				.map_err(|e| format!("read_dir {}: {e}", p.display()))?
@@ -150,7 +189,17 @@ impl Fitq {
 			tensors.insert(name.clone(), rec);
 		}
 
-		Ok(Self { path: file_path, folder, file, file_len, payload_offset, meta, tensors })
+		Ok(Self {
+			path: file_path,
+			folder,
+			version: 1,
+			files: vec![file],
+			data_offsets: vec![payload_offset],
+			file_len,
+			payload_offset,
+			meta,
+			tensors,
+		})
 	}
 
 	pub fn get(&self, name: &str) -> Result<&TensorRec, String> {
@@ -165,7 +214,9 @@ impl Fitq {
 
 	pub fn read_span_into(&self, span: Span, dst: &mut [u8]) -> io::Result<()> {
 		assert_eq!(dst.len(), span.len);
-		self.file.read_exact_at(dst, self.payload_offset + span.offset)
+		let file =
+			self.files.get(span.shard).ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+		file.read_exact_at(dst, self.data_offsets[span.shard] + span.offset)
 	}
 
 	pub fn decode_signs(&self, name: &str) -> Result<Vec<u8>, String> {
@@ -200,8 +251,54 @@ impl Fitq {
 		Ok(raw.as_chunks::<8>().0.iter().map(|&b| i64::from_le_bytes(b)).collect())
 	}
 
+	/// Refuses v2 `packed`/`plain8`/`packedrow` decoding until the `fq` codec lands;
+	/// v1 records and v2 `exact`/`signs`/`int8row` decode through the same paths.
+	fn check_decodable(&self, name: &str, rec: &TensorRec) -> Result<(), String> {
+		if self.version == 2
+			&& matches!(
+				rec.kind,
+				RecordKind::Packed { .. } | RecordKind::Plain8 { .. } | RecordKind::PackedRow { .. }
+			)
+		{
+			return Err(format!(
+				"{name}: container v2 {:?} decoding lands with the fq codec",
+				std::mem::discriminant(&rec.kind)
+			));
+		}
+		Ok(())
+	}
+
+	/// Verifies `meta.tensor_sha256[name]` over the record's part bytes in sorted
+	/// part-name order. v2 only; callers verify on demand, not on open.
+	pub fn verify_tensor_sha256(&self, name: &str) -> Result<(), String> {
+		if self.version != 2 {
+			return Err(format!("{name}: tensor_sha256 is a container v2 check"));
+		}
+		let rec = self.get(name)?;
+		let expected = self
+			.meta
+			.get("tensor_sha256")
+			.and_then(|m| m.get(name))
+			.and_then(Value::as_str)
+			.ok_or_else(|| format!("{name}: no meta.tensor_sha256 entry"))?;
+		let mut parts = rec.part_spans();
+		parts.sort_by_key(|(part, _)| *part);
+		let mut hasher = codec::Sha256::new();
+		for (_, span) in parts {
+			let mut buf = vec![0u8; span.len];
+			self.read_span_into(span, &mut buf).map_err(|e| format!("{name}: {e}"))?;
+			hasher.update(&buf);
+		}
+		let got = hasher.finish();
+		if got != expected {
+			return Err(format!("{name}: tensor_sha256 {expected} != computed {got}"));
+		}
+		Ok(())
+	}
+
 	pub fn decode_table_rows(&self, name: &str, rows: &[usize]) -> Result<Vec<f32>, String> {
 		let rec = self.get(name)?;
+		self.check_decodable(name, rec)?;
 		let &[n_rows, d] = rec.shape.as_slice() else {
 			return Err(format!("{name}: table shape {:?} is not 2-D", rec.shape));
 		};
@@ -220,7 +317,7 @@ impl Fitq {
 				.offset
 				.checked_add(start as u64)
 				.ok_or_else(|| format!("{name}: row {r} file offset overflows"))?;
-			Ok(Span { offset, len })
+			Ok(Span { shard: part.shard, offset, len })
 		};
 		let mut out = Vec::with_capacity(out_len);
 		match &rec.kind {
@@ -263,6 +360,7 @@ impl Fitq {
 
 	pub fn decode_unrotated_f32(&self, name: &str) -> Result<Vec<f32>, String> {
 		let rec = self.get(name)?;
+		self.check_decodable(name, rec)?;
 		match &rec.kind {
 			RecordKind::Exact { dtype, data } => {
 				let elems = checked_shape_elems(name, &rec.shape)?;
@@ -403,6 +501,7 @@ impl Fitq {
 	/// Reference CPU decode: returns `(rotated_or_table_f32, unrotated_f32)`.
 	pub fn decode_f32(&self, name: &str) -> Result<(Vec<f32>, Vec<f32>), String> {
 		let rec = self.get(name)?;
+		self.check_decodable(name, rec)?;
 		match &rec.kind {
 			RecordKind::Exact { dtype, data } => {
 				let raw = self.read_span(*data).map_err(|e| e.to_string())?;
@@ -538,7 +637,7 @@ fn parse_span(
 	if offset % 64 != 0 || offset.checked_add(len_u64).is_none_or(|e| e > payload_len) {
 		return Err(format!("part {key:?} span [{offset}, {len_u64}] out of bounds"));
 	}
-	Ok(Span { offset, len: len_u64 as usize })
+	Ok(Span { shard: 0, offset, len: len_u64 as usize })
 }
 
 fn parse_record(name: &str, v: &Value, payload_len: u64) -> Result<TensorRec, String> {
