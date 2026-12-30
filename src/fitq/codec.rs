@@ -165,6 +165,28 @@ impl CodeType {
 		}
 	}
 
+	/// Device decoder id (`kernels/fitq.cpp` `fq_code` table) for `fq` codes.
+	pub fn fq_id(self) -> Option<i32> {
+		Some(match self.name {
+			CodeName::Fq0p5 => 0,
+			CodeName::Fq0p75 => 1,
+			CodeName::Fq1 => 2,
+			CodeName::Fq1p25 => 3,
+			CodeName::Fq1p5 => 4,
+			CodeName::Fq1p75 => 5,
+			CodeName::Fq2 => 6,
+			CodeName::Fq2p5 => 7,
+			CodeName::Fq3 => 8,
+			CodeName::Fq3p5 => 9,
+			CodeName::Fq4 => 10,
+			CodeName::Fq4p5 => 11,
+			CodeName::Fq5 => 12,
+			CodeName::Fq5p5 => 13,
+			CodeName::Fq6 => 14,
+			_ => return None,
+		})
+	}
+
 	pub fn centre(self) -> f32 {
 		self.c256 as f32 / 256.0
 	}

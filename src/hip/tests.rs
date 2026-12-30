@@ -882,6 +882,83 @@ fn gpu_plain8_tiled_m64_matches_m16_exact() {
 	unsafe { stream_destroy(s) };
 }
 
+#[test]
+#[ignore = "requires ROCm GPU"]
+fn gpu_plain8_tiled_f32_matches_m64_f32_exact() {
+	set_device(0);
+	let s = stream_create();
+	{
+		let rows = 128usize;
+		let cols = 512usize;
+		let xs = 64usize;
+		let n_blks = cols / 32;
+		let u8_tiled: Vec<u8> = (0..(rows / 16) * n_blks * 32 * 16)
+			.map(|i| ((i.wrapping_mul(37) ^ (i >> 3)) & 0xff) as u8)
+			.collect();
+		let s_row: Vec<f32> = vec![0.5; rows];
+		let xq: Vec<i8> =
+			(0..n_blks * xs * 32).map(|i| ((i.wrapping_mul(13) % 251) as i32 - 125) as i8).collect();
+		let xd: Vec<f32> = (0..n_blks * xs).map(|i| 0.01 + ((i * 19) % 100) as f32 * 0.001).collect();
+
+		let d_w = DevBuf::from_slice(&u8_tiled, s);
+		let d_sr = DevBuf::from_slice(&s_row, s);
+		let d_xq = DevBuf::from_slice(&xq, s);
+		let d_xd = DevBuf::from_slice(&xd, s);
+
+		for n in [64usize, 53usize] {
+			let d_ref = DevBuf::<f32>::new(n * rows);
+			let d_m64 = DevBuf::<f32>::new(n * rows);
+			// SAFETY: all device buffers live on device 0 until `sync(s)`.
+			unsafe {
+				let mut off = 0usize;
+				while off < n {
+					let chunk = (n - off).min(16);
+					fk_plain8_tiled_f32(
+						s,
+						d_w.ptr(),
+						d_sr.ptr(),
+						d_xq.ptr(),
+						d_xd.ptr(),
+						xs as i32,
+						off as i32,
+						d_ref.ptr().add(off * rows),
+						rows as i64,
+						cols as i32,
+						chunk as i32,
+						rows as i32,
+					);
+					off += chunk;
+				}
+				fk_plain8_tiled_m64_f32(
+					s,
+					d_w.ptr(),
+					d_sr.ptr(),
+					d_xq.ptr(),
+					d_xd.ptr(),
+					xs as i32,
+					0,
+					d_m64.ptr(),
+					rows as i64,
+					cols as i32,
+					n as i32,
+					rows as i32,
+				);
+			}
+			let mut h_ref = vec![0.0f32; n * rows];
+			let mut h_m64 = vec![0.0f32; n * rows];
+			// SAFETY: host vecs remain live until `sync(s)`.
+			unsafe {
+				d_ref.download(&mut h_ref, s);
+				d_m64.download(&mut h_m64, s);
+			}
+			sync(s);
+			assert_eq!(h_ref, h_m64, "plain8_tiled_f32 vs m64_f32 diverged at N={n}");
+		}
+	}
+	// SAFETY: `s` was synced above and all device allocations using it have dropped.
+	unsafe { stream_destroy(s) };
+}
+
 fn f16_to_f32(h: u16) -> f32 {
 	let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
 	let exp = (h >> 10) & 0x1f;

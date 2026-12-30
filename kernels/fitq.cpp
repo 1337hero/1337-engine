@@ -575,6 +575,176 @@ static __device__ __forceinline__ v2i decode_fitq_tile_lane(const uint32_t * __r
     return (v2i) {(int) r0, (int) r1};
 }
 
+
+enum FqFamily { FQ_V16_LIN, FQ_V16_TERN, FQ_U4, FQ_Q2, FQ_Q3, FQ_Q4 };
+
+struct FqCode {
+    int v, l, ks_c, f_bits, family, w;
+    uint32_t sc, delta;
+    float centre;
+};
+
+__device__ __forceinline__ const FqCode & fq_code(int id) {
+    static const FqCode codes[15] = {
+        {16, 32, 8,  0, FQ_V16_LIN,  4, 1, 0, 1.5f},
+        {16, 32, 12, 0, FQ_V16_TERN, 6, 1, 0, 1.0f},
+        {8,  32, 8,  0, FQ_U4,       8, 1, 0, 7.5f},
+        {8,  32, 10, 0, FQ_Q2,      10, 1, 0, 15.0f},
+        {8,  32, 12, 0, FQ_Q2,      12, 1, 0, 15.0f},
+        {4,  32, 7,  0, FQ_Q2,      14, 1, 0, 15.0f},
+        {4,  32, 8,  0, FQ_Q3,      16, 1, 0, 22.5f},
+        {4,  32, 10, 0, FQ_Q3,      20, 1, 0, 22.5f},
+        {4,  32, 8,  1, FQ_Q2,      24, 1, 8, 19.0f},
+        {4,  24, 6,  2, FQ_Q2,      28, 1, 4, 21.0f},
+        {4,  32, 8,  2, FQ_Q3,      32, 1, 4, 28.5f},
+        {4,  32, 10, 2, FQ_Q3,      36, 1, 4, 28.5f},
+        {4,  32, 8,  3, FQ_Q3,      40, 4, 7, 114.5f},
+        {4,  24, 6,  4, FQ_Q3,      44, 3, 4, 97.5f},
+        {4,  32, 8,  4, FQ_Q4,      48, 3, 4, 120.0f},
+    };
+    return codes[id];
+}
+
+static __device__ __forceinline__ uint32_t extract_window_code(const uint32_t * wc, int w_c, int b_bits,
+                                                               int ks_c, int l, int t) {
+    const int s0 = ((t + 1) * ks_c + b_bits - l) % b_bits;
+    const int j = s0 / 32, off = s0 % 32;
+    const uint64_t comb = ((uint64_t) wc[j] << 32) | (uint64_t) wc[(j + 1) % w_c];
+    const uint32_t mask = l == 32 ? 0xFFFFFFFFu : ((1u << l) - 1u);
+    return (uint32_t) ((comb >> (64 - off - l)) & mask);
+}
+
+static __device__ __forceinline__ uint32_t extract_fine_code(const uint32_t * wf, int f_bits, int t) {
+    switch (f_bits) {
+        case 1: return (wf[t >> 3] >> (t & 7)) & 0x01010101u;
+        case 2: return (wf[t >> 2] >> (2 * (t & 3))) & 0x03030303u;
+        case 4: return (wf[t >> 1] >> (4 * (t & 1))) & 0x0F0F0F0Fu;
+        default: {
+            const int g = t >> 3, s = t & 7;
+            switch (s) {
+                case 0: return wf[3 * g] & 0x07070707u;
+                case 1: return (wf[3 * g] >> 3) & 0x07070707u;
+                case 2: return wf[3 * g + 1] & 0x07070707u;
+                case 3: return (wf[3 * g + 1] >> 3) & 0x07070707u;
+                case 4: return wf[3 * g + 2] & 0x07070707u;
+                case 5: return (wf[3 * g + 2] >> 3) & 0x07070707u;
+                case 6: return ((wf[3 * g] >> 6) & 0x03030303u) | ((wf[3 * g + 1] >> 4) & 0x04040404u);
+                default: return ((wf[3 * g + 1] >> 7) & 0x01010101u) | ((wf[3 * g + 2] >> 5) & 0x06060606u);
+            }
+        }
+    }
+}
+
+static __device__ __forceinline__ uint32_t nibble_sum_code(uint32_t x) {
+    return x - 15u * ((x >> 4) & 0x0F0F0F0Fu);
+}
+
+/// Per-code tile lane decode for container v2: the 8 values at row `m`, columns
+/// `hi * 8 + 0..7` of a 16x16 input-major tile. Mirrors `codec::decode_ring_into`.
+static __device__ __forceinline__ v2i decode_fitq_tile_lane_code(const uint32_t * __restrict__ tw,
+                                                                 int m, int hi, const FqCode & code) {
+    const int ns = 256 / code.v;
+    const int w_c = (ns * code.ks_c + 31) / 32;
+    const int b_bits = ns * code.ks_c;
+    const uint32_t * wc = tw;
+    const uint32_t * wf = tw + w_c;
+    uint32_t out2[2] = {0u, 0u};
+    int last_t = -1, last_qi = -1;
+    uint32_t last_cw = 0u, last_f = 0u;
+    #pragma unroll
+    for (int e = 0; e < 8; e++) {
+        const int n = m * 16 + hi * 8 + e;
+        const int t = n / code.v;
+        const int v = n % code.v;
+        const int qi = v / 4;
+        if (t != last_t || qi != last_qi) {
+            const uint32_t state = extract_window_code(wc, w_c, b_bits, code.ks_c, code.l, t);
+            static const uint32_t K0[4] = {0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
+            static const uint32_t K1[4] = {0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
+            const uint32_t a = state * K0[t & 3];
+            const uint32_t b = state * K1[t & 3];
+            switch (code.family) {
+                case FQ_V16_LIN: last_cw = (a >> (2 * qi)) & 0x03030303u; break;
+                case FQ_V16_TERN: {
+                    const uint32_t s = a - ((a >> 1) & 0x55555555u);
+                    last_cw = (s >> (2 * qi)) & 0x03030303u;
+                    break;
+                }
+                case FQ_U4: last_cw = qi == 0 ? (a & 0x0F0F0F0Fu) : ((a >> 4) & 0x0F0F0F0Fu); break;
+                case FQ_Q2: last_cw = nibble_sum_code(qi == 0 ? a : b); break;
+                case FQ_Q3: last_cw = nibble_sum_code(a) + (b & 0x0F0F0F0Fu); break;
+                default: last_cw = nibble_sum_code(a) + nibble_sum_code(b); break;
+            }
+            last_f = code.f_bits ? extract_fine_code(wf, code.f_bits, t) : 0u;
+            last_t = t;
+            last_qi = qi;
+        }
+        const int lane = v % 4;
+        const uint32_t cv = (last_cw >> (8 * lane)) & 0xFFu;
+        const uint32_t q = code.f_bits
+            ? code.sc * cv + code.delta * ((last_f >> (8 * lane)) & 0xFFu)
+            : cv;
+        if (e < 4) out2[0] |= q << (8 * e);
+        else out2[1] |= q << (8 * (e - 4));
+    }
+    return (v2i) {(int) out2[0], (int) out2[1]};
+}
+
+
+__global__ void k_fitq_debug_tile(const uint32_t * __restrict__ tw, int code, uint8_t * __restrict__ out) {
+    const int lo = threadIdx.x & 15, hi = threadIdx.x >> 4;
+    const v2i r = decode_fitq_tile_lane_code(tw, lo, hi, fq_code(code));
+    memcpy(out + lo * 16 + hi * 8, &r, 8);
+}
+
+template <int CODE, int NW>
+__global__ void k_fitq_packed_code(const uint32_t * __restrict__ streams, const float * __restrict__ s_row,
+                                   float unit, const int8_t * __restrict__ xq, const float * __restrict__ xd,
+                                   const float * __restrict__ xtot, int xs, int b_off,
+                                   float * __restrict__ y, int cols, int N, int y_stride) {
+    const FqCode & code = fq_code(CODE);
+    const int64_t tr = blockIdx.y;
+    const int64_t ntr = gridDim.y;
+    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int lo = lane & 15, hi = lane >> 4;
+    const int nb = cols / 32;
+
+    v8f acc = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int blk = wid; blk < nb; blk += NW) {
+        const v2i a0 = decode_fitq_tile_lane_code(streams + ((2 * blk) * ntr + tr) * code.w, lo, hi, code);
+        const v2i a1 = decode_fitq_tile_lane_code(streams + ((2 * blk + 1) * ntr + tr) * code.w, lo, hi, code);
+        v2i b0 = {0, 0}, b1 = {0, 0};
+        float dx = 0.0f;
+        if (lo < N) {
+            const int64_t cell = (int64_t) blk * xs + b_off + lo;
+            dx = xd[cell];
+            memcpy(&b0, xq + cell * 32 + hi * 8, 8);
+            memcpy(&b1, xq + cell * 32 + 16 + hi * 8, 8);
+        }
+        v8i c = {0, 0, 0, 0, 0, 0, 0, 0};
+        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0, true, b0, c, false);
+        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1, true, b1, c, false);
+        for (int e = 0; e < 8; e++) acc[e] += (float) c[e] * dx;
+    }
+    if (NW > 1) {
+        __shared__ float sum[NW][32][8];
+        for (int e = 0; e < 8; e++) sum[wid][lane][e] = acc[e];
+        __syncthreads();
+        if (wid > 0) return;
+        for (int w = 1; w < NW; w++)
+            for (int e = 0; e < 8; e++) acc[e] += sum[w][lane][e];
+    }
+    if (lo < N) {
+        const float corr = code.centre * xtot[b_off + lo];
+        float sr[8];
+        memcpy(sr, s_row + tr * 16 + hi * 8, 32);
+        for (int e = 0; e < 8; e++) {
+            const int64_t m = tr * 16 + hi * 8 + e;
+            y[(int64_t) lo * y_stride + m] = (acc[e] - corr) * unit * sr[e];
+        }
+    }
+}
+
 template <bool IS_T6, int NW>
 __global__ void k_fitq_packed(const uint32_t * __restrict__ streams, const _Float16 * __restrict__ s_row,
                               float unit, const int8_t * __restrict__ xq, const float * __restrict__ xd,
@@ -3627,8 +3797,30 @@ __global__ void k_fitq_hc_norm_quant_inject_impl(float * __restrict__ x,
 }
 
 
-template <int BT, int KS>
-__global__ void k_fitq_plain8_sdot4(const uint8_t * __restrict__ u8_w, const _Float16 * __restrict__ s_row,
+
+template <bool F32_SROW>
+static __device__ __forceinline__ void load_sr8(const void * s_row, int64_t idx, float * out) {
+    if constexpr (F32_SROW) {
+        memcpy(out, (const float *) s_row + idx, 32);
+    } else {
+        _Float16 h[8];
+        memcpy(h, (const _Float16 *) s_row + idx, 16);
+        #pragma unroll
+        for (int e = 0; e < 8; e++) out[e] = (float) h[e];
+    }
+}
+
+template <bool F32_SROW>
+static __device__ __forceinline__ float sr_at(const void * s_row, int64_t idx) {
+    if constexpr (F32_SROW) {
+        return ((const float *) s_row)[idx];
+    } else {
+        return (float) ((const _Float16 *) s_row)[idx];
+    }
+}
+
+template <bool F32_SROW, int BT, int KS>
+__global__ void k_fitq_plain8_sdot4(const uint8_t * __restrict__ u8_w, const void * __restrict__ s_row,
                                     const int8_t * __restrict__ xq, const float * __restrict__ xd,
                                     int xs, float * __restrict__ y, int M, int K, int B, int y_stride) {
     const int wid = threadIdx.x >> 5;
@@ -3675,7 +3867,7 @@ __global__ void k_fitq_plain8_sdot4(const uint8_t * __restrict__ u8_w, const _Fl
                 acc = acc + sh[iter][lane];
             }
             const float sum = fsum_wave(acc);
-            if (lane == 0) y[(int64_t) b0 * y_stride + m] = sum * (float) s_row[m];
+            if (lane == 0) y[(int64_t) b0 * y_stride + m] = sum * sr_at<F32_SROW>(s_row, m);
         }
         return;
     }
@@ -3711,7 +3903,7 @@ __global__ void k_fitq_plain8_sdot4(const uint8_t * __restrict__ u8_w, const _Fl
             }
         }
     }
-    const float sr = (float) s_row[m];
+    const float sr = sr_at<F32_SROW>(s_row, m);
     if (KS == 1) {
         #pragma unroll
         for (int t = 0; t < BT; t++) {
@@ -3742,9 +3934,9 @@ __global__ void k_fitq_plain8_sdot4(const uint8_t * __restrict__ u8_w, const _Fl
 
 // The w_down dot product for one (ROWS output rows, one token) warp: the same `iv` order and
 // `fsum_wave` tail, callable with any (m0, b) mapping.
-template <int ROWS, int PREFETCH>
+template <bool F32_SROW, int ROWS, int PREFETCH>
 static __device__ void plain8_sdot4_rowtile_warp(const uint8_t * __restrict__ u8_w,
-                                                 const _Float16 * __restrict__ s_row,
+                                                 const void * __restrict__ s_row,
                                                  const int8_t * __restrict__ xq, const float * __restrict__ xd,
                                                  int xs, float * __restrict__ y, int K, int b, int m0,
                                                  int y_stride) {
@@ -3792,17 +3984,17 @@ static __device__ void plain8_sdot4_rowtile_warp(const uint8_t * __restrict__ u8
     #pragma unroll
     for (int r = 0; r < ROWS; r++) {
         const float sum = fsum_wave(acc[r]);
-        if (lane == 0) y[(int64_t) b * y_stride + m0 + r] = sum * (float) s_row[m0 + r];
+        if (lane == 0) y[(int64_t) b * y_stride + m0 + r] = sum * sr_at<F32_SROW>(s_row, m0 + r);
     }
 }
-template <int ROWS, int TOKENS, int PREFETCH>
+template <bool F32_SROW, int ROWS, int TOKENS, int PREFETCH>
 __global__ void k_fitq_plain8_sdot4_rowtile(const uint8_t * __restrict__ u8_w,
-                                            const _Float16 * __restrict__ s_row,
+                                            const void * __restrict__ s_row,
                                             const int8_t * __restrict__ xq, const float * __restrict__ xd,
                                             int xs, float * __restrict__ y, int M, int K, int B, int y_stride) {
     const int b = blockIdx.y * TOKENS + (threadIdx.x >> 5);
     if (b >= B) return;
-    plain8_sdot4_rowtile_warp<ROWS, PREFETCH>(u8_w, s_row, xq, xd, xs, y, K, b, blockIdx.x * ROWS, y_stride);
+    plain8_sdot4_rowtile_warp<F32_SROW, ROWS, PREFETCH>(u8_w, s_row, xq, xd, xs, y, K, b, blockIdx.x * ROWS, y_stride);
 }
 
 // The HC up half: the lora act+quant (FUSED_LORA), the w_up GEMV over the 4 streams, the
@@ -3810,9 +4002,9 @@ __global__ void k_fitq_plain8_sdot4_rowtile(const uint8_t * __restrict__ u8_w,
 // two-launch path and the fused down+up launch, which runs GROUPS of these inside one
 // 1024-thread block; `wid` and `tid_local` are the warp's and thread's index within their group,
 // and the shared buffers hold `BT` token slots each.
-template <int BT, int WPS, bool FUSED_LORA>
+template <bool F32_SROW, int BT, int WPS, bool FUSED_LORA>
 static __device__ __forceinline__ void hc_up_combine_body(
-    const uint8_t * __restrict__ u8_w, const _Float16 * __restrict__ s_row,
+    const uint8_t * __restrict__ u8_w, const void * __restrict__ s_row,
     const uint32_t * __restrict__ out_signs,
     const int8_t * __restrict__ xq, const float * __restrict__ xd, int xs,
     const float * __restrict__ lora_in,
@@ -3942,7 +4134,7 @@ static __device__ __forceinline__ void hc_up_combine_body(
                 #pragma unroll
                 for (int e = 0; e < 8; e++) {
                     const int r = rb + tl * 16 + hi * 8 + e;
-                    y_sh[lo][s][r] = acc[tl][e] * (float) s_row[r0 + r];
+                    y_sh[lo][s][r] = acc[tl][e] * sr_at<F32_SROW>(s_row, r0 + r);
                 }
             }
         }
@@ -3967,7 +4159,7 @@ static __device__ __forceinline__ void hc_up_combine_body(
             const int w10 = (int) (a1.x ^ 0x80808080u), w11 = (int) (a1.y ^ 0x80808080u);
             const int w20 = (int) (a2.x ^ 0x80808080u), w21 = (int) (a2.y ^ 0x80808080u);
             const int w30 = (int) (a3.x ^ 0x80808080u), w31 = (int) (a3.y ^ 0x80808080u);
-            const float sr_lane = (lane < 4) ? (float) s_row[r0 + r + lane] : 0.0f;
+            const float sr_lane = (lane < 4) ? sr_at<F32_SROW>(s_row, r0 + r + lane) : 0.0f;
             #pragma unroll
             for (int t = 0; t < BT; t++) {
                 if (t < nb) {
@@ -4000,7 +4192,7 @@ static __device__ __forceinline__ void hc_up_combine_body(
         for (int ri = 0; ri < 128 / WPS; ri++) {
             const int r = rb + ri;
             const uint8_t * wr = w_row_base + (int64_t) r * hc_rank;
-            const float sr = (float) s_row[r0 + r];
+            const float sr = sr_at<F32_SROW>(s_row, r0 + r);
             float acc[BT] = {};
             for (int blk0 = 0; blk0 < n_blks; blk0 += 8) {
                 const int blk = blk0 + (lane >> 2);
@@ -4067,7 +4259,7 @@ constexpr int HC_DOWN_MAX_TILES = 64;
 constexpr int HC_DU_DOWN_TILES = 8;
 constexpr int HC_DU_UP_TILES = 16;
 
-template <int TP, int GROUPS, int BT, int WPS, bool FUSE_Q>
+template <bool F32_SROW, int TP, int GROUPS, int BT, int WPS, bool FUSE_Q>
 __global__ void __launch_bounds__(1024) k_fitq_hc_du_combine(
     float * __restrict__ x, const uint16_t * __restrict__ hc_norm_w,
     const uint16_t * __restrict__ w_inject, const uint32_t * __restrict__ sign_in,
@@ -4081,12 +4273,12 @@ __global__ void __launch_bounds__(1024) k_fitq_hc_du_combine(
     uint32_t * __restrict__ local_row_hash, uint64_t * __restrict__ peer0_scratch,
     uint64_t * __restrict__ peer0_flags, uint64_t * __restrict__ peer1_scratch,
     uint64_t * __restrict__ peer1_flags, int do_push,
-    const uint8_t * __restrict__ w_dn_u8, const _Float16 * __restrict__ w_dn_srow,
+    const uint8_t * __restrict__ w_dn_u8, const void * __restrict__ w_dn_srow,
     float * __restrict__ hc_lora, int hc_rank, int K,
     uint32_t * __restrict__ ready, uint32_t * __restrict__ produced,
     uint32_t * __restrict__ consumed, uint32_t * __restrict__ lora_done,
     uint32_t * __restrict__ lora_ack,
-    const uint8_t * __restrict__ w_up_u8, const _Float16 * __restrict__ w_up_srow,
+    const uint8_t * __restrict__ w_up_u8, const void * __restrict__ w_up_srow,
     const uint32_t * __restrict__ up_sout, const uint32_t * __restrict__ down_sout,
     const uint32_t * __restrict__ up_sin, float * __restrict__ mixed, int H,
     const uint32_t * __restrict__ q_sign, int8_t * __restrict__ q_xq,
@@ -4170,7 +4362,7 @@ __global__ void __launch_bounds__(1024) k_fitq_hc_du_combine(
         }
         __syncthreads();
         if (b < B && m0 < hc_rank) {
-            plain8_sdot4_rowtile_warp<SDOT4_ROWS, SDOT4_PREFETCH>(
+            plain8_sdot4_rowtile_warp<F32_SROW, SDOT4_ROWS, SDOT4_PREFETCH>(
                 w_dn_u8, w_dn_srow, xq, xd, xs, hc_lora, K, b, m0, hc_rank);
         }
         __syncthreads();
@@ -4210,7 +4402,7 @@ __global__ void __launch_bounds__(1024) k_fitq_hc_du_combine(
         int (*xq_sh)[128] = (int (*)[128]) sh;
         float (*xd_sh)[16] = (float (*)[16]) (sh + XQ_FLOATS);
         float (*y_sh)[4][128] = (float (*)[4][128]) (sh + XQ_FLOATS + XD_FLOATS);
-        hc_up_combine_body<BT, WPS, true>(w_up_u8, w_up_srow, up_sout, nullptr, nullptr, 0, hc_lora,
+        hc_up_combine_body<F32_SROW, BT, WPS, true>(w_up_u8, w_up_srow, up_sout, nullptr, nullptr, 0, hc_lora,
                                           down_sout, up_sin, normed, mixed, H, hc_rank, g, b0, nb,
                                           wid_l, wid_l * 32 + lane, xq_sh + gg * BT,
                                           xd_sh + gg * BT, y_sh + gg * BT);
@@ -4475,8 +4667,8 @@ __global__ void k_fitq_hc_lora_act_quant(const float * __restrict__ lora_in,
 }
 
 // The HC up combine as its own launch: the two-launch path's second half.
-template <int BT, int WPS, bool FUSED_LORA>
-__global__ void k_fitq_hc_up_combine_impl(const uint8_t * __restrict__ u8_w, const _Float16 * __restrict__ s_row,
+template <bool F32_SROW, int BT, int WPS, bool FUSED_LORA>
+__global__ void k_fitq_hc_up_combine_impl(const uint8_t * __restrict__ u8_w, const void * __restrict__ s_row,
                                           const uint32_t * __restrict__ out_signs,
                                           const int8_t * __restrict__ xq, const float * __restrict__ xd, int xs,
                                           const float * __restrict__ lora_in,
@@ -4497,7 +4689,7 @@ __global__ void k_fitq_hc_up_combine_impl(const uint8_t * __restrict__ u8_w, con
     __shared__ float xd_sh[BT][16];
     __shared__ float y_sh[BT][4][128];
 
-    hc_up_combine_body<BT, WPS, FUSED_LORA>(u8_w, s_row, out_signs, xq, xd, xs, lora_in,
+    hc_up_combine_body<F32_SROW, BT, WPS, FUSED_LORA>(u8_w, s_row, out_signs, xq, xd, xs, lora_in,
                                             down_out_signs, up_in_signs, normed, mixed, H, hc_rank,
                                             g, b0, nb, wid, tid, xq_sh, xd_sh, y_sh);
     // The next projection's rotated quant, one designated worker per token of the row: block g = t
@@ -5036,8 +5228,8 @@ __global__ __launch_bounds__(128, 16) void k_fitq_moe_pairs_k256(const uint32_t 
     }
 }
 
-template <int NW>
-__global__ void k_fitq_plain8_tiled(const uint4 * __restrict__ U8_tiled, const _Float16 * __restrict__ s_row,
+template <bool F32_SROW, int NW>
+__global__ void k_fitq_plain8_tiled(const uint4 * __restrict__ U8_tiled, const void * __restrict__ s_row,
                                     const int8_t * __restrict__ xq, const float * __restrict__ xd,
                                     int xs, int b_off, float * __restrict__ y,
                                     int cols, int N, int y_stride) {
@@ -5079,16 +5271,16 @@ __global__ void k_fitq_plain8_tiled(const uint4 * __restrict__ U8_tiled, const _
             #pragma unroll
             for (int e = 0; e < 8; e++) acc[e] += sum[w][hi][lo][e];
         }
-        v8h sr;
-        memcpy(&sr, s_row + tile * 16 + hi * 8, 16);
+        float sr[8];
+        load_sr8<F32_SROW>(s_row, tile * 16 + hi * 8, sr);
         float * ydst = y + (int64_t) lo * y_stride + tile * 16 + hi * 8;
         #pragma unroll
-        for (int e = 0; e < 8; e++) ydst[e] = acc[e] * (float) sr[e];
+        for (int e = 0; e < 8; e++) ydst[e] = acc[e] * sr[e];
     }
 }
 
-template <int NW, int MAX_N>
-__global__ void k_fitq_plain8_tiled_had128(const uint4 * __restrict__ U8_tiled, const _Float16 * __restrict__ s_row,
+template <bool F32_SROW, int NW, int MAX_N>
+__global__ void k_fitq_plain8_tiled_had128(const uint4 * __restrict__ U8_tiled, const void * __restrict__ s_row,
                                            const float * __restrict__ x, const uint32_t * __restrict__ sign_bits,
                                            float * __restrict__ y, int cols, int N, int y_stride) {
     const int tid = threadIdx.x;
@@ -5181,15 +5373,16 @@ __global__ void k_fitq_plain8_tiled_had128(const uint4 * __restrict__ U8_tiled, 
             #pragma unroll
             for (int e = 0; e < 8; e++) acc[e] += sum[w][hi][lo][e];
         }
-        v8h sr;
-        memcpy(&sr, s_row + tile * 16 + hi * 8, 16);
+        float sr[8];
+        load_sr8<F32_SROW>(s_row, tile * 16 + hi * 8, sr);
         float * ydst = y + (int64_t) lo * y_stride + tile * 16 + hi * 8;
         #pragma unroll
-        for (int e = 0; e < 8; e++) ydst[e] = acc[e] * (float) sr[e];
+        for (int e = 0; e < 8; e++) ydst[e] = acc[e] * sr[e];
     }
 }
 
-__global__ void k_fitq_plain8_tiled_m64(const uint4 * __restrict__ U8_tiled, const _Float16 * __restrict__ s_row,
+template <bool F32_SROW>
+__global__ void k_fitq_plain8_tiled_m64(const uint4 * __restrict__ U8_tiled, const void * __restrict__ s_row,
                                         const int8_t * __restrict__ xq, const float * __restrict__ xd,
                                         int xs, int b_off, float * __restrict__ y,
                                         int cols, int N, int y_stride) {
@@ -5238,8 +5431,8 @@ __global__ void k_fitq_plain8_tiled_m64(const uint4 * __restrict__ U8_tiled, con
     }
 
     __shared__ float sum[NW][2][16][8];
-    v8h sr;
-    if (wid == 0) memcpy(&sr, s_row + tile * 16 + hi * 8, 16);
+    float sr[8];
+    if (wid == 0) load_sr8<F32_SROW>(s_row, tile * 16 + hi * 8, sr);
 
     auto flush_mt = [&](int mt, v8f & acc) {
         if (mt * 16 >= n_local) return;
@@ -5256,7 +5449,7 @@ __global__ void k_fitq_plain8_tiled_m64(const uint4 * __restrict__ U8_tiled, con
             }
             float * ydst = y + (int64_t) (b_chunk + row) * y_stride + tile * 16 + hi * 8;
             #pragma unroll
-            for (int e = 0; e < 8; e++) ydst[e] = acc[e] * (float) sr[e];
+            for (int e = 0; e < 8; e++) ydst[e] = acc[e] * sr[e];
         }
         __syncthreads();
     };
@@ -7896,6 +8089,220 @@ __global__ void k_fitq_argmax(const float * __restrict__ logits, int64_t n, int6
     }
 }
 
+template <bool F32_SROW>
+static void fk_plain8_sdot4_t(hipStream_t s, const uint8_t * u8_w, const void * s_row,
+                              const int8_t * xq, const float * xd, int xs,
+                              float * y, int M, int K, int B, int y_stride) {
+    if (B == 1) {
+        hipLaunchKernelGGL((k_fitq_plain8_sdot4<F32_SROW, 1, 4>), dim3((uint32_t) M, 1), dim3(128), 0, s,
+                           u8_w, s_row, xq, xd, xs, y, M, K, B, y_stride);
+    } else if (B <= 8 && M % SDOT4_ROWS == 0 && K % (16 * 32 * SDOT4_PREFETCH) == 0) {
+        hipLaunchKernelGGL((k_fitq_plain8_sdot4_rowtile<F32_SROW, SDOT4_ROWS, SDOT4_TOKENS, SDOT4_PREFETCH>),
+                           dim3((uint32_t) (M / SDOT4_ROWS),
+                                (uint32_t) ((B + SDOT4_TOKENS - 1) / SDOT4_TOKENS)),
+                           dim3(32 * SDOT4_TOKENS), 0, s,
+                           u8_w, s_row, xq, xd, xs, y, M, K, B, y_stride);
+    } else if (B <= 16) {
+        hipLaunchKernelGGL((k_fitq_plain8_sdot4<F32_SROW, 4, 1>),
+                           dim3((uint32_t) ((M + 3) / 4), (uint32_t) ((B + 3) / 4)), dim3(128), 0, s,
+                           u8_w, s_row, xq, xd, xs, y, M, K, B, y_stride);
+    } else {
+        hipLaunchKernelGGL((k_fitq_plain8_sdot4<F32_SROW, 16, 1>),
+                           dim3((uint32_t) ((M + 3) / 4), (uint32_t) ((B + 15) / 16)), dim3(128), 0, s,
+                           u8_w, s_row, xq, xd, xs, y, M, K, B, y_stride);
+    }
+}
+
+template <bool F32_SROW>
+static void fk_hc_up_combine_t(hipStream_t s, const uint8_t * u8_w, const void * s_row, const uint32_t * out_signs,
+                      const int8_t * xq, const float * xd, int xs,
+                      const float * normed, float * mixed, int H, int hc_rank, int B) {
+    const uint32_t gx = (uint32_t) (H / 128);
+    if (B == 1) {
+        hipLaunchKernelGGL((k_fitq_hc_up_combine_impl<F32_SROW, 1, 8, false>), dim3(gx, 1), dim3(1024), 0, s,
+                           u8_w, s_row, out_signs, xq, xd, xs,
+                           nullptr, nullptr, nullptr, normed, mixed, H, hc_rank, B,
+                           nullptr, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr);
+    } else if (B <= 16) {
+        hipLaunchKernelGGL((k_fitq_hc_up_combine_impl<F32_SROW, 4, 4, false>), dim3(gx, (uint32_t) ((B + 3) / 4)), dim3(512), 0, s,
+                           u8_w, s_row, out_signs, xq, xd, xs,
+                           nullptr, nullptr, nullptr, normed, mixed, H, hc_rank, B,
+                           nullptr, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr);
+    } else {
+        hipLaunchKernelGGL((k_fitq_hc_up_combine_impl<F32_SROW, 16, 4, false>), dim3(gx, (uint32_t) ((B + 15) / 16)), dim3(512), 0, s,
+                           u8_w, s_row, out_signs, xq, xd, xs,
+                           nullptr, nullptr, nullptr, normed, mixed, H, hc_rank, B,
+                           nullptr, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr);
+    }
+}
+
+template <bool F32_SROW>
+static int fk_hc_du_combine_t(hipStream_t s, float * x, const uint16_t * hc_norm_w,
+                     const uint16_t * w_inject, const uint32_t * sign_in,
+                     float * normed, float * inj_out, int8_t * xq, float * xd, int xs,
+                     const float * own_out, const uint64_t * my_scratch, const uint64_t * my_flags,
+                     uint32_t * recv_seq, int my_rank, int tp, int B, int spin_limit, int * err,
+                     const uint8_t * w_dn_u8, const void * w_dn_srow, float * hc_lora,
+                     int hc_rank, int K,
+                     uint32_t * ready, uint32_t * produced, uint32_t * consumed,
+                     uint32_t * lora_done, uint32_t * lora_ack,
+                     const uint8_t * w_up_u8, const void * w_up_srow,
+                     const uint32_t * up_sout, const uint32_t * down_sout,
+                     const uint32_t * up_sin,
+                     const uint32_t * push_signs, int do_had_out128, float * push_own,
+                     uint32_t * push_seq, uint32_t * arrival_cnt, uint32_t * local_row_hash,
+                     uint64_t * peer0_scratch, uint64_t * peer0_flags,
+                     uint64_t * peer1_scratch, uint64_t * peer1_flags, int do_push,
+                     float * mixed, int H,
+                     const uint32_t * q_sign, int8_t * q_xq, float * q_xd, float * q_xtot,
+                     int q_xs, uint32_t * q_done) {
+    if (tp < 2 || B < 1 || B > 8 || H != 2048 || hc_rank != 256
+        || K % (16 * 32 * SDOT4_PREFETCH) != 0) {
+        return -1;
+    }
+    const int blocks = B + ((B + 1) >> 1) * HC_DU_DOWN_TILES + HC_DU_UP_TILES;
+    const bool fuse_q = q_xq != nullptr && B >= 2;
+    const int key = (tp == 2 ? 0 : 3) + (B == 1 ? 0 : (fuse_q ? 1 : 2));
+    constexpr size_t SMEM = 8192 * sizeof(float);
+    static int capacity[6][8];
+    static bool cap_known[6][8];
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 8) dev = 0;
+    if (!cap_known[key][dev]) {
+        int per_sm = 0, nsm = 0;
+        hipDeviceGetAttribute(&nsm, hipDeviceAttributeMultiprocessorCount, dev);
+        hipError_t occ;
+        switch (key) {
+        case 0:
+            occ = hipOccupancyMaxActiveBlocksPerMultiprocessor(
+                &per_sm, k_fitq_hc_du_combine<F32_SROW, 2, 1, 1, 8, false>, 1024, SMEM);
+            break;
+        case 1:
+            occ = hipOccupancyMaxActiveBlocksPerMultiprocessor(
+                &per_sm, k_fitq_hc_du_combine<F32_SROW, 2, 2, 4, 4, true>, 1024, SMEM);
+            break;
+        case 2:
+            occ = hipOccupancyMaxActiveBlocksPerMultiprocessor(
+                &per_sm, k_fitq_hc_du_combine<F32_SROW, 2, 2, 4, 4, false>, 1024, SMEM);
+            break;
+        case 3:
+            occ = hipOccupancyMaxActiveBlocksPerMultiprocessor(
+                &per_sm, k_fitq_hc_du_combine<F32_SROW, 3, 1, 1, 8, false>, 1024, SMEM);
+            break;
+        case 4:
+            occ = hipOccupancyMaxActiveBlocksPerMultiprocessor(
+                &per_sm, k_fitq_hc_du_combine<F32_SROW, 3, 2, 4, 4, true>, 1024, SMEM);
+            break;
+        default:
+            occ = hipOccupancyMaxActiveBlocksPerMultiprocessor(
+                &per_sm, k_fitq_hc_du_combine<F32_SROW, 3, 2, 4, 4, false>, 1024, SMEM);
+            break;
+        }
+        capacity[key][dev] = (occ == hipSuccess) ? per_sm * nsm : 0;
+        cap_known[key][dev] = true;
+    }
+    if (blocks > capacity[key][dev]) return -1;
+#define HC_DU_LAUNCH(KERNEL)                                                                              \
+    hipLaunchKernelGGL((KERNEL), dim3((uint32_t) blocks), dim3(1024), SMEM, s, x, hc_norm_w, w_inject,    \
+                       sign_in, normed, inj_out, xq, xd, xs, own_out, my_scratch, my_flags, recv_seq, \
+                       my_rank, spin_limit, err, push_signs, do_had_out128, push_own, push_seq,       \
+                       arrival_cnt, local_row_hash, peer0_scratch, peer0_flags, peer1_scratch,        \
+                       peer1_flags, do_push, w_dn_u8, w_dn_srow, hc_lora,          \
+                       hc_rank, K, ready, produced, consumed, lora_done, lora_ack, w_up_u8,           \
+                       (const _Float16 *) w_up_srow, up_sout, down_sout, up_sin, mixed, H, q_sign,    \
+                       q_xq, q_xd, q_xtot, q_xs, q_done, B)
+    if (B == 1) {
+        if (tp == 2) HC_DU_LAUNCH((k_fitq_hc_du_combine<F32_SROW, 2, 1, 1, 8, false>));
+        else HC_DU_LAUNCH((k_fitq_hc_du_combine<F32_SROW, 3, 1, 1, 8, false>));
+        return 0;
+    }
+    if (fuse_q) {
+        if (tp == 2) HC_DU_LAUNCH((k_fitq_hc_du_combine<F32_SROW, 2, 2, 4, 4, true>));
+        else HC_DU_LAUNCH((k_fitq_hc_du_combine<F32_SROW, 3, 2, 4, 4, true>));
+        return 1;
+    }
+    if (tp == 2) HC_DU_LAUNCH((k_fitq_hc_du_combine<F32_SROW, 2, 2, 4, 4, false>));
+    else HC_DU_LAUNCH((k_fitq_hc_du_combine<F32_SROW, 3, 2, 4, 4, false>));
+    return 0;
+#undef HC_DU_LAUNCH
+}
+
+template <bool F32_SROW>
+static int fk_hc_lora_up_combine_t(hipStream_t s, const uint8_t * u8_w, const void * s_row,
+                           const uint32_t * out_signs, const float * lora_in,
+                           const uint32_t * down_out_signs, const uint32_t * up_in_signs,
+                           const float * normed, float * mixed, int H, int hc_rank, int B,
+                           const uint32_t * q_sign, int8_t * q_xq, float * q_xd, float * q_xtot,
+                           int xs, uint32_t * q_done, int spin_limit, int * err) {
+    const uint32_t gx = (uint32_t) (H / 128);
+    if (B == 1) {
+        hipLaunchKernelGGL((k_fitq_hc_up_combine_impl<F32_SROW, 1, 8, true>), dim3(gx, 1), dim3(1024), 0, s,
+                           u8_w, s_row, out_signs, nullptr, nullptr, 0,
+                           lora_in, down_out_signs, up_in_signs, normed, mixed, H, hc_rank, B,
+                           nullptr, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr);
+        return 0;
+    }
+    const dim3 grid(gx, (uint32_t) ((B + 3) / 4));
+    bool fuse_q = q_xq != nullptr && H == 2048 && B >= 2 && B <= 16;
+    if (fuse_q) {
+        static int capacity[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+        int dev = 0;
+        if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 8) dev = 0;
+        if (capacity[dev] < 0) {
+            int per_sm = 0, nsm = 0;
+            hipDeviceGetAttribute(&nsm, hipDeviceAttributeMultiprocessorCount, dev);
+            const hipError_t occ = hipOccupancyMaxActiveBlocksPerMultiprocessor(
+                &per_sm, k_fitq_hc_up_combine_impl<F32_SROW, 4, 4, true>, 512, 0);
+            capacity[dev] = (occ == hipSuccess) ? per_sm * nsm : 0;
+        }
+        fuse_q = (int) (grid.x * grid.y) <= capacity[dev];
+    }
+    if (!fuse_q) {
+        hipLaunchKernelGGL((k_fitq_hc_up_combine_impl<F32_SROW, 4, 4, true>), grid, dim3(512), 0, s,
+                           u8_w, s_row, out_signs, nullptr, nullptr, 0,
+                           lora_in, down_out_signs, up_in_signs, normed, mixed, H, hc_rank, B,
+                           nullptr, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr);
+        return 0;
+    }
+    hipLaunchKernelGGL((k_fitq_hc_up_combine_impl<F32_SROW, 4, 4, true>), grid, dim3(512), 0, s,
+                       u8_w, s_row, out_signs, nullptr, nullptr, 0,
+                       lora_in, down_out_signs, up_in_signs, normed, mixed, H, hc_rank, B,
+                       q_sign, q_xq, q_xd, q_xtot, xs, q_done, spin_limit, err);
+    return 1;
+}
+
+template <bool F32_SROW>
+static void fk_plain8_tiled_t(hipStream_t s, const uint8_t * u8_tiled, const void * s_row,
+                              const int8_t * xq, const float * xd, int xs, int b_off,
+                              float * y, int64_t rows, int cols, int N, int y_stride) {
+    const uint32_t ntr = (uint32_t) (rows / 16);
+    hipLaunchKernelGGL((k_fitq_plain8_tiled<F32_SROW, 8>), dim3(1, ntr), dim3(256), 0, s,
+                       (const uint4 *) u8_tiled, s_row, xq, xd, xs, b_off, y, cols, N, y_stride);
+}
+
+template <bool F32_SROW>
+static void fk_plain8_tiled_had128_t(hipStream_t s, const uint8_t * u8_tiled, const void * s_row,
+                                     const float * x, const uint32_t * sign_bits,
+                                     float * y, int64_t rows, int cols, int N, int y_stride) {
+    if (N <= 8) {
+        hipLaunchKernelGGL((k_fitq_plain8_tiled_had128<F32_SROW, 8, 8>), dim3(1, (uint32_t) (rows / 16)), dim3(256), 0, s,
+                           (const uint4 *) u8_tiled, s_row, x, sign_bits, y, cols, N, y_stride);
+    } else {
+        hipLaunchKernelGGL((k_fitq_plain8_tiled_had128<F32_SROW, 8, 16>), dim3(1, (uint32_t) (rows / 16)), dim3(256), 0, s,
+                           (const uint4 *) u8_tiled, s_row, x, sign_bits, y, cols, N, y_stride);
+    }
+}
+
+template <bool F32_SROW>
+static void fk_plain8_tiled_m64_t(hipStream_t s, const uint8_t * u8_tiled, const void * s_row,
+                                  const int8_t * xq, const float * xd, int xs, int b_off,
+                                  float * y, int64_t rows, int cols, int N, int y_stride) {
+    const uint32_t ntr = (uint32_t) (rows / 16);
+    const uint32_t ntb = (uint32_t) ((N + 63) / 64);
+    hipLaunchKernelGGL((k_fitq_plain8_tiled_m64<F32_SROW>), dim3(ntb, ntr), dim3(256), 0, s,
+                       (const uint4 *) u8_tiled, s_row, xq, xd, xs, b_off, y, cols, N, y_stride);
+}
+
 extern "C" {
 
 void fk_embed_int8row(hipStream_t s, const uint8_t * u8_w, const void * scale, const int32_t * tokens,
@@ -8496,6 +8903,24 @@ constexpr int MOE_FUSE_MAX_BATCH = 64;
 
 int fk_moe_fuse_max_batch(void) { return MOE_FUSE_MAX_BATCH; }
 
+int fk_hc_lora_up_combine(hipStream_t s, const uint8_t * u8_w, const void * s_row,
+                           const uint32_t * out_signs, const float * lora_in,
+                           const uint32_t * down_out_signs, const uint32_t * up_in_signs,
+                           const float * normed, float * mixed, int H, int hc_rank, int B,
+                           const uint32_t * q_sign, int8_t * q_xq, float * q_xd, float * q_xtot,
+                           int xs, uint32_t * q_done, int spin_limit, int * err) {
+    return fk_hc_lora_up_combine_t<false>(s, u8_w, s_row, out_signs, lora_in, down_out_signs, up_in_signs, normed, mixed, H, hc_rank, B, q_sign, q_xq, q_xd, q_xtot, xs, q_done, spin_limit, err);
+}
+
+int fk_hc_lora_up_combine_f32(hipStream_t s, const uint8_t * u8_w, const void * s_row,
+                           const uint32_t * out_signs, const float * lora_in,
+                           const uint32_t * down_out_signs, const uint32_t * up_in_signs,
+                           const float * normed, float * mixed, int H, int hc_rank, int B,
+                           const uint32_t * q_sign, int8_t * q_xq, float * q_xd, float * q_xtot,
+                           int xs, uint32_t * q_done, int spin_limit, int * err) {
+    return fk_hc_lora_up_combine_t<true>(s, u8_w, s_row, out_signs, lora_in, down_out_signs, up_in_signs, normed, mixed, H, hc_rank, B, q_sign, q_xq, q_xd, q_xtot, xs, q_done, spin_limit, err);
+}
+
 void fk_shared_gate_up_swiglu_plain8(hipStream_t s, const uint8_t * gate_u8, const void * gate_srow,
                                      const uint8_t * up_u8, const void * up_srow,
                                      const uint16_t * w_gsc, const float * x_raw,
@@ -8691,27 +9116,17 @@ void fk_p2p_recv_bf16(hipStream_t s, const float * own_in, float * hidden, const
 // vectors hide the load latency. Measured 5.6 us against 12.4 us at the B=8 verify shape;
 // past 8 tokens the token-loop mapping below is faster (14.0 against 32.7 us at B=16).
 
+
 void fk_plain8_sdot4(hipStream_t s, const uint8_t * u8_w, const void * s_row,
                      const int8_t * xq, const float * xd, int xs,
                      float * y, int M, int K, int B, int y_stride) {
-    if (B == 1) {
-        hipLaunchKernelGGL((k_fitq_plain8_sdot4<1, 4>), dim3((uint32_t) M, 1), dim3(128), 0, s,
-                           u8_w, (const _Float16 *) s_row, xq, xd, xs, y, M, K, B, y_stride);
-    } else if (B <= 8 && M % SDOT4_ROWS == 0 && K % (16 * 32 * SDOT4_PREFETCH) == 0) {
-        hipLaunchKernelGGL((k_fitq_plain8_sdot4_rowtile<SDOT4_ROWS, SDOT4_TOKENS, SDOT4_PREFETCH>),
-                           dim3((uint32_t) (M / SDOT4_ROWS),
-                                (uint32_t) ((B + SDOT4_TOKENS - 1) / SDOT4_TOKENS)),
-                           dim3(32 * SDOT4_TOKENS), 0, s,
-                           u8_w, (const _Float16 *) s_row, xq, xd, xs, y, M, K, B, y_stride);
-    } else if (B <= 16) {
-        hipLaunchKernelGGL((k_fitq_plain8_sdot4<4, 1>),
-                           dim3((uint32_t) ((M + 3) / 4), (uint32_t) ((B + 3) / 4)), dim3(128), 0, s,
-                           u8_w, (const _Float16 *) s_row, xq, xd, xs, y, M, K, B, y_stride);
-    } else {
-        hipLaunchKernelGGL((k_fitq_plain8_sdot4<16, 1>),
-                           dim3((uint32_t) ((M + 3) / 4), (uint32_t) ((B + 15) / 16)), dim3(128), 0, s,
-                           u8_w, (const _Float16 *) s_row, xq, xd, xs, y, M, K, B, y_stride);
-    }
+    fk_plain8_sdot4_t<false>(s, u8_w, s_row, xq, xd, xs, y, M, K, B, y_stride);
+}
+
+void fk_plain8_sdot4_f32(hipStream_t s, const uint8_t * u8_w, const void * s_row,
+                         const int8_t * xq, const float * xd, int xs,
+                         float * y, int M, int K, int B, int y_stride) {
+    fk_plain8_sdot4_t<true>(s, u8_w, s_row, xq, xd, xs, y, M, K, B, y_stride);
 }
 
 void fk_hc_lora_act_quant(hipStream_t s, const float * lora_in, const uint32_t * down_out_signs,
@@ -8722,26 +9137,17 @@ void fk_hc_lora_act_quant(hipStream_t s, const float * lora_in, const uint32_t *
                        hc_rank, down_rot_out, up_rot_in);
 }
 
+
 void fk_hc_up_combine(hipStream_t s, const uint8_t * u8_w, const void * s_row, const uint32_t * out_signs,
                       const int8_t * xq, const float * xd, int xs,
                       const float * normed, float * mixed, int H, int hc_rank, int B) {
-    const uint32_t gx = (uint32_t) (H / 128);
-    if (B == 1) {
-        hipLaunchKernelGGL((k_fitq_hc_up_combine_impl<1, 8, false>), dim3(gx, 1), dim3(1024), 0, s,
-                           u8_w, (const _Float16 *) s_row, out_signs, xq, xd, xs,
-                           nullptr, nullptr, nullptr, normed, mixed, H, hc_rank, B,
-                           nullptr, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr);
-    } else if (B <= 16) {
-        hipLaunchKernelGGL((k_fitq_hc_up_combine_impl<4, 4, false>), dim3(gx, (uint32_t) ((B + 3) / 4)), dim3(512), 0, s,
-                           u8_w, (const _Float16 *) s_row, out_signs, xq, xd, xs,
-                           nullptr, nullptr, nullptr, normed, mixed, H, hc_rank, B,
-                           nullptr, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr);
-    } else {
-        hipLaunchKernelGGL((k_fitq_hc_up_combine_impl<16, 4, false>), dim3(gx, (uint32_t) ((B + 15) / 16)), dim3(512), 0, s,
-                           u8_w, (const _Float16 *) s_row, out_signs, xq, xd, xs,
-                           nullptr, nullptr, nullptr, normed, mixed, H, hc_rank, B,
-                           nullptr, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr);
-    }
+    fk_hc_up_combine_t<false>(s, u8_w, s_row, out_signs, xq, xd, xs, normed, mixed, H, hc_rank, B);
+}
+
+void fk_hc_up_combine_f32(hipStream_t s, const uint8_t * u8_w, const void * s_row, const uint32_t * out_signs,
+                          const int8_t * xq, const float * xd, int xs,
+                          const float * normed, float * mixed, int H, int hc_rank, int B) {
+    fk_hc_up_combine_t<true>(s, u8_w, s_row, out_signs, xq, xd, xs, normed, mixed, H, hc_rank, B);
 }
 
 // The whole HC side as one launch when the grid fits resident (every consumer tile spins on a
@@ -8767,121 +9173,34 @@ int fk_hc_du_combine(hipStream_t s, float * x, const uint16_t * hc_norm_w,
                      float * mixed, int H,
                      const uint32_t * q_sign, int8_t * q_xq, float * q_xd, float * q_xtot,
                      int q_xs, uint32_t * q_done) {
-    if (tp < 2 || B < 1 || B > 8 || H != 2048 || hc_rank != 256
-        || K % (16 * 32 * SDOT4_PREFETCH) != 0) {
-        return -1;
-    }
-    const int blocks = B + ((B + 1) >> 1) * HC_DU_DOWN_TILES + HC_DU_UP_TILES;
-    const bool fuse_q = q_xq != nullptr && B >= 2;
-    const int key = (tp == 2 ? 0 : 3) + (B == 1 ? 0 : (fuse_q ? 1 : 2));
-    constexpr size_t SMEM = 8192 * sizeof(float);
-    static int capacity[6][8];
-    static bool cap_known[6][8];
-    int dev = 0;
-    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 8) dev = 0;
-    if (!cap_known[key][dev]) {
-        int per_sm = 0, nsm = 0;
-        hipDeviceGetAttribute(&nsm, hipDeviceAttributeMultiprocessorCount, dev);
-        hipError_t occ;
-        switch (key) {
-        case 0:
-            occ = hipOccupancyMaxActiveBlocksPerMultiprocessor(
-                &per_sm, k_fitq_hc_du_combine<2, 1, 1, 8, false>, 1024, SMEM);
-            break;
-        case 1:
-            occ = hipOccupancyMaxActiveBlocksPerMultiprocessor(
-                &per_sm, k_fitq_hc_du_combine<2, 2, 4, 4, true>, 1024, SMEM);
-            break;
-        case 2:
-            occ = hipOccupancyMaxActiveBlocksPerMultiprocessor(
-                &per_sm, k_fitq_hc_du_combine<2, 2, 4, 4, false>, 1024, SMEM);
-            break;
-        case 3:
-            occ = hipOccupancyMaxActiveBlocksPerMultiprocessor(
-                &per_sm, k_fitq_hc_du_combine<3, 1, 1, 8, false>, 1024, SMEM);
-            break;
-        case 4:
-            occ = hipOccupancyMaxActiveBlocksPerMultiprocessor(
-                &per_sm, k_fitq_hc_du_combine<3, 2, 4, 4, true>, 1024, SMEM);
-            break;
-        default:
-            occ = hipOccupancyMaxActiveBlocksPerMultiprocessor(
-                &per_sm, k_fitq_hc_du_combine<3, 2, 4, 4, false>, 1024, SMEM);
-            break;
-        }
-        capacity[key][dev] = (occ == hipSuccess) ? per_sm * nsm : 0;
-        cap_known[key][dev] = true;
-    }
-    if (blocks > capacity[key][dev]) return -1;
-#define HC_DU_LAUNCH(KERNEL)                                                                              \
-    hipLaunchKernelGGL((KERNEL), dim3((uint32_t) blocks), dim3(1024), SMEM, s, x, hc_norm_w, w_inject,    \
-                       sign_in, normed, inj_out, xq, xd, xs, own_out, my_scratch, my_flags, recv_seq, \
-                       my_rank, spin_limit, err, push_signs, do_had_out128, push_own, push_seq,       \
-                       arrival_cnt, local_row_hash, peer0_scratch, peer0_flags, peer1_scratch,        \
-                       peer1_flags, do_push, w_dn_u8, (const _Float16 *) w_dn_srow, hc_lora,          \
-                       hc_rank, K, ready, produced, consumed, lora_done, lora_ack, w_up_u8,           \
-                       (const _Float16 *) w_up_srow, up_sout, down_sout, up_sin, mixed, H, q_sign,    \
-                       q_xq, q_xd, q_xtot, q_xs, q_done, B)
-    if (B == 1) {
-        if (tp == 2) HC_DU_LAUNCH((k_fitq_hc_du_combine<2, 1, 1, 8, false>));
-        else HC_DU_LAUNCH((k_fitq_hc_du_combine<3, 1, 1, 8, false>));
-        return 0;
-    }
-    if (fuse_q) {
-        if (tp == 2) HC_DU_LAUNCH((k_fitq_hc_du_combine<2, 2, 4, 4, true>));
-        else HC_DU_LAUNCH((k_fitq_hc_du_combine<3, 2, 4, 4, true>));
-        return 1;
-    }
-    if (tp == 2) HC_DU_LAUNCH((k_fitq_hc_du_combine<2, 2, 4, 4, false>));
-    else HC_DU_LAUNCH((k_fitq_hc_du_combine<3, 2, 4, 4, false>));
-    return 0;
-#undef HC_DU_LAUNCH
+    return fk_hc_du_combine_t<false>(s, x, hc_norm_w, w_inject, sign_in, normed, inj_out, xq, xd, xs, own_out, my_scratch, my_flags, recv_seq, my_rank, tp, B, spin_limit, err, w_dn_u8, w_dn_srow, hc_lora, hc_rank, K, ready, produced, consumed, lora_done, lora_ack, w_up_u8, w_up_srow, up_sout, down_sout, up_sin, push_signs, do_had_out128, push_own, push_seq, arrival_cnt, local_row_hash, peer0_scratch, peer0_flags, peer1_scratch, peer1_flags, do_push, mixed, H, q_sign, q_xq, q_xd, q_xtot, q_xs, q_done);
 }
+
+int fk_hc_du_combine_f32(hipStream_t s, float * x, const uint16_t * hc_norm_w,
+                     const uint16_t * w_inject, const uint32_t * sign_in,
+                     float * normed, float * inj_out, int8_t * xq, float * xd, int xs,
+                     const float * own_out, const uint64_t * my_scratch, const uint64_t * my_flags,
+                     uint32_t * recv_seq, int my_rank, int tp, int B, int spin_limit, int * err,
+                     const uint8_t * w_dn_u8, const void * w_dn_srow, float * hc_lora,
+                     int hc_rank, int K,
+                     uint32_t * ready, uint32_t * produced, uint32_t * consumed,
+                     uint32_t * lora_done, uint32_t * lora_ack,
+                     const uint8_t * w_up_u8, const void * w_up_srow,
+                     const uint32_t * up_sout, const uint32_t * down_sout,
+                     const uint32_t * up_sin,
+                     const uint32_t * push_signs, int do_had_out128, float * push_own,
+                     uint32_t * push_seq, uint32_t * arrival_cnt, uint32_t * local_row_hash,
+                     uint64_t * peer0_scratch, uint64_t * peer0_flags,
+                     uint64_t * peer1_scratch, uint64_t * peer1_flags, int do_push,
+                     float * mixed, int H,
+                     const uint32_t * q_sign, int8_t * q_xq, float * q_xd, float * q_xtot,
+                     int q_xs, uint32_t * q_done) {
+    return fk_hc_du_combine_t<true>(s, x, hc_norm_w, w_inject, sign_in, normed, inj_out, xq, xd, xs, own_out, my_scratch, my_flags, recv_seq, my_rank, tp, B, spin_limit, err, w_dn_u8, w_dn_srow, hc_lora, hc_rank, K, ready, produced, consumed, lora_done, lora_ack, w_up_u8, w_up_srow, up_sout, down_sout, up_sin, push_signs, do_had_out128, push_own, push_seq, arrival_cnt, local_row_hash, peer0_scratch, peer0_flags, peer1_scratch, peer1_flags, do_push, mixed, H, q_sign, q_xq, q_xd, q_xtot, q_xs, q_done);
+}
+
 // Returns 1 when the next projection's rotated quant rode this launch's epilogue, 0 when the
 // caller still has to launch it. The epilogue's worker blocks wait on the peers of their own row,
 // so it is only attached when the whole grid fits resident.
-int fk_hc_lora_up_combine(hipStream_t s, const uint8_t * u8_w, const void * s_row,
-                           const uint32_t * out_signs, const float * lora_in,
-                           const uint32_t * down_out_signs, const uint32_t * up_in_signs,
-                           const float * normed, float * mixed, int H, int hc_rank, int B,
-                           const uint32_t * q_sign, int8_t * q_xq, float * q_xd, float * q_xtot,
-                           int xs, uint32_t * q_done, int spin_limit, int * err) {
-    const uint32_t gx = (uint32_t) (H / 128);
-    if (B == 1) {
-        hipLaunchKernelGGL((k_fitq_hc_up_combine_impl<1, 8, true>), dim3(gx, 1), dim3(1024), 0, s,
-                           u8_w, (const _Float16 *) s_row, out_signs, nullptr, nullptr, 0,
-                           lora_in, down_out_signs, up_in_signs, normed, mixed, H, hc_rank, B,
-                           nullptr, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr);
-        return 0;
-    }
-    const dim3 grid(gx, (uint32_t) ((B + 3) / 4));
-    bool fuse_q = q_xq != nullptr && H == 2048 && B >= 2 && B <= 16;
-    if (fuse_q) {
-        static int capacity[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
-        int dev = 0;
-        if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 8) dev = 0;
-        if (capacity[dev] < 0) {
-            int per_sm = 0, nsm = 0;
-            hipDeviceGetAttribute(&nsm, hipDeviceAttributeMultiprocessorCount, dev);
-            const hipError_t occ = hipOccupancyMaxActiveBlocksPerMultiprocessor(
-                &per_sm, k_fitq_hc_up_combine_impl<4, 4, true>, 512, 0);
-            capacity[dev] = (occ == hipSuccess) ? per_sm * nsm : 0;
-        }
-        fuse_q = (int) (grid.x * grid.y) <= capacity[dev];
-    }
-    if (!fuse_q) {
-        hipLaunchKernelGGL((k_fitq_hc_up_combine_impl<4, 4, true>), grid, dim3(512), 0, s,
-                           u8_w, (const _Float16 *) s_row, out_signs, nullptr, nullptr, 0,
-                           lora_in, down_out_signs, up_in_signs, normed, mixed, H, hc_rank, B,
-                           nullptr, nullptr, nullptr, nullptr, 0, nullptr, 0, nullptr);
-        return 0;
-    }
-    hipLaunchKernelGGL((k_fitq_hc_up_combine_impl<4, 4, true>), grid, dim3(512), 0, s,
-                       u8_w, (const _Float16 *) s_row, out_signs, nullptr, nullptr, 0,
-                       lora_in, down_out_signs, up_in_signs, normed, mixed, H, hc_rank, B,
-                       q_sign, q_xq, q_xd, q_xtot, xs, q_done, spin_limit, err);
-    return 1;
-}
 
 void fk_shared_gate_up_swiglu_plain8(hipStream_t s, const uint8_t * gate_u8, const void * gate_srow,
                                      const uint8_t * up_u8, const void * up_srow,
@@ -8956,33 +9275,43 @@ void fk_shared_gate_up_swiglu(hipStream_t s, const uint16_t * w_gate, const uint
     }
 }
 
+
 void fk_plain8_tiled(hipStream_t s, const uint8_t * u8_tiled, const void * s_row,
                      const int8_t * xq, const float * xd, int xs, int b_off,
                      float * y, int64_t rows, int cols, int N, int y_stride) {
-    const uint32_t ntr = (uint32_t) (rows / 16);
-    hipLaunchKernelGGL((k_fitq_plain8_tiled<8>), dim3(1, ntr), dim3(256), 0, s,
-                       (const uint4 *) u8_tiled, (const _Float16 *) s_row, xq, xd, xs, b_off, y, cols, N, y_stride);
+    fk_plain8_tiled_t<false>(s, u8_tiled, s_row, xq, xd, xs, b_off, y, rows, cols, N, y_stride);
 }
+
+void fk_plain8_tiled_f32(hipStream_t s, const uint8_t * u8_tiled, const void * s_row,
+                         const int8_t * xq, const float * xd, int xs, int b_off,
+                         float * y, int64_t rows, int cols, int N, int y_stride) {
+    fk_plain8_tiled_t<true>(s, u8_tiled, s_row, xq, xd, xs, b_off, y, rows, cols, N, y_stride);
+}
+
 
 void fk_plain8_tiled_had128(hipStream_t s, const uint8_t * u8_tiled, const void * s_row,
                             const float * x, const uint32_t * sign_bits,
                             float * y, int64_t rows, int cols, int N, int y_stride) {
-    if (N <= 8) {
-        hipLaunchKernelGGL((k_fitq_plain8_tiled_had128<8, 8>), dim3(1, (uint32_t) (rows / 16)), dim3(256), 0, s,
-                           (const uint4 *) u8_tiled, (const _Float16 *) s_row, x, sign_bits, y, cols, N, y_stride);
-    } else {
-        hipLaunchKernelGGL((k_fitq_plain8_tiled_had128<8, 16>), dim3(1, (uint32_t) (rows / 16)), dim3(256), 0, s,
-                           (const uint4 *) u8_tiled, (const _Float16 *) s_row, x, sign_bits, y, cols, N, y_stride);
-    }
+    fk_plain8_tiled_had128_t<false>(s, u8_tiled, s_row, x, sign_bits, y, rows, cols, N, y_stride);
 }
+
+void fk_plain8_tiled_had128_f32(hipStream_t s, const uint8_t * u8_tiled, const void * s_row,
+                                const float * x, const uint32_t * sign_bits,
+                                float * y, int64_t rows, int cols, int N, int y_stride) {
+    fk_plain8_tiled_had128_t<true>(s, u8_tiled, s_row, x, sign_bits, y, rows, cols, N, y_stride);
+}
+
 
 void fk_plain8_tiled_m64(hipStream_t s, const uint8_t * u8_tiled, const void * s_row,
                          const int8_t * xq, const float * xd, int xs, int b_off,
                          float * y, int64_t rows, int cols, int N, int y_stride) {
-    const uint32_t ntr = (uint32_t) (rows / 16);
-    const uint32_t ntb = (uint32_t) ((N + 63) / 64);
-    hipLaunchKernelGGL(k_fitq_plain8_tiled_m64, dim3(ntb, ntr), dim3(256), 0, s,
-                       (const uint4 *) u8_tiled, (const _Float16 *) s_row, xq, xd, xs, b_off, y, cols, N, y_stride);
+    fk_plain8_tiled_m64_t<false>(s, u8_tiled, s_row, xq, xd, xs, b_off, y, rows, cols, N, y_stride);
+}
+
+void fk_plain8_tiled_m64_f32(hipStream_t s, const uint8_t * u8_tiled, const void * s_row,
+                             const int8_t * xq, const float * xd, int xs, int b_off,
+                             float * y, int64_t rows, int cols, int N, int y_stride) {
+    fk_plain8_tiled_m64_t<true>(s, u8_tiled, s_row, xq, xd, xs, b_off, y, rows, cols, N, y_stride);
 }
 
 void fk_p2p_allreduce(hipStream_t s, const float * own_in, const float * residual_in, float * out,
@@ -9145,6 +9474,34 @@ void fk_packed(hipStream_t s, int is_t6, const uint32_t * streams, const void * 
     } else {
         hipLaunchKernelGGL((k_fitq_packed<false, 8>), dim3(1, ntr), dim3(256), 0, s, streams,
                            (const _Float16 *) s_row, unit, xq, xd, xtot, xs, b_off, y, cols, N, y_stride);
+    }
+}
+
+void fk_debug_tile(hipStream_t s, const uint32_t * tw, int code, uint8_t * out) {
+    hipLaunchKernelGGL(k_fitq_debug_tile, dim3(1), dim3(32), 0, s, tw, code, out);
+}
+
+void fk_packed_code(hipStream_t s, int code, const uint32_t * streams, const void * s_row, float unit,
+                    const int8_t * xq, const float * xd, const float * xtot, int xs, int b_off,
+                    float * y, int64_t rows, int cols, int N, int y_stride) {
+    const uint32_t ntr = (uint32_t) (rows / 16);
+    switch (code) {
+        case 0: hipLaunchKernelGGL((k_fitq_packed_code<0, 8>), dim3(1, ntr), dim3(256), 0, s, streams, (const float *) s_row, unit, xq, xd, xtot, xs, b_off, y, cols, N, y_stride); break;
+        case 1: hipLaunchKernelGGL((k_fitq_packed_code<1, 8>), dim3(1, ntr), dim3(256), 0, s, streams, (const float *) s_row, unit, xq, xd, xtot, xs, b_off, y, cols, N, y_stride); break;
+        case 2: hipLaunchKernelGGL((k_fitq_packed_code<2, 8>), dim3(1, ntr), dim3(256), 0, s, streams, (const float *) s_row, unit, xq, xd, xtot, xs, b_off, y, cols, N, y_stride); break;
+        case 3: hipLaunchKernelGGL((k_fitq_packed_code<3, 8>), dim3(1, ntr), dim3(256), 0, s, streams, (const float *) s_row, unit, xq, xd, xtot, xs, b_off, y, cols, N, y_stride); break;
+        case 4: hipLaunchKernelGGL((k_fitq_packed_code<4, 8>), dim3(1, ntr), dim3(256), 0, s, streams, (const float *) s_row, unit, xq, xd, xtot, xs, b_off, y, cols, N, y_stride); break;
+        case 5: hipLaunchKernelGGL((k_fitq_packed_code<5, 8>), dim3(1, ntr), dim3(256), 0, s, streams, (const float *) s_row, unit, xq, xd, xtot, xs, b_off, y, cols, N, y_stride); break;
+        case 6: hipLaunchKernelGGL((k_fitq_packed_code<6, 8>), dim3(1, ntr), dim3(256), 0, s, streams, (const float *) s_row, unit, xq, xd, xtot, xs, b_off, y, cols, N, y_stride); break;
+        case 7: hipLaunchKernelGGL((k_fitq_packed_code<7, 8>), dim3(1, ntr), dim3(256), 0, s, streams, (const float *) s_row, unit, xq, xd, xtot, xs, b_off, y, cols, N, y_stride); break;
+        case 8: hipLaunchKernelGGL((k_fitq_packed_code<8, 8>), dim3(1, ntr), dim3(256), 0, s, streams, (const float *) s_row, unit, xq, xd, xtot, xs, b_off, y, cols, N, y_stride); break;
+        case 9: hipLaunchKernelGGL((k_fitq_packed_code<9, 8>), dim3(1, ntr), dim3(256), 0, s, streams, (const float *) s_row, unit, xq, xd, xtot, xs, b_off, y, cols, N, y_stride); break;
+        case 10: hipLaunchKernelGGL((k_fitq_packed_code<10, 8>), dim3(1, ntr), dim3(256), 0, s, streams, (const float *) s_row, unit, xq, xd, xtot, xs, b_off, y, cols, N, y_stride); break;
+        case 11: hipLaunchKernelGGL((k_fitq_packed_code<11, 8>), dim3(1, ntr), dim3(256), 0, s, streams, (const float *) s_row, unit, xq, xd, xtot, xs, b_off, y, cols, N, y_stride); break;
+        case 12: hipLaunchKernelGGL((k_fitq_packed_code<12, 8>), dim3(1, ntr), dim3(256), 0, s, streams, (const float *) s_row, unit, xq, xd, xtot, xs, b_off, y, cols, N, y_stride); break;
+        case 13: hipLaunchKernelGGL((k_fitq_packed_code<13, 8>), dim3(1, ntr), dim3(256), 0, s, streams, (const float *) s_row, unit, xq, xd, xtot, xs, b_off, y, cols, N, y_stride); break;
+        case 14: hipLaunchKernelGGL((k_fitq_packed_code<14, 8>), dim3(1, ntr), dim3(256), 0, s, streams, (const float *) s_row, unit, xq, xd, xtot, xs, b_off, y, cols, N, y_stride); break;
+        default: break;
     }
 }
 

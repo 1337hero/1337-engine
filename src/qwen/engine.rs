@@ -1771,18 +1771,33 @@ impl QwenEngine {
 		unsafe {
 			if quantize && w.rot_in == 128 && b <= 16 {
 				let sptr = w.sign_in.as_ref().map_or(std::ptr::null(), |b| b.ptr());
-				hip::fk_plain8_tiled_had128(
-					r.s,
-					w.u8_w.ptr(),
-					w.s_row.ptr(),
-					x,
-					sptr,
-					y,
-					w.rows as i64,
-					w.cols as i32,
-					b as i32,
-					y_stride as i32,
-				);
+				if w.s_row.is_f32() {
+					hip::fk_plain8_tiled_had128_f32(
+						r.s,
+						w.u8_w.ptr(),
+						w.s_row.ptr_f32(),
+						x,
+						sptr,
+						y,
+						w.rows as i64,
+						w.cols as i32,
+						b as i32,
+						y_stride as i32,
+					);
+				} else {
+					hip::fk_plain8_tiled_had128(
+						r.s,
+						w.u8_w.ptr(),
+						w.s_row.ptr_u16(),
+						x,
+						sptr,
+						y,
+						w.rows as i64,
+						w.cols as i32,
+						b as i32,
+						y_stride as i32,
+					);
+				}
 			} else {
 				if quantize {
 					let sptr = w.sign_in.as_ref().map_or(std::ptr::null(), |b| b.ptr());
@@ -1800,10 +1815,42 @@ impl QwenEngine {
 					);
 				}
 				if b <= 16 {
-					hip::fk_plain8_tiled(
+					if w.s_row.is_f32() {
+						hip::fk_plain8_tiled_f32(
+							r.s,
+							w.u8_w.ptr(),
+							w.s_row.ptr_f32(),
+							r.xq.ptr(),
+							r.xd.ptr(),
+							xs,
+							0,
+							y,
+							w.rows as i64,
+							w.cols as i32,
+							b as i32,
+							y_stride as i32,
+						);
+					} else {
+						hip::fk_plain8_tiled(
+							r.s,
+							w.u8_w.ptr(),
+							w.s_row.ptr_u16(),
+							r.xq.ptr(),
+							r.xd.ptr(),
+							xs,
+							0,
+							y,
+							w.rows as i64,
+							w.cols as i32,
+							b as i32,
+							y_stride as i32,
+						);
+					}
+				} else if w.s_row.is_f32() {
+					hip::fk_plain8_tiled_m64_f32(
 						r.s,
 						w.u8_w.ptr(),
-						w.s_row.ptr(),
+						w.s_row.ptr_f32(),
 						r.xq.ptr(),
 						r.xd.ptr(),
 						xs,
@@ -1818,7 +1865,7 @@ impl QwenEngine {
 					hip::fk_plain8_tiled_m64(
 						r.s,
 						w.u8_w.ptr(),
-						w.s_row.ptr(),
+						w.s_row.ptr_u16(),
 						r.xq.ptr(),
 						r.xd.ptr(),
 						xs,
@@ -1901,23 +1948,43 @@ impl QwenEngine {
 					let mut b_off = 0usize;
 					while b_off < b {
 						let n = (b - b_off).min(16);
-						hip::fk_packed(
-							r.s,
-							i32::from(p.is_t6),
-							p.streams.ptr(),
-							p.s_row.ptr(),
-							p.unit,
-							r.xq.ptr(),
-							r.xd.ptr(),
-							r.xtot.ptr(),
-							xs,
-							b_off as i32,
-							y.add(b_off * y_stride),
-							p.rows as i64,
-							p.cols as i32,
-							n as i32,
-							y_stride as i32,
-						);
+						if let Some(code) = p.fq_id {
+							hip::fk_packed_code(
+								r.s,
+								code,
+								p.streams.ptr(),
+								p.s_row.ptr_f32(),
+								p.unit,
+								r.xq.ptr(),
+								r.xd.ptr(),
+								r.xtot.ptr(),
+								xs,
+								b_off as i32,
+								y.add(b_off * y_stride),
+								p.rows as i64,
+								p.cols as i32,
+								n as i32,
+								y_stride as i32,
+							);
+						} else {
+							hip::fk_packed(
+								r.s,
+								i32::from(p.is_t6),
+								p.streams.ptr(),
+								p.s_row.ptr_u16(),
+								p.unit,
+								r.xq.ptr(),
+								r.xd.ptr(),
+								r.xtot.ptr(),
+								xs,
+								b_off as i32,
+								y.add(b_off * y_stride),
+								p.rows as i64,
+								p.cols as i32,
+								n as i32,
+								y_stride as i32,
+							);
+						}
 						b_off += n;
 					}
 					if p.rot_out == 128 {
@@ -2049,61 +2116,119 @@ impl QwenEngine {
 					None => (std::ptr::null(), 0, 0),
 				};
 				let (q_sign, q_xq, q_xd, q_xtot, q_xs) = next_q;
-				let ret = hip::fk_hc_du_combine(
-					r.s,
-					r.h4.ptr(),
-					hc.hc_norm.ptr(),
-					hc.w_inject.ptr(),
-					down_sin,
-					r.hc_normed.ptr(),
-					r.hc_inj.ptr(),
-					r.xq.ptr(),
-					r.xd.ptr(),
-					xs,
-					r.own_out.ptr(),
-					r.p2p.bf16_scratch.ptr(),
-					r.p2p.bf16_flags.ptr(),
-					r.p2p.bf16_recv_seq.ptr(),
-					rank_idx as i32,
-					tp as i32,
-					b as i32,
-					hip::P2P_DEFAULT_SPIN,
-					r.err.ptr(),
-					hc.w_down.u8_w.ptr(),
-					hc.w_down.s_row.ptr(),
-					r.hc_lora.ptr(),
-					hc_rank,
-					hc_dim,
-					r.hc_down_ready.ptr(),
-					r.hc_down_produced.ptr(),
-					r.hc_down_consumed.ptr(),
-					r.hc_lora_done.ptr(),
-					r.hc_lora_ack.ptr(),
-					hc.w_up.u8_w.ptr(),
-					hc.w_up.s_row.ptr(),
-					up_sout,
-					down_sout,
-					up_sin,
-					p_sout,
-					p_had,
-					r.own_out.ptr(),
-					r.p2p.bf16_push_seq.ptr(),
-					r.p2p.bf16_arrival.ptr(),
-					r.p2p.bf16_row_hash.ptr(),
-					r.p2p.peer_bf16_scratch[0],
-					r.p2p.peer_bf16_flags[0],
-					r.p2p.peer_bf16_scratch[1],
-					r.p2p.peer_bf16_flags[1],
-					p_on,
-					r.mixed.ptr(),
-					h,
-					q_sign,
-					q_xq,
-					q_xd,
-					q_xtot,
-					q_xs,
-					r.quant_done.ptr(),
-				);
+				let ret = if hc.w_down.s_row.is_f32() {
+					hip::fk_hc_du_combine_f32(
+						r.s,
+						r.h4.ptr(),
+						hc.hc_norm.ptr(),
+						hc.w_inject.ptr(),
+						down_sin,
+						r.hc_normed.ptr(),
+						r.hc_inj.ptr(),
+						r.xq.ptr(),
+						r.xd.ptr(),
+						xs,
+						r.own_out.ptr(),
+						r.p2p.bf16_scratch.ptr(),
+						r.p2p.bf16_flags.ptr(),
+						r.p2p.bf16_recv_seq.ptr(),
+						rank_idx as i32,
+						tp as i32,
+						b as i32,
+						hip::P2P_DEFAULT_SPIN,
+						r.err.ptr(),
+						hc.w_down.u8_w.ptr(),
+						hc.w_down.s_row.ptr_f32(),
+						r.hc_lora.ptr(),
+						hc_rank,
+						hc_dim,
+						r.hc_down_ready.ptr(),
+						r.hc_down_produced.ptr(),
+						r.hc_down_consumed.ptr(),
+						r.hc_lora_done.ptr(),
+						r.hc_lora_ack.ptr(),
+						hc.w_up.u8_w.ptr(),
+						hc.w_up.s_row.ptr_f32(),
+						up_sout,
+						down_sout,
+						up_sin,
+						p_sout,
+						p_had,
+						r.own_out.ptr(),
+						r.p2p.bf16_push_seq.ptr(),
+						r.p2p.bf16_arrival.ptr(),
+						r.p2p.bf16_row_hash.ptr(),
+						r.p2p.peer_bf16_scratch[0],
+						r.p2p.peer_bf16_flags[0],
+						r.p2p.peer_bf16_scratch[1],
+						r.p2p.peer_bf16_flags[1],
+						p_on,
+						r.mixed.ptr(),
+						h,
+						q_sign,
+						q_xq,
+						q_xd,
+						q_xtot,
+						q_xs,
+						r.quant_done.ptr(),
+					)
+				} else {
+					hip::fk_hc_du_combine(
+						r.s,
+						r.h4.ptr(),
+						hc.hc_norm.ptr(),
+						hc.w_inject.ptr(),
+						down_sin,
+						r.hc_normed.ptr(),
+						r.hc_inj.ptr(),
+						r.xq.ptr(),
+						r.xd.ptr(),
+						xs,
+						r.own_out.ptr(),
+						r.p2p.bf16_scratch.ptr(),
+						r.p2p.bf16_flags.ptr(),
+						r.p2p.bf16_recv_seq.ptr(),
+						rank_idx as i32,
+						tp as i32,
+						b as i32,
+						hip::P2P_DEFAULT_SPIN,
+						r.err.ptr(),
+						hc.w_down.u8_w.ptr(),
+						hc.w_down.s_row.ptr_u16(),
+						r.hc_lora.ptr(),
+						hc_rank,
+						hc_dim,
+						r.hc_down_ready.ptr(),
+						r.hc_down_produced.ptr(),
+						r.hc_down_consumed.ptr(),
+						r.hc_lora_done.ptr(),
+						r.hc_lora_ack.ptr(),
+						hc.w_up.u8_w.ptr(),
+						hc.w_up.s_row.ptr_u16(),
+						up_sout,
+						down_sout,
+						up_sin,
+						p_sout,
+						p_had,
+						r.own_out.ptr(),
+						r.p2p.bf16_push_seq.ptr(),
+						r.p2p.bf16_arrival.ptr(),
+						r.p2p.bf16_row_hash.ptr(),
+						r.p2p.peer_bf16_scratch[0],
+						r.p2p.peer_bf16_flags[0],
+						r.p2p.peer_bf16_scratch[1],
+						r.p2p.peer_bf16_flags[1],
+						p_on,
+						r.mixed.ptr(),
+						h,
+						q_sign,
+						q_xq,
+						q_xd,
+						q_xtot,
+						q_xs,
+						r.quant_done.ptr(),
+					)
+				};
 				if ret >= 0 {
 					return ret != 0;
 				}
@@ -2200,16 +2325,47 @@ impl QwenEngine {
 				);
 			}
 			if b >= 64 {
-				hip::fk_plain8_tiled_m64(
+				if hc.w_down.s_row.is_f32() {
+					hip::fk_plain8_tiled_m64_f32(
+						r.s,
+						hc.w_down_tiled.ptr(),
+						hc.w_down.s_row.ptr_f32(),
+						r.xq.ptr(),
+						r.xd.ptr(),
+						xs,
+						0,
+						r.hc_lora.ptr(),
+						hc_rank as i64,
+						hc_dim,
+						b as i32,
+						hc_rank,
+					);
+				} else {
+					hip::fk_plain8_tiled_m64(
+						r.s,
+						hc.w_down_tiled.ptr(),
+						hc.w_down.s_row.ptr_u16(),
+						r.xq.ptr(),
+						r.xd.ptr(),
+						xs,
+						0,
+						r.hc_lora.ptr(),
+						hc_rank as i64,
+						hc_dim,
+						b as i32,
+						hc_rank,
+					);
+				}
+			} else if hc.w_down.s_row.is_f32() {
+				hip::fk_plain8_sdot4_f32(
 					r.s,
-					hc.w_down_tiled.ptr(),
-					hc.w_down.s_row.ptr(),
+					hc.w_down.u8_w.ptr(),
+					hc.w_down.s_row.ptr_f32(),
 					r.xq.ptr(),
 					r.xd.ptr(),
 					xs,
-					0,
 					r.hc_lora.ptr(),
-					hc_rank as i64,
+					hc_rank,
 					hc_dim,
 					b as i32,
 					hc_rank,
@@ -2218,7 +2374,7 @@ impl QwenEngine {
 				hip::fk_plain8_sdot4(
 					r.s,
 					hc.w_down.u8_w.ptr(),
-					hc.w_down.s_row.ptr(),
+					hc.w_down.s_row.ptr_u16(),
 					r.xq.ptr(),
 					r.xd.ptr(),
 					xs,
@@ -2232,28 +2388,53 @@ impl QwenEngine {
 			let mut q_on = false;
 			if can_fuse_lora {
 				let (q_sign, q_xq, q_xd, q_xtot, q_xs) = next_q;
-				q_on = hip::fk_hc_lora_up_combine(
-					r.s,
-					hc.w_up.u8_w.ptr(),
-					hc.w_up.s_row.ptr(),
-					up_sout,
-					r.hc_lora.ptr(),
-					down_sout,
-					up_sin,
-					r.hc_normed.ptr(),
-					r.mixed.ptr(),
-					h,
-					hc_rank,
-					b as i32,
-					q_sign,
-					q_xq,
-					q_xd,
-					q_xtot,
-					q_xs,
-					r.quant_done.ptr(),
-					hip::P2P_DEFAULT_SPIN,
-					r.err.ptr(),
-				) != 0;
+				q_on = if hc.w_up.s_row.is_f32() {
+					hip::fk_hc_lora_up_combine_f32(
+						r.s,
+						hc.w_up.u8_w.ptr(),
+						hc.w_up.s_row.ptr_f32(),
+						up_sout,
+						r.hc_lora.ptr(),
+						down_sout,
+						up_sin,
+						r.hc_normed.ptr(),
+						r.mixed.ptr(),
+						h,
+						hc_rank,
+						b as i32,
+						q_sign,
+						q_xq,
+						q_xd,
+						q_xtot,
+						q_xs,
+						r.quant_done.ptr(),
+						hip::P2P_DEFAULT_SPIN,
+						r.err.ptr(),
+					)
+				} else {
+					hip::fk_hc_lora_up_combine(
+						r.s,
+						hc.w_up.u8_w.ptr(),
+						hc.w_up.s_row.ptr_u16(),
+						up_sout,
+						r.hc_lora.ptr(),
+						down_sout,
+						up_sin,
+						r.hc_normed.ptr(),
+						r.mixed.ptr(),
+						h,
+						hc_rank,
+						b as i32,
+						q_sign,
+						q_xq,
+						q_xd,
+						q_xtot,
+						q_xs,
+						r.quant_done.ptr(),
+						hip::P2P_DEFAULT_SPIN,
+						r.err.ptr(),
+					)
+				} != 0;
 			} else {
 				hip::fk_hc_lora_act_quant(
 					r.s,
@@ -2270,29 +2451,61 @@ impl QwenEngine {
 					b as i32,
 				);
 				if b >= 64 {
-					hip::fk_plain8_tiled_m64(
-						r.s,
-						hc.w_up_tiled.ptr(),
-						hc.w_up.s_row.ptr(),
-						r.xq.ptr(),
-						r.xd.ptr(),
-						xs,
-						0,
-						r.hc_mix_w.ptr(),
-						hc_dim as i64,
-						hc_rank,
-						b as i32,
-						hc_dim,
-					);
+					if hc.w_up.s_row.is_f32() {
+						hip::fk_plain8_tiled_m64_f32(
+							r.s,
+							hc.w_up_tiled.ptr(),
+							hc.w_up.s_row.ptr_f32(),
+							r.xq.ptr(),
+							r.xd.ptr(),
+							xs,
+							0,
+							r.hc_mix_w.ptr(),
+							hc_dim as i64,
+							hc_rank,
+							b as i32,
+							hc_dim,
+						);
+					} else {
+						hip::fk_plain8_tiled_m64(
+							r.s,
+							hc.w_up_tiled.ptr(),
+							hc.w_up.s_row.ptr_u16(),
+							r.xq.ptr(),
+							r.xd.ptr(),
+							xs,
+							0,
+							r.hc_mix_w.ptr(),
+							hc_dim as i64,
+							hc_rank,
+							b as i32,
+							hc_dim,
+						);
+					}
 					if hc.w_up.rot_out == 128 {
 						hip::fk_had_out128(r.s, r.hc_mix_w.ptr(), up_sout, hc_dim, b as i32, hc_dim);
 					}
 					hip::fk_hc_mix_combine(r.s, r.hc_mix_w.ptr(), r.hc_normed.ptr(), r.mixed.ptr(), h, b as i32);
+				} else if hc.w_up.s_row.is_f32() {
+					hip::fk_hc_up_combine_f32(
+						r.s,
+						hc.w_up.u8_w.ptr(),
+						hc.w_up.s_row.ptr_f32(),
+						up_sout,
+						r.xq.ptr(),
+						r.xd.ptr(),
+						xs,
+						r.hc_normed.ptr(),
+						r.mixed.ptr(),
+						h,
+						hc_rank,
+						b as i32,
+					);
 				} else {
 					hip::fk_hc_up_combine(
 						r.s,
 						hc.w_up.u8_w.ptr(),
-						hc.w_up.s_row.ptr(),
+						hc.w_up.s_row.ptr_u16(),
 						up_sout,
 						r.xq.ptr(),
 						r.xd.ptr(),

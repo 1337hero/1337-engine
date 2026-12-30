@@ -10,9 +10,9 @@ const HOT_KERNELS: &[(&str, &str, u32)] = &[
 	("moe_gu_swiglu", "k_fitq_moe_grouped_gu_swiglu", 96),
 	("moe_back_half", "k_fitq_moe_back_half", 128),
 	("moe_gu_pairs", "k_fitq_moe_pairsILi", 96),
-	("plain8_tiled", "k_fitq_plain8_tiledILi8", 96),
+	("plain8_tiled", "k_fitq_plain8_tiledILb", 96),
 	("plain8_tiled_m64", "k_fitq_plain8_tiled_m64", 96),
-	("hc_du_combine", "k_fitq_hc_du_combineILi", 96),
+	("hc_du_combine", "k_fitq_hc_du_combineILb", 96),
 ];
 
 #[derive(Default)]

@@ -7,7 +7,7 @@ use crate::hip::{DevBuf, Stream};
 
 use super::{
 	ExactDev, PackedDev, PairedProj, Plain8Dev, ProjDev, check_2d, expect_len, pack_plain8_tiled,
-	read_exact_bf16, read_signs_u32, read_span_u16, read_span_u32, shape2, slice,
+	read_exact_bf16, read_s_row, read_signs_u32, read_span_u32, shape2, slice,
 };
 
 pub(super) fn validate_quant_rot(
@@ -54,12 +54,20 @@ fn read_checked_sign_in(
 	Ok(v)
 }
 
-fn code_is_t6(name: &str, code: CodeType) -> Result<bool, String> {
+/// `(is_t6, fq_id)`: v1 `t4`/`t6` use the IS_T6 kernel; `fq` codes use `fk_packed_code`.
+fn packed_dispatch(name: &str, code: CodeType) -> Result<(bool, Option<i32>), String> {
 	match code.name {
-		CodeName::T4 => Ok(false),
-		CodeName::T6 => Ok(true),
-		other => Err(format!("{name}: unsupported packed code {:?} (engine supports T4 and T6)", other)),
+		CodeName::T4 => Ok((false, None)),
+		CodeName::T6 => Ok((true, None)),
+		_ => code
+			.fq_id()
+			.map(|id| (false, Some(id)))
+			.ok_or_else(|| format!("{name}: unsupported packed code {:?}", code.name)),
 	}
+}
+
+fn s_row_per_row(fq: &Fitq) -> usize {
+	if fq.version == 2 { 4 } else { 2 }
 }
 
 /// Row-cut alignment a quantized projection can survive. The out_signs table
@@ -168,6 +176,43 @@ fn packed_streams_col_slice(
 	Ok(out)
 }
 
+/// Row cut for input-major (`[K/16, N/16, W]`) streams: tiles emitted column-major
+/// over the selected row tiles, matching `fk_packed_code`'s tile indexing.
+fn packed_streams_row_slice_major(
+	streams: &[u32], full_rows: usize, cols: usize, code_w: usize, row_ranges: &[(usize, usize)],
+	name: &str,
+) -> Result<Vec<u32>, String> {
+	let ntr_full = full_rows / 16;
+	let ntc = cols / 16;
+	let total_tiles: usize = row_ranges.iter().map(|(a, b)| (b - a) / 16).sum();
+	let mut out = Vec::with_capacity(total_tiles * ntc * code_w);
+	for tc in 0..ntc {
+		for &(r0, r1) in row_ranges {
+			for tr in r0 / 16..r1 / 16 {
+				let base = (tc * ntr_full + tr) * code_w;
+				out.extend_from_slice(slice(streams, base..base + code_w, name, "packed stream rows")?);
+			}
+		}
+	}
+	Ok(out)
+}
+
+/// Column cut for input-major streams: tiles emitted column-major over all rows.
+fn packed_streams_col_slice_major(
+	streams: &[u32], rows: usize, _full_cols: usize, code_w: usize, col0: usize, col1: usize,
+	name: &str,
+) -> Result<Vec<u32>, String> {
+	let ntr = rows / 16;
+	let mut out = Vec::with_capacity(ntr * ((col1 - col0) / 16) * code_w);
+	for tc in col0 / 16..col1 / 16 {
+		for tr in 0..ntr {
+			let base = (tc * ntr + tr) * code_w;
+			out.extend_from_slice(slice(streams, base..base + code_w, name, "packed stream cols")?);
+		}
+	}
+	Ok(out)
+}
+
 pub(super) fn load_plain8_full(
 	fq: &Fitq, name: &str, load_sign_in: bool, tiled: bool, s: Stream,
 ) -> Result<Plain8Dev, String> {
@@ -177,13 +222,13 @@ pub(super) fn load_plain8_full(
 		return Err(format!("{name}: expected plain8"));
 	};
 	expect_len(u8_part, span_len(name, "u8 body", rows, cols)?, name, "u8 body")?;
-	expect_len(s_row, span_len(name, "s_row", rows, 2)?, name, "s_row")?;
+	expect_len(s_row, span_len(name, "s_row", rows, s_row_per_row(fq))?, name, "s_row")?;
 	if let Some(sp) = out_signs {
 		expect_len(sp, span_len(name, "out_signs", rows / 32, 4)?, name, "out_signs")?;
 	}
 	let u8_raw = fq.read_span(*u8_part).map_err(|e| format!("{name}: {e}"))?;
 	let u8_up = if tiled { pack_plain8_tiled(&u8_raw, rows, cols)? } else { u8_raw };
-	let sr = read_span_u16(fq, *s_row, name)?;
+	let sr = read_s_row(fq, *s_row, name, rows)?;
 	let sin = if load_sign_in {
 		match sign_in {
 			Some(sn) => Some(DevBuf::from_slice(&read_signs_u32(fq, sn)?, s)),
@@ -198,7 +243,7 @@ pub(super) fn load_plain8_full(
 	};
 	Ok(Plain8Dev {
 		u8_w: DevBuf::from_slice(&u8_up, s),
-		s_row: DevBuf::from_slice(&sr, s),
+		s_row: sr.upload(s),
 		sign_in: sin,
 		out_signs: os,
 		rows,
@@ -218,13 +263,13 @@ pub(super) fn load_plain8_dual(
 		return Err(format!("{name}: expected plain8"));
 	};
 	expect_len(u8_part, span_len(name, "u8 body", rows, cols)?, name, "u8 body")?;
-	expect_len(s_row, span_len(name, "s_row", rows, 2)?, name, "s_row")?;
+	expect_len(s_row, span_len(name, "s_row", rows, s_row_per_row(fq))?, name, "s_row")?;
 	if let Some(sp) = out_signs {
 		expect_len(sp, span_len(name, "out_signs", rows / 32, 4)?, name, "out_signs")?;
 	}
 	let u8_raw = fq.read_span(*u8_part).map_err(|e| format!("{name}: {e}"))?;
 	let u8_tiled = pack_plain8_tiled(&u8_raw, rows, cols)?;
-	let sr = read_span_u16(fq, *s_row, name)?;
+	let sr = read_s_row(fq, *s_row, name, rows)?;
 	let sin = if load_sign_in {
 		match sign_in {
 			Some(sn) => Some(DevBuf::from_slice(&read_signs_u32(fq, sn)?, s)),
@@ -240,7 +285,7 @@ pub(super) fn load_plain8_dual(
 	Ok((
 		Plain8Dev {
 			u8_w: DevBuf::from_slice(&u8_raw, s),
-			s_row: DevBuf::from_slice(&sr, s),
+			s_row: sr.upload(s),
 			sign_in: sin,
 			out_signs: os,
 			rows,
@@ -264,15 +309,15 @@ pub(super) fn load_plain8_rows(
 		return Err(format!("{name}: expected plain8"));
 	};
 	expect_len(u8_part, span_len(name, "u8 body", full_rows, cols)?, name, "u8 body")?;
-	expect_len(s_row, span_len(name, "s_row", full_rows, 2)?, name, "s_row")?;
+	expect_len(s_row, span_len(name, "s_row", full_rows, s_row_per_row(fq))?, name, "s_row")?;
 	if let Some(sp) = out_signs {
 		expect_len(sp, span_len(name, "out_signs", full_rows / 32, 4)?, name, "out_signs")?;
 	}
 	let total_rows =
 		validate_row_ranges(name, row_ranges, full_rows, row_cut_align(*rot_out, out_signs.is_some()))?;
 	let mut u8_sub = Vec::with_capacity(total_rows * cols);
-	let mut sr_sub = Vec::with_capacity(total_rows);
-	let sr_all = read_span_u16(fq, *s_row, name)?;
+	let mut sr_sub: Vec<super::SRowVec> = Vec::new();
+	let sr_all = read_s_row(fq, *s_row, name, full_rows)?;
 	let os_all = match out_signs {
 		Some(sp) => Some(read_span_u32(fq, *sp, name)?),
 		None => None,
@@ -286,7 +331,7 @@ pub(super) fn load_plain8_rows(
 		};
 		let chunk = fq.read_span(sub_span).map_err(|e| format!("{name}: {e}"))?;
 		u8_sub.extend_from_slice(&chunk);
-		sr_sub.extend_from_slice(slice(&sr_all, r0..r1, name, "s_row rows")?);
+		sr_sub.push(sr_all.slice(r0..r1, name)?);
 		if let (Some(all), Some(dst)) = (&os_all, &mut os_sub) {
 			dst.extend_from_slice(slice(all, r0 / 32..r1 / 32, name, "out_signs rows")?);
 		}
@@ -302,7 +347,7 @@ pub(super) fn load_plain8_rows(
 	};
 	Ok(Plain8Dev {
 		u8_w: DevBuf::from_slice(&u8_up, s),
-		s_row: DevBuf::from_slice(&sr_sub, s),
+		s_row: super::SRowVec::merge(sr_sub)?.upload(s),
 		sign_in: sin,
 		out_signs: os_sub.map(|v| DevBuf::from_slice(&v, s)),
 		rows: total_rows,
@@ -328,7 +373,7 @@ pub(super) fn load_plain8_cols(
 		return Err(format!("{name}: column cut [{col0}..{col1}] crosses rot_in={rot_in}"));
 	}
 	expect_len(u8_part, span_len(name, "u8 body", rows, cols)?, name, "u8 body")?;
-	expect_len(s_row, span_len(name, "s_row", rows, 2)?, name, "s_row")?;
+	expect_len(s_row, span_len(name, "s_row", rows, s_row_per_row(fq))?, name, "s_row")?;
 	if let Some(sp) = out_signs {
 		expect_len(sp, span_len(name, "out_signs", rows / 32, 4)?, name, "out_signs")?;
 	}
@@ -338,7 +383,7 @@ pub(super) fn load_plain8_cols(
 		u8_sub.extend_from_slice(slice(&u8_all, r * cols + col0..r * cols + col1, name, "column cut")?);
 	}
 	let u8_up = if tiled { pack_plain8_tiled(&u8_sub, rows, sub_cols)? } else { u8_sub };
-	let sr = read_span_u16(fq, *s_row, name)?;
+	let sr = read_s_row(fq, *s_row, name, rows)?;
 	let sin = match sign_in {
 		Some(sn) => {
 			let full = read_signs_u32(fq, sn)?;
@@ -355,7 +400,7 @@ pub(super) fn load_plain8_cols(
 	};
 	Ok(Plain8Dev {
 		u8_w: DevBuf::from_slice(&u8_up, s),
-		s_row: DevBuf::from_slice(&sr, s),
+		s_row: sr.upload(s),
 		sign_in: sin,
 		out_signs: os,
 		rows,
@@ -371,7 +416,7 @@ pub(super) fn load_plain8_concat_rows(
 	let &(first_name, _) =
 		specs.first().ok_or_else(|| "plain8 concat requires at least one spec".to_string())?;
 	let mut u8_cat = Vec::<u8>::new();
-	let mut sr_cat = Vec::<u16>::new();
+	let mut sr_cat: Vec<super::SRowVec> = Vec::new();
 	let mut os_cat: Option<Vec<u32>> = None;
 	let mut sign_in_name: Option<String> = None;
 	let mut rot_in = 0usize;
@@ -404,13 +449,15 @@ pub(super) fn load_plain8_concat_rows(
 		}
 		let u8_bytes =
 			full_rows.checked_mul(cols).ok_or_else(|| format!("{name}: u8 body size overflow"))?;
-		let sr_bytes = full_rows.checked_mul(2).ok_or_else(|| format!("{name}: s_row size overflow"))?;
+		let sr_bytes = full_rows
+			.checked_mul(s_row_per_row(fq))
+			.ok_or_else(|| format!("{name}: s_row size overflow"))?;
 		expect_len(u8_part, u8_bytes, name, "u8 body")?;
 		expect_len(s_row, sr_bytes, name, "s_row")?;
 		if let Some(sp) = out_signs {
 			expect_len(sp, span_len(name, "out_signs", full_rows / 32, 4)?, name, "out_signs")?;
 		}
-		let sr_all = read_span_u16(fq, *s_row, name)?;
+		let sr_all = read_s_row(fq, *s_row, name, full_rows)?;
 		let os_all = match out_signs {
 			Some(sp) => Some(read_span_u32(fq, *sp, name)?),
 			None => None,
@@ -429,7 +476,7 @@ pub(super) fn load_plain8_concat_rows(
 			};
 			let chunk = fq.read_span(sub_span).map_err(|e| format!("{name}: {e}"))?;
 			u8_cat.extend_from_slice(&chunk);
-			sr_cat.extend_from_slice(slice(&sr_all, r0..r1, name, "s_row rows")?);
+			sr_cat.push(sr_all.slice(r0..r1, name)?);
 			if let (Some(all), Some(dst)) = (&os_all, &mut os_cat) {
 				dst.extend_from_slice(slice(all, r0 / 32..r1 / 32, name, "out_signs rows")?);
 			}
@@ -445,7 +492,7 @@ pub(super) fn load_plain8_concat_rows(
 	};
 	Ok(Plain8Dev {
 		u8_w: DevBuf::from_slice(&u8_tiled, s),
-		s_row: DevBuf::from_slice(&sr_cat, s),
+		s_row: super::SRowVec::merge(sr_cat)?.upload(s),
 		sign_in: sin,
 		out_signs: os_cat.map(|v| DevBuf::from_slice(&v, s)),
 		rows: total_rows,
@@ -467,25 +514,29 @@ fn load_packed_rows(
 	else {
 		return Err(format!("{name}: expected packed"));
 	};
-	let is_t6 = code_is_t6(name, *code)?;
+	let (is_t6, fq_id) = packed_dispatch(name, *code)?;
 	let total_rows =
 		validate_row_ranges(name, row_ranges, full_rows, row_cut_align(*rot_out, out_signs.is_some()))?;
 	validate_quant_rot(name, total_rows, cols, *rot_in, *rot_out, out_signs.is_some())?;
-	expect_len(s_row, span_len(name, "s_row", full_rows, 2)?, name, "s_row")?;
+	expect_len(s_row, span_len(name, "s_row", full_rows, s_row_per_row(fq))?, name, "s_row")?;
 	if let Some(sp) = out_signs {
 		expect_len(sp, span_len(name, "out_signs", full_rows / 32, 4)?, name, "out_signs")?;
 	}
 	let st_all = read_span_u32(fq, *streams, name)?;
-	let st_sub = packed_streams_row_slice(&st_all, full_rows, cols, code.w, row_ranges, name)?;
-	let sr_all = read_span_u16(fq, *s_row, name)?;
-	let mut sr_sub = Vec::with_capacity(total_rows);
+	let st_sub = if fq.version == 2 {
+		packed_streams_row_slice_major(&st_all, full_rows, cols, code.w, row_ranges, name)?
+	} else {
+		packed_streams_row_slice(&st_all, full_rows, cols, code.w, row_ranges, name)?
+	};
+	let sr_all = read_s_row(fq, *s_row, name, full_rows)?;
+	let mut sr_sub: Vec<super::SRowVec> = Vec::new();
 	let os_all = match out_signs {
 		Some(sp) => Some(read_span_u32(fq, *sp, name)?),
 		None => None,
 	};
 	let mut os_sub = os_all.as_ref().map(|_| Vec::<u32>::with_capacity(total_rows / 32));
 	for &(r0, r1) in row_ranges {
-		sr_sub.extend_from_slice(slice(&sr_all, r0..r1, name, "s_row rows")?);
+		sr_sub.push(sr_all.slice(r0..r1, name)?);
 		if let (Some(all), Some(dst)) = (&os_all, &mut os_sub) {
 			dst.extend_from_slice(slice(all, r0 / 32..r1 / 32, name, "out_signs rows")?);
 		}
@@ -500,8 +551,9 @@ fn load_packed_rows(
 	};
 	Ok(PackedDev {
 		is_t6,
+		fq_id,
 		streams: DevBuf::from_slice(&st_sub, s),
-		s_row: DevBuf::from_slice(&sr_sub, s),
+		s_row: super::SRowVec::merge(sr_sub)?.upload(s),
 		unit: *unit,
 		sign_in: sin,
 		out_signs: os_sub.map(|v| DevBuf::from_slice(&v, s)),
@@ -526,7 +578,7 @@ fn load_packed_cols(
 	else {
 		return Err(format!("{name}: expected packed"));
 	};
-	let is_t6 = code_is_t6(name, *code)?;
+	let (is_t6, fq_id) = packed_dispatch(name, *code)?;
 	if !col0.is_multiple_of(32) || !sub_cols.is_multiple_of(32) {
 		return Err(format!("{name}: packed column cut [{col0}..{col1}] not 32-aligned"));
 	}
@@ -534,13 +586,17 @@ fn load_packed_cols(
 		return Err(format!("{name}: column cut [{col0}..{col1}] crosses rot_in={rot_in}"));
 	}
 	validate_quant_rot(name, rows, sub_cols, *rot_in, *rot_out, out_signs.is_some())?;
-	expect_len(s_row, span_len(name, "s_row", rows, 2)?, name, "s_row")?;
+	expect_len(s_row, span_len(name, "s_row", rows, s_row_per_row(fq))?, name, "s_row")?;
 	if let Some(sp) = out_signs {
 		expect_len(sp, span_len(name, "out_signs", rows / 32, 4)?, name, "out_signs")?;
 	}
 	let st_all = read_span_u32(fq, *streams, name)?;
-	let st_sub = packed_streams_col_slice(&st_all, rows, cols, code.w, col0, col1, name)?;
-	let sr = read_span_u16(fq, *s_row, name)?;
+	let st_sub = if fq.version == 2 {
+		packed_streams_col_slice_major(&st_all, rows, cols, code.w, col0, col1, name)?
+	} else {
+		packed_streams_col_slice(&st_all, rows, cols, code.w, col0, col1, name)?
+	};
+	let sr = read_s_row(fq, *s_row, name, rows)?;
 	let sin = match sign_in {
 		Some(sn) => {
 			let full = read_signs_u32(fq, sn)?;
@@ -554,8 +610,9 @@ fn load_packed_cols(
 	};
 	Ok(PackedDev {
 		is_t6,
+		fq_id,
 		streams: DevBuf::from_slice(&st_sub, s),
-		s_row: DevBuf::from_slice(&sr, s),
+		s_row: sr.upload(s),
 		unit: *unit,
 		sign_in: sin,
 		out_signs: os,
@@ -569,8 +626,8 @@ fn load_packed_cols(
 fn load_packed_concat_rows(
 	fq: &Fitq, specs: &[(&str, &[(usize, usize)])], cols: usize, s: Stream,
 ) -> Result<PackedDev, String> {
-	let mut st_cat = Vec::<u32>::new();
-	let mut sr_cat = Vec::<u16>::new();
+	let mut st_parts: Vec<(Vec<u32>, usize)> = Vec::new();
+	let mut sr_cat: Vec<super::SRowVec> = Vec::new();
 	let mut os_cat: Option<Vec<u32>> = None;
 	let mut sign_in_name: Option<String> = None;
 	let mut code_opt: Option<CodeType> = None;
@@ -593,7 +650,7 @@ fn load_packed_concat_rows(
 		else {
 			return Err(format!("{name}: expected packed"));
 		};
-		let _ = code_is_t6(name, *code)?;
+		let _ = packed_dispatch(name, *code)?;
 		if code_opt.is_none() {
 			code_opt = Some(*code);
 			unit = *u;
@@ -616,22 +673,32 @@ fn load_packed_concat_rows(
 		if full_cols != cols {
 			return Err(format!("{name}: concat needs {cols} columns, record has {full_cols}"));
 		}
-		expect_len(s_row, span_len(name, "s_row", full_rows, 2)?, name, "s_row")?;
+		expect_len(s_row, span_len(name, "s_row", full_rows, s_row_per_row(fq))?, name, "s_row")?;
 		if let Some(sp) = out_signs {
 			expect_len(sp, span_len(name, "out_signs", full_rows / 32, 4)?, name, "out_signs")?;
 		}
 		let sub_rows =
 			validate_row_ranges(name, ranges, full_rows, row_cut_align(*ro, out_signs.is_some()))?;
 		let st_all = read_span_u32(fq, *streams, name)?;
-		st_cat
-			.extend_from_slice(&packed_streams_row_slice(&st_all, full_rows, cols, code.w, ranges, name)?);
-		let sr_all = read_span_u16(fq, *s_row, name)?;
+		let (st_sub, local_ntr) = if fq.version == 2 {
+			(
+				packed_streams_row_slice_major(&st_all, full_rows, cols, code.w, ranges, name)?,
+				ranges.iter().map(|(a, b)| (b - a) / 16).sum(),
+			)
+		} else {
+			(
+				packed_streams_row_slice(&st_all, full_rows, cols, code.w, ranges, name)?,
+				ranges.iter().map(|(a, b)| (b - a) / 16).sum(),
+			)
+		};
+		st_parts.push((st_sub, local_ntr));
+		let sr_all = read_s_row(fq, *s_row, name, full_rows)?;
 		let os_all = match out_signs {
 			Some(sp) => Some(read_span_u32(fq, *sp, name)?),
 			None => None,
 		};
 		for &(r0, r1) in ranges {
-			sr_cat.extend_from_slice(slice(&sr_all, r0..r1, name, "s_row rows")?);
+			sr_cat.push(sr_all.slice(r0..r1, name)?);
 			if let (Some(all), Some(dst)) = (&os_all, &mut os_cat) {
 				dst.extend_from_slice(slice(all, r0 / 32..r1 / 32, name, "out_signs rows")?);
 			}
@@ -639,7 +706,27 @@ fn load_packed_concat_rows(
 		total_rows += sub_rows;
 	}
 	let code = code_opt.ok_or_else(|| "packed concat requires at least one spec".to_string())?;
-	let is_t6 = code_is_t6(specs.first().map(|(n, _)| *n).unwrap_or("packed_concat"), code)?;
+	let (is_t6, fq_id) =
+		packed_dispatch(specs.first().map(|(n, _)| *n).unwrap_or("packed_concat"), code)?;
+	let st_cat = if fq.version == 2 {
+		let ntc = cols / 16;
+		let mut out = Vec::with_capacity(st_parts.iter().map(|(v, _)| v.len()).sum());
+		for tc in 0..ntc {
+			for (sub, local_ntr) in &st_parts {
+				for tr in 0..*local_ntr {
+					out.extend_from_slice(slice(
+						sub,
+						(tc * local_ntr + tr) * code.w..(tc * local_ntr + tr + 1) * code.w,
+						"packed concat",
+						"packed stream rows",
+					)?);
+				}
+			}
+		}
+		out
+	} else {
+		st_parts.into_iter().flat_map(|(v, _)| v).collect()
+	};
 	validate_quant_rot(
 		specs.first().map(|(n, _)| *n).unwrap_or("packed_concat"),
 		total_rows,
@@ -657,8 +744,9 @@ fn load_packed_concat_rows(
 	};
 	Ok(PackedDev {
 		is_t6,
+		fq_id,
 		streams: DevBuf::from_slice(&st_cat, s),
-		s_row: DevBuf::from_slice(&sr_cat, s),
+		s_row: super::SRowVec::merge(sr_cat)?.upload(s),
 		unit,
 		sign_in: sin,
 		out_signs: os_cat.map(|v| DevBuf::from_slice(&v, s)),
@@ -876,6 +964,17 @@ mod tests {
 		assert_eq!(row1, (8..16).collect::<Vec<u32>>());
 		let col_mid = packed_streams_col_slice(&streams, 32, 64, 2, 16, 48, "t").unwrap();
 		assert_eq!(col_mid, vec![2, 3, 4, 5, 10, 11, 12, 13]);
+	}
+
+	#[test]
+	fn packed_stream_input_major_slicing() {
+		// 32 rows (2 row tiles), 64 cols (4 col tiles), code_w = 2; tile (tc, tr)
+		// lives at index (tc * 2 + tr) * 2.
+		let streams: Vec<u32> = (0..16).collect();
+		let row1 = packed_streams_row_slice_major(&streams, 32, 64, 2, &[(16, 32)], "t").unwrap();
+		assert_eq!(row1, vec![2, 3, 6, 7, 10, 11, 14, 15]);
+		let col_mid = packed_streams_col_slice_major(&streams, 32, 64, 2, 16, 48, "t").unwrap();
+		assert_eq!(col_mid, vec![4, 5, 6, 7, 8, 9, 10, 11]);
 	}
 
 	#[test]

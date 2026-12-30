@@ -386,19 +386,35 @@ impl QwenEngine {
 			}),
 			measure!("hc_w_down sdot4", {
 				unsafe {
-					hip::fk_plain8_sdot4(
-						r.s,
-						hc.w_down.u8_w.ptr(),
-						hc.w_down.s_row.ptr(),
-						r.xq.ptr(),
-						r.xd.ptr(),
-						xs,
-						r.hc_lora.ptr(),
-						hc_rank,
-						hc_dim,
-						1,
-						hc_rank,
-					);
+					if hc.w_down.s_row.is_f32() {
+						hip::fk_plain8_sdot4_f32(
+							r.s,
+							hc.w_down.u8_w.ptr(),
+							hc.w_down.s_row.ptr_f32(),
+							r.xq.ptr(),
+							r.xd.ptr(),
+							xs,
+							r.hc_lora.ptr(),
+							hc_rank,
+							hc_dim,
+							1,
+							hc_rank,
+						);
+					} else {
+						hip::fk_plain8_sdot4(
+							r.s,
+							hc.w_down.u8_w.ptr(),
+							hc.w_down.s_row.ptr_u16(),
+							r.xq.ptr(),
+							r.xd.ptr(),
+							xs,
+							r.hc_lora.ptr(),
+							hc_rank,
+							hc_dim,
+							1,
+							hc_rank,
+						);
+					}
 				}
 			}),
 			measure!("hc_lora_act_quant", {
@@ -421,20 +437,37 @@ impl QwenEngine {
 			}),
 			measure!("hc_up_combine", {
 				unsafe {
-					hip::fk_hc_up_combine(
-						r.s,
-						hc.w_up.u8_w.ptr(),
-						hc.w_up.s_row.ptr(),
-						up_sout,
-						r.xq.ptr(),
-						r.xd.ptr(),
-						xs,
-						r.hc_normed.ptr(),
-						r.mixed.ptr(),
-						hidden,
-						hc_rank,
-						1,
-					);
+					if hc.w_up.s_row.is_f32() {
+						hip::fk_hc_up_combine_f32(
+							r.s,
+							hc.w_up.u8_w.ptr(),
+							hc.w_up.s_row.ptr_f32(),
+							up_sout,
+							r.xq.ptr(),
+							r.xd.ptr(),
+							xs,
+							r.hc_normed.ptr(),
+							r.mixed.ptr(),
+							hidden,
+							hc_rank,
+							1,
+						);
+					} else {
+						hip::fk_hc_up_combine(
+							r.s,
+							hc.w_up.u8_w.ptr(),
+							hc.w_up.s_row.ptr_u16(),
+							up_sout,
+							r.xq.ptr(),
+							r.xd.ptr(),
+							xs,
+							r.hc_normed.ptr(),
+							r.mixed.ptr(),
+							hidden,
+							hc_rank,
+							1,
+						);
+					}
 				}
 			}),
 			measure!("gdn had_quant", {
@@ -455,20 +488,37 @@ impl QwenEngine {
 			}),
 			measure!("gdn tiled qkvz", {
 				unsafe {
-					hip::fk_plain8_tiled(
-						r.s,
-						qkvz.u8_w.ptr(),
-						qkvz.s_row.ptr(),
-						r.xq.ptr(),
-						r.xd.ptr(),
-						xs,
-						0,
-						r.qkv_in.ptr(),
-						qkvz_rows as i64,
-						hidden,
-						1,
-						qkvz_rows,
-					);
+					if qkvz.s_row.is_f32() {
+						hip::fk_plain8_tiled_f32(
+							r.s,
+							qkvz.u8_w.ptr(),
+							qkvz.s_row.ptr_f32(),
+							r.xq.ptr(),
+							r.xd.ptr(),
+							xs,
+							0,
+							r.qkv_in.ptr(),
+							qkvz_rows as i64,
+							hidden,
+							1,
+							qkvz_rows,
+						);
+					} else {
+						hip::fk_plain8_tiled(
+							r.s,
+							qkvz.u8_w.ptr(),
+							qkvz.s_row.ptr_u16(),
+							r.xq.ptr(),
+							r.xd.ptr(),
+							xs,
+							0,
+							r.qkv_in.ptr(),
+							qkvz_rows as i64,
+							hidden,
+							1,
+							qkvz_rows,
+						);
+					}
 				}
 			}),
 			measure!("gdn had_out128", {

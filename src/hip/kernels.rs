@@ -19,20 +19,44 @@ unsafe extern "C" {
 		s: Stream, u8_tiled: *const u8, s_row: *const u16, xq: *const i8, xd: *const f32, xs: i32,
 		b_off: i32, y: *mut f32, rows: i64, cols: i32, n: i32, y_stride: i32,
 	);
+	pub fn fk_plain8_tiled_f32(
+		s: Stream, u8_tiled: *const u8, s_row: *const f32, xq: *const i8, xd: *const f32, xs: i32,
+		b_off: i32, y: *mut f32, rows: i64, cols: i32, n: i32, y_stride: i32,
+	);
 	pub fn fk_plain8_tiled_had128(
 		s: Stream, u8_tiled: *const u8, s_row: *const u16, x: *const f32, sign_bits: *const u32,
+		y: *mut f32, rows: i64, cols: i32, n: i32, y_stride: i32,
+	);
+	pub fn fk_plain8_tiled_had128_f32(
+		s: Stream, u8_tiled: *const u8, s_row: *const f32, x: *const f32, sign_bits: *const u32,
 		y: *mut f32, rows: i64, cols: i32, n: i32, y_stride: i32,
 	);
 	pub fn fk_plain8_tiled_m64(
 		s: Stream, u8_tiled: *const u8, s_row: *const u16, xq: *const i8, xd: *const f32, xs: i32,
 		b_off: i32, y: *mut f32, rows: i64, cols: i32, n: i32, y_stride: i32,
 	);
+	pub fn fk_plain8_tiled_m64_f32(
+		s: Stream, u8_tiled: *const u8, s_row: *const f32, xq: *const i8, xd: *const f32, xs: i32,
+		b_off: i32, y: *mut f32, rows: i64, cols: i32, n: i32, y_stride: i32,
+	);
 	pub fn fk_plain8_sdot4(
 		s: Stream, u8_w: *const u8, s_row: *const u16, xq: *const i8, xd: *const f32, xs: i32,
 		y: *mut f32, m: i32, k: i32, b: i32, y_stride: i32,
 	);
+	pub fn fk_plain8_sdot4_f32(
+		s: Stream, u8_w: *const u8, s_row: *const f32, xq: *const i8, xd: *const f32, xs: i32,
+		y: *mut f32, m: i32, k: i32, b: i32, y_stride: i32,
+	);
 	pub fn fk_packed(
 		s: Stream, is_t6: i32, streams: *const u32, s_row: *const u16, unit: f32, xq: *const i8,
+		xd: *const f32, xtot: *const f32, xs: i32, b_off: i32, y: *mut f32, rows: i64, cols: i32, n: i32,
+		y_stride: i32,
+	);
+	#[allow(dead_code)]
+	pub fn fk_debug_tile(s: Stream, tw: *const u32, code: i32, out: *mut u8);
+	#[allow(dead_code)]
+	pub fn fk_packed_code(
+		s: Stream, code: i32, streams: *const u32, s_row: *const f32, unit: f32, xq: *const i8,
 		xd: *const f32, xtot: *const f32, xs: i32, b_off: i32, y: *mut f32, rows: i64, cols: i32, n: i32,
 		y_stride: i32,
 	);
@@ -128,6 +152,20 @@ unsafe extern "C" {
 		q_sign: *const u32, q_xq: *mut i8, q_xd: *mut f32, q_xtot: *mut f32, q_xs: i32, q_done: *mut u32,
 	) -> i32;
 	#[allow(clippy::too_many_arguments)]
+	pub fn fk_hc_du_combine_f32(
+		s: Stream, x: *mut f32, hc_norm_w: *const u16, w_inject: *const u16, sign_in: *const u32,
+		normed: *mut f32, inj_out: *mut f32, xq: *mut i8, xd: *mut f32, xs: i32, own_out: *const f32,
+		my_scratch: *const u64, my_flags: *const u64, recv_seq: *mut u32, my_rank: i32, tp: i32, b: i32,
+		spin_limit: i32, err: *mut i32, w_dn_u8: *const u8, w_dn_srow: *const f32, hc_lora: *mut f32,
+		hc_rank: i32, k: i32, ready: *mut u32, produced: *mut u32, consumed: *mut u32,
+		lora_done: *mut u32, lora_ack: *mut u32, w_up_u8: *const u8, w_up_srow: *const f32,
+		up_sout: *const u32, down_sout: *const u32, up_sin: *const u32, push_signs: *const u32,
+		do_had_out128: i32, push_own: *mut f32, push_seq: *mut u32, arrival_cnt: *mut u32,
+		local_row_hash: *mut u32, peer0_scratch: *mut u64, peer0_flags: *mut u64,
+		peer1_scratch: *mut u64, peer1_flags: *mut u64, do_push: i32, mixed: *mut f32, h: i32,
+		q_sign: *const u32, q_xq: *mut i8, q_xd: *mut f32, q_xtot: *mut f32, q_xs: i32, q_done: *mut u32,
+	) -> i32;
+	#[allow(clippy::too_many_arguments)]
 	pub fn fk_p2p_push_bf16(
 		s: Stream, own_inout: *mut f32, out_signs: *const u32, do_had_out128: i32, push_seq: *mut u32,
 		arrival_cnt: *mut u32, local_row_hash: *mut u32, peer0_scratch: *mut u64, peer0_flags: *mut u64,
@@ -147,12 +185,23 @@ unsafe extern "C" {
 		s: Stream, u8_w: *const u8, s_row: *const u16, out_signs: *const u32, xq: *const i8,
 		xd: *const f32, xs: i32, normed: *const f32, mixed: *mut f32, h: i32, hc_rank: i32, b: i32,
 	);
+	pub fn fk_hc_up_combine_f32(
+		s: Stream, u8_w: *const u8, s_row: *const f32, out_signs: *const u32, xq: *const i8,
+		xd: *const f32, xs: i32, normed: *const f32, mixed: *mut f32, h: i32, hc_rank: i32, b: i32,
+	);
 	#[allow(clippy::too_many_arguments)]
 	/// Runs the HC mix's up projection, and when the whole grid fits resident also the next
 	/// projection's rotated quant as an epilogue. Returns 1 when that quant ran here, 0 when the
 	/// caller still has to launch it.
 	pub fn fk_hc_lora_up_combine(
 		s: Stream, u8_w: *const u8, s_row: *const u16, out_signs: *const u32, lora_in: *const f32,
+		down_out_signs: *const u32, up_in_signs: *const u32, normed: *const f32, mixed: *mut f32, h: i32,
+		hc_rank: i32, b: i32, q_sign: *const u32, q_xq: *mut i8, q_xd: *mut f32, q_xtot: *mut f32,
+		xs: i32, q_done: *mut u32, spin_limit: i32, err: *mut i32,
+	) -> i32;
+	#[allow(clippy::too_many_arguments)]
+	pub fn fk_hc_lora_up_combine_f32(
+		s: Stream, u8_w: *const u8, s_row: *const f32, out_signs: *const u32, lora_in: *const f32,
 		down_out_signs: *const u32, up_in_signs: *const u32, normed: *const f32, mixed: *mut f32, h: i32,
 		hc_rank: i32, b: i32, q_sign: *const u32, q_xq: *mut i8, q_xd: *mut f32, q_xtot: *mut f32,
 		xs: i32, q_done: *mut u32, spin_limit: i32, err: *mut i32,

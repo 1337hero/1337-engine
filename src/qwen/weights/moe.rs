@@ -118,6 +118,12 @@ fn quantize_bf16_to_plain8(
 pub(super) fn load_moe(
 	fq: &Fitq, l: usize, geom: &QwenGeom, plan: &ShardPlan, s: Stream,
 ) -> Result<MoeWeights, String> {
+	if fq.version != 1 {
+		return Err(format!(
+			"layer {l}: container v{} routed experts need per-expert code dispatch, not yet wired",
+			fq.version
+		));
+	}
 	let p = format!("{}layers.{l}.mlp.", geom.tensor_prefix);
 	let FfnKind::Moe { moe_inter, shared_inter, .. } = geom.ffn else {
 		return Err(format!("layer {l}: expected MoE"));

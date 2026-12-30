@@ -1230,6 +1230,203 @@ mod tests {
 		);
 	}
 
+	#[test]
+	#[ignore = "requires a ROCm GPU and the upstream vectors_v2 fixtures ($FITQ_VECTORS2_DIR)"]
+	fn gpu_packed_code_matches_cpu_reference_for_all_fq_codes() {
+		use crate::hip::{self, DevBuf};
+
+		let vec_dir =
+			crate::testsupport::require_fixture("FITQ_VECTORS2_DIR", "the upstream vectors_v2 directory");
+		let n_dev = hip::init();
+		if n_dev == 0 {
+			return;
+		}
+		hip::set_device(if n_dev > 1 { 1 } else { 0 });
+		let stream = hip::stream_create();
+		let fq = Fitq::open(vec_dir.join("single")).expect("open vectors_v2/single");
+		let b = 8usize;
+
+		for (tname, rec) in &fq.tensors {
+			let RecordKind::Packed { code, unit, rot_in, s_row, streams, sign_in, .. } = &rec.kind else {
+				continue;
+			};
+			let (rows, cols) = (rec.shape[0], rec.shape[1]);
+			if cols < 32 {
+				continue; // WMMA kernel minimum width; host decode covers these.
+			}
+			let (w_rot, _) = fq.decode_f32(tname).unwrap();
+			let mut x_host = vec![0.0f32; b * cols];
+			for (i, v) in x_host.iter_mut().enumerate() {
+				*v = ((i as f32 * 0.137).sin()) * 0.8 + ((i as f32 * 0.031).cos()) * 0.2;
+			}
+			let signs: Vec<u8> = match sign_in {
+				Some(sn) => fq.decode_signs(sn).unwrap(),
+				None => vec![0; cols],
+			};
+			let bsize = if *rot_in > 1 { *rot_in } else { cols };
+			// x in the weight's rotated basis: sign, then FWHT, per segment.
+			let mut x_rot = x_host.clone();
+			if *rot_in > 1 {
+				let scale = 1.0 / (*rot_in as f32).sqrt();
+				for bi in 0..b {
+					for seg in (0..cols).step_by(bsize) {
+						for (i, v) in x_rot[bi * cols + seg..bi * cols + seg + bsize].iter_mut().enumerate() {
+							*v *= scale;
+							if signs[seg + i] != 0 {
+								*v = -*v;
+							}
+						}
+						let mut h = 1;
+						while h < bsize {
+							for pp in 0..bsize / 2 {
+								let j = (pp / h) * (2 * h) + (pp % h);
+								let (a, c) = (x_rot[bi * cols + seg + j], x_rot[bi * cols + seg + j + h]);
+								x_rot[bi * cols + seg + j] = a + c;
+								x_rot[bi * cols + seg + j + h] = a - c;
+							}
+							h <<= 1;
+						}
+					}
+				}
+			}
+			let mut y_ref = vec![0.0f32; b * rows];
+			for bi in 0..b {
+				for r in 0..rows {
+					let mut acc = 0.0f64;
+					for c in 0..cols {
+						acc += (w_rot[r * cols + c] as f64) * (x_rot[bi * cols + c] as f64);
+					}
+					y_ref[bi * rows + r] = acc as f32;
+				}
+			}
+
+			// Per-32 A8 quant of the rotated input, mirroring k_fitq_had_quant.
+			let mut xq_host = vec![0i8; 16 * cols];
+			let mut xd_host = vec![0.0f32; 16 * (cols / 32)];
+			let mut xtot_host = [0.0f32; 16];
+			for bi in 0..b {
+				for blk in (0..cols).step_by(32) {
+					let amax =
+						x_rot[bi * cols + blk..bi * cols + blk + 32].iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+					let d = amax / 127.0;
+					let cell = (blk / 32) * 16 + bi;
+					xd_host[cell] = d;
+					let mut qsum = 0.0f32;
+					for (k, &v) in x_rot[bi * cols + blk..bi * cols + blk + 32].iter().enumerate() {
+						let q = if d > 0.0 { (v / d).round_ties_even() } else { 0.0 };
+						let qi = q.clamp(-127.0, 127.0) as i8;
+						xq_host[cell * 32 + k] = qi;
+						qsum += qi as f32;
+					}
+					xtot_host[bi] += d * qsum;
+				}
+			}
+			let d_xq = DevBuf::<i8>::new(16 * cols);
+			let d_xd = DevBuf::<f32>::new(16 * (cols / 32));
+			let d_xtot = DevBuf::<f32>::new(16);
+			let d_y = DevBuf::<f32>::new(b * rows);
+			let st_b = fq.read_span(*streams).unwrap();
+			let d_st = DevBuf::<u32>::new(st_b.len() / 4);
+			let sr_b = fq.read_span(*s_row).unwrap();
+			let d_sr = DevBuf::<f32>::new(sr_b.len() / 4);
+			unsafe {
+				hip::upload_raw(d_xq.ptr() as *mut u8, xq_host.as_ptr() as *const u8, xq_host.len(), stream);
+				hip::upload_raw(
+					d_xd.ptr() as *mut u8,
+					xd_host.as_ptr() as *const u8,
+					xd_host.len() * 4,
+					stream,
+				);
+				hip::upload_raw(
+					d_xtot.ptr() as *mut u8,
+					xtot_host.as_ptr() as *const u8,
+					xtot_host.len() * 4,
+					stream,
+				);
+				hip::upload_raw(d_st.ptr() as *mut u8, st_b.as_ptr(), st_b.len(), stream);
+				hip::upload_raw(d_sr.ptr() as *mut u8, sr_b.as_ptr(), sr_b.len(), stream);
+				hip::fk_packed_code(
+					stream,
+					code.fq_id().expect("fq code id"),
+					d_st.ptr(),
+					d_sr.ptr(),
+					*unit,
+					d_xq.ptr(),
+					d_xd.ptr(),
+					d_xtot.ptr(),
+					16,
+					0,
+					d_y.ptr(),
+					rows as i64,
+					cols as i32,
+					b as i32,
+					rows as i32,
+				);
+			}
+			let mut y_gpu = vec![0.0f32; b * rows];
+			unsafe {
+				hip::download_raw(
+					y_gpu.as_mut_ptr() as *mut u8,
+					d_y.ptr() as *const u8,
+					y_gpu.len() * 4,
+					stream,
+				);
+			}
+			hip::sync(stream);
+			let (mut dot, mut na, mut nb) = (0.0f64, 0.0f64, 0.0f64);
+			for (&a, &r) in y_gpu.iter().zip(&y_ref) {
+				dot += (a as f64) * (r as f64);
+				na += (a as f64) * (a as f64);
+				nb += (r as f64) * (r as f64);
+			}
+			let cos = dot / (na.sqrt() * nb.sqrt());
+			eprintln!("[fitq-gpu] {tname} {:?} [{rows}x{cols}]: cosine={cos:.7}", code.name);
+			assert!(cos > 0.9999, "{tname} cosine {cos} < 0.9999");
+		}
+	}
+
+	#[test]
+	#[ignore = "requires a ROCm GPU and the upstream vectors_v2 fixtures ($FITQ_VECTORS2_DIR)"]
+	fn gpu_debug_tile_matches_host_decode() {
+		use crate::hip::{self, DevBuf};
+		let vec_dir =
+			crate::testsupport::require_fixture("FITQ_VECTORS2_DIR", "the upstream vectors_v2 directory");
+		let n_dev = hip::init();
+		if n_dev == 0 {
+			return;
+		}
+		hip::set_device(if n_dev > 1 { 1 } else { 0 });
+		let stream = hip::stream_create();
+		let fq = Fitq::open(vec_dir.join("single")).expect("open vectors_v2/single");
+		for (tname, rec) in &fq.tensors {
+			let RecordKind::Packed { code, streams, .. } = &rec.kind else {
+				continue;
+			};
+			let raw = fq.read_span(*streams).unwrap();
+			let d_st = DevBuf::<u32>::new(raw.len() / 4);
+			let d_out = DevBuf::<u8>::new(256);
+			unsafe {
+				hip::upload_raw(d_st.ptr() as *mut u8, raw.as_ptr(), raw.len(), stream);
+				hip::fk_debug_tile(stream, d_st.ptr(), code.fq_id().unwrap(), d_out.ptr());
+			}
+			let mut gpu_q = vec![0u8; 256];
+			unsafe {
+				hip::download_raw(gpu_q.as_mut_ptr(), d_out.ptr() as *const u8, 256, stream);
+			}
+			hip::sync(stream);
+			let mut words = vec![0u32; code.w];
+			for (i, w) in words.iter_mut().enumerate() {
+				*w = u32::from_le_bytes([raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2], raw[i * 4 + 3]]);
+			}
+			let mut host_q = [0u8; 256];
+			codec::decode_ring_into(&words, 256, *code, &mut host_q);
+			for i in 0..256 {
+				assert_eq!(gpu_q[i], host_q[i], "{tname} tile byte {i}");
+			}
+			eprintln!("[fitq-gpu] debug tile {tname} {:?} matches host", code.name);
+		}
+	}
+
 	fn write_minimal_fitq(path: &Path, header_json: &Value, payload: &[u8]) {
 		let mut hdr = serde_json::to_vec(header_json).unwrap();
 		let padded_hdr_len = (16 + hdr.len()).div_ceil(64) * 64 - 16;

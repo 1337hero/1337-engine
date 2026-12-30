@@ -175,6 +175,12 @@ fn load_packed_slice(
 	fq: &Fitq, name: &str, row_range: Option<(usize, usize)>, col_range: Option<(usize, usize)>,
 	s: Stream,
 ) -> Result<PackedDev, String> {
+	if fq.version != 1 {
+		return Err(format!(
+			"{name}: container v{} drafter linears are not yet wired (plain8/fq4-6 dispatch lands next)",
+			fq.version
+		));
+	}
 	let rec = fq.get(name)?;
 	let RecordKind::Packed { code, rot_in, unit, sign_in, s_row, streams, .. } = &rec.kind else {
 		return Err(format!("{name}: expected packed"));

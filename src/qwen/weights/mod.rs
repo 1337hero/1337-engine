@@ -25,9 +25,35 @@ pub struct ExactDev {
 	pub cols: usize,
 }
 
+/// Per-row scale table: FP16 in container v1, FP32 in v2.
+pub enum SRowDev {
+	F16(DevBuf<u16>),
+	F32(DevBuf<f32>),
+}
+
+impl SRowDev {
+	pub fn ptr_u16(&self) -> *const u16 {
+		match self {
+			Self::F16(d) => d.ptr(),
+			Self::F32(_) => unreachable!("FP32 s_row read as FP16"),
+		}
+	}
+
+	pub fn ptr_f32(&self) -> *const f32 {
+		match self {
+			Self::F32(d) => d.ptr(),
+			Self::F16(_) => unreachable!("FP16 s_row read as FP32"),
+		}
+	}
+
+	pub fn is_f32(&self) -> bool {
+		matches!(self, Self::F32(_))
+	}
+}
+
 pub struct Plain8Dev {
 	pub u8_w: DevBuf<u8>,
-	pub s_row: DevBuf<u16>,
+	pub s_row: SRowDev,
 	pub sign_in: Option<DevBuf<u32>>,
 	pub out_signs: Option<DevBuf<u32>>,
 	pub rows: usize,
@@ -38,8 +64,10 @@ pub struct Plain8Dev {
 
 pub struct PackedDev {
 	pub is_t6: bool,
+	/// Device decoder id for `fq` codes; `None` for v1 `t4`/`t6`.
+	pub fq_id: Option<i32>,
 	pub streams: DevBuf<u32>,
-	pub s_row: DevBuf<u16>,
+	pub s_row: SRowDev,
 	pub unit: f32,
 	pub sign_in: Option<DevBuf<u32>>,
 	pub out_signs: Option<DevBuf<u32>>,
@@ -356,6 +384,75 @@ pub(super) fn read_span_u32(fq: &Fitq, span: Span, ctx: &str) -> Result<Vec<u32>
 pub(super) fn read_span_u16(fq: &Fitq, span: Span, ctx: &str) -> Result<Vec<u16>, String> {
 	let raw = fq.read_span(span).map_err(|e| format!("{ctx}: {e}"))?;
 	Ok(bytes_to_u16(&raw))
+}
+
+pub(super) enum SRowVec {
+	U16(Vec<u16>),
+	F32(Vec<f32>),
+}
+
+impl SRowVec {
+	pub fn slice(&self, range: std::ops::Range<usize>, ctx: &str) -> Result<Self, String> {
+		match self {
+			Self::U16(v) => Ok(Self::U16(slice(v, range, ctx, "s_row rows")?.to_vec())),
+			Self::F32(v) => Ok(Self::F32(slice(v, range, ctx, "s_row rows")?.to_vec())),
+		}
+	}
+
+	pub fn merge(parts: Vec<Self>) -> Result<Self, String> {
+		let mut iter = parts.into_iter();
+		let first = iter.next().ok_or_else(|| "s_row merge needs at least one part".to_string())?;
+		match first {
+			Self::U16(mut acc) => {
+				for part in iter {
+					match part {
+						Self::U16(v) => acc.extend_from_slice(&v),
+						Self::F32(_) => return Err("s_row merge mixes FP16 and FP32".to_string()),
+					}
+				}
+				Ok(Self::U16(acc))
+			}
+			Self::F32(mut acc) => {
+				for part in iter {
+					match part {
+						Self::F32(v) => acc.extend_from_slice(&v),
+						Self::U16(_) => return Err("s_row merge mixes FP16 and FP32".to_string()),
+					}
+				}
+				Ok(Self::F32(acc))
+			}
+		}
+	}
+
+	pub fn upload(self, s: Stream) -> SRowDev {
+		match self {
+			Self::U16(v) => SRowDev::F16(DevBuf::from_slice(&v, s)),
+			Self::F32(v) => SRowDev::F32(DevBuf::from_slice(&v, s)),
+		}
+	}
+}
+
+pub(super) fn read_s_row(fq: &Fitq, span: Span, ctx: &str, rows: usize) -> Result<SRowVec, String> {
+	if fq.version == 2 {
+		if span.len != rows * 4 {
+			return Err(format!(
+				"{ctx}: s_row has {} bytes, expected {} for {rows} rows",
+				span.len,
+				rows * 4
+			));
+		}
+		let raw = fq.read_span(span).map_err(|e| format!("{ctx}: {e}"))?;
+		Ok(SRowVec::F32(raw.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect()))
+	} else {
+		if span.len != rows * 2 {
+			return Err(format!(
+				"{ctx}: s_row has {} bytes, expected {} for {rows} rows",
+				span.len,
+				rows * 2
+			));
+		}
+		Ok(SRowVec::U16(read_span_u16(fq, span, ctx)?))
+	}
 }
 
 pub(super) fn pack_plain8_tiled(u8_rm: &[u8], rows: usize, cols: usize) -> Result<Vec<u8>, String> {
