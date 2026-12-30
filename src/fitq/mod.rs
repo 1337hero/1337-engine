@@ -1387,6 +1387,614 @@ mod tests {
 
 	#[test]
 	#[ignore = "requires a ROCm GPU and the upstream vectors_v2 fixtures ($FITQ_VECTORS2_DIR)"]
+	fn gpu_moe_pairs_v2_matches_cpu_reference_for_mixed_codes() {
+		use crate::hip::{self, DevBuf};
+
+		let vec_dir =
+			crate::testsupport::require_fixture("FITQ_VECTORS2_DIR", "the upstream vectors_v2 directory");
+		let n_dev = hip::init();
+		if n_dev == 0 {
+			return;
+		}
+		hip::set_device(if n_dev > 1 { 1 } else { 0 });
+		let stream = hip::stream_create();
+		let fq = Fitq::open(vec_dir.join("e2e_256x512")).expect("open e2e_256x512");
+		let names = [
+			"model.language_model.layers.0.proj_fq0p5.weight",
+			"model.language_model.layers.0.proj_fq6.weight",
+		];
+		let recs: Vec<_> = names.iter().map(|name| fq.get(name).unwrap().clone()).collect();
+		let (rows, cols) = (256usize, 512usize);
+		let (b, xs) = (2usize, 2usize);
+		let signs = fq.decode_signs("L0.in.x").unwrap();
+		let mut x_host = vec![0.0f32; b * cols];
+		for (i, v) in x_host.iter_mut().enumerate() {
+			*v = ((i as f32 * 0.137).sin()) * 0.8 + ((i as f32 * 0.031).cos()) * 0.2;
+		}
+		let mut x_rot = x_host.clone();
+		for bi in 0..b {
+			for seg in (0..cols).step_by(128) {
+				for (i, v) in x_rot[bi * cols + seg..bi * cols + seg + 128].iter_mut().enumerate() {
+					*v *= 1.0 / 128.0f32.sqrt();
+					if signs[seg + i] != 0 {
+						*v = -*v;
+					}
+				}
+				for h in [1, 2, 4, 8, 16, 32, 64] {
+					for pp in 0..64 {
+						let j = (pp / h) * (2 * h) + (pp % h);
+						let (a, c) = (x_rot[bi * cols + seg + j], x_rot[bi * cols + seg + j + h]);
+						x_rot[bi * cols + seg + j] = a + c;
+						x_rot[bi * cols + seg + j + h] = a - c;
+					}
+				}
+			}
+		}
+		let mut xq_host = vec![0i8; (cols / 32) * xs * 32];
+		let mut xd_host = vec![0.0f32; (cols / 32) * xs];
+		let mut xtot_host = vec![0.0f32; b];
+		for bi in 0..b {
+			for blk in (0..cols).step_by(32) {
+				let amax =
+					x_rot[bi * cols + blk..bi * cols + blk + 32].iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+				let d = amax / 127.0;
+				let cell = (blk / 32) * xs + bi;
+				xd_host[cell] = d;
+				let mut qsum = 0.0f32;
+				for (k, &v) in x_rot[bi * cols + blk..bi * cols + blk + 32].iter().enumerate() {
+					let q = if d > 0.0 { (v / d).round_ties_even() } else { 0.0 };
+					let qi = q.clamp(-127.0, 127.0) as i8;
+					xq_host[cell * 32 + k] = qi;
+					qsum += qi as f32;
+				}
+				xtot_host[bi] += d * qsum;
+			}
+		}
+
+		let mut all_st = Vec::<u8>::new();
+		let mut all_sr = Vec::<u8>::new();
+		let mut word_offs = Vec::new();
+		let mut fq_ids = Vec::new();
+		let mut units = Vec::new();
+		let mut weights = Vec::new();
+		for (name, rec) in names.iter().zip(&recs) {
+			let RecordKind::Packed { code, unit, rot_in, s_row, streams, .. } = &rec.kind else {
+				panic!("{name}: expected packed");
+			};
+			assert_eq!(*rot_in, 128);
+			word_offs.push((all_st.len() / 4) as i64);
+			fq_ids.push(code.fq_id().expect("fq code id"));
+			units.push(*unit);
+			let prev = all_st.len();
+			all_st.resize(prev + streams.len, 0);
+			fq.read_span_into(*streams, &mut all_st[prev..]).unwrap();
+			all_sr.extend_from_slice(&fq.read_span(*s_row).unwrap());
+			weights.push(fq.decode_f32(name).unwrap().0);
+		}
+		let tok_idx = [0i32, 1, 0, 1];
+		let exp_ids = [0i32, 1, 1, 0];
+		let n_pairs = tok_idx.len();
+		let d_st = DevBuf::<u32>::new(all_st.len() / 4);
+		let d_sr = DevBuf::<f32>::new(all_sr.len() / 4);
+		let d_wo = DevBuf::<i64>::new(word_offs.len());
+		let d_fq = DevBuf::<i32>::new(fq_ids.len());
+		let d_u = DevBuf::<f32>::new(units.len());
+		let d_xq = DevBuf::<i8>::new(xq_host.len());
+		let d_xd = DevBuf::<f32>::new(xd_host.len());
+		let d_xtot = DevBuf::<f32>::new(xtot_host.len());
+		let d_ti = DevBuf::<i32>::new(n_pairs);
+		let d_ei = DevBuf::<i32>::new(n_pairs);
+		let d_y = DevBuf::<f32>::new(n_pairs * rows);
+		// SAFETY: source slices stay live until synchronization and every destination matches the launch shape.
+		unsafe {
+			hip::upload_raw(d_st.ptr() as *mut u8, all_st.as_ptr(), all_st.len(), stream);
+			hip::upload_raw(d_sr.ptr() as *mut u8, all_sr.as_ptr(), all_sr.len(), stream);
+			hip::upload_raw(
+				d_wo.ptr() as *mut u8,
+				word_offs.as_ptr() as *const u8,
+				word_offs.len() * 8,
+				stream,
+			);
+			hip::upload_raw(d_fq.ptr() as *mut u8, fq_ids.as_ptr() as *const u8, fq_ids.len() * 4, stream);
+			hip::upload_raw(d_u.ptr() as *mut u8, units.as_ptr() as *const u8, units.len() * 4, stream);
+			hip::upload_raw(d_xq.ptr() as *mut u8, xq_host.as_ptr() as *const u8, xq_host.len(), stream);
+			hip::upload_raw(d_xd.ptr() as *mut u8, xd_host.as_ptr() as *const u8, xd_host.len() * 4, stream);
+			hip::upload_raw(
+				d_xtot.ptr() as *mut u8,
+				xtot_host.as_ptr() as *const u8,
+				xtot_host.len() * 4,
+				stream,
+			);
+			hip::upload_raw(d_ti.ptr() as *mut u8, tok_idx.as_ptr() as *const u8, n_pairs * 4, stream);
+			hip::upload_raw(d_ei.ptr() as *mut u8, exp_ids.as_ptr() as *const u8, n_pairs * 4, stream);
+			hip::fk_moe_pairs_v2(
+				stream,
+				d_st.ptr(),
+				d_wo.ptr(),
+				d_fq.ptr(),
+				d_sr.ptr(),
+				d_u.ptr(),
+				rows as i32,
+				cols as i32,
+				n_pairs as i32,
+				d_ti.ptr(),
+				d_ei.ptr(),
+				d_xq.ptr(),
+				d_xd.ptr(),
+				d_xtot.ptr(),
+				xs as i32,
+				d_y.ptr(),
+			);
+		}
+		let mut y_gpu = vec![0.0f32; n_pairs * rows];
+		// SAFETY: `y_gpu` remains live and untouched until the stream is synchronized.
+		unsafe {
+			hip::download_raw(
+				y_gpu.as_mut_ptr() as *mut u8,
+				d_y.ptr() as *const u8,
+				y_gpu.len() * 4,
+				stream,
+			);
+		}
+		hip::sync(stream);
+		for p in 0..n_pairs {
+			let e = exp_ids[p] as usize;
+			let bi = tok_idx[p] as usize;
+			let mut dot = 0.0f64;
+			let mut na = 0.0f64;
+			let mut nb = 0.0f64;
+			for r in 0..rows {
+				let mut acc = 0.0f64;
+				for c in 0..cols {
+					acc += (weights[e][r * cols + c] as f64) * (x_rot[bi * cols + c] as f64);
+				}
+				let expected = acc as f32;
+				let actual = y_gpu[p * rows + r];
+				dot += (actual as f64) * (expected as f64);
+				na += (actual as f64) * (actual as f64);
+				nb += (expected as f64) * (expected as f64);
+			}
+			let cos = dot / (na.sqrt() * nb.sqrt());
+			assert!(cos > 0.9999, "pair {p} expert {e} cosine {cos} < 0.9999");
+		}
+
+		let RecordKind::Packed { code, s_row, streams, .. } = &recs[0].kind else {
+			unreachable!();
+		};
+		let stream_bytes = fq.read_span(*streams).unwrap();
+		let stream_words: Vec<u32> =
+			stream_bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
+		let ranges = [(0usize, 64usize), (128, 192)];
+		let sliced_streams = crate::qwen::weights::packed_streams_row_slice_major(
+			&stream_words,
+			rows,
+			cols,
+			code.w,
+			&ranges,
+			"sliced gate_up",
+		)
+		.unwrap();
+		let scale_bytes = fq.read_span(*s_row).unwrap();
+		let scales: Vec<f32> =
+			scale_bytes.as_chunks::<4>().0.iter().map(|w| f32::from_le_bytes(*w)).collect();
+		let mut sliced_scales = Vec::new();
+		for (r0, r1) in ranges {
+			sliced_scales.extend_from_slice(&scales[r0..r1]);
+		}
+		let sub_rows = 128usize;
+		let d_sliced_st = DevBuf::<u32>::new(sliced_streams.len());
+		let d_sliced_sr = DevBuf::<f32>::new(sliced_scales.len());
+		let d_sliced_y = DevBuf::<f32>::new(sub_rows);
+		// SAFETY: sliced source vectors stay live until synchronization and the output row count is exact.
+		unsafe {
+			hip::upload_raw(
+				d_sliced_st.ptr() as *mut u8,
+				sliced_streams.as_ptr() as *const u8,
+				sliced_streams.len() * 4,
+				stream,
+			);
+			hip::upload_raw(
+				d_sliced_sr.ptr() as *mut u8,
+				sliced_scales.as_ptr() as *const u8,
+				sliced_scales.len() * 4,
+				stream,
+			);
+			hip::fk_moe_pairs_v2(
+				stream,
+				d_sliced_st.ptr(),
+				d_wo.ptr(),
+				d_fq.ptr(),
+				d_sliced_sr.ptr(),
+				d_u.ptr(),
+				sub_rows as i32,
+				cols as i32,
+				1,
+				d_ti.ptr(),
+				d_ei.ptr(),
+				d_xq.ptr(),
+				d_xd.ptr(),
+				d_xtot.ptr(),
+				xs as i32,
+				d_sliced_y.ptr(),
+			);
+		}
+		let mut sliced_y = vec![0.0f32; sub_rows];
+		// SAFETY: `sliced_y` remains live and untouched until synchronization.
+		unsafe {
+			hip::download_raw(
+				sliced_y.as_mut_ptr() as *mut u8,
+				d_sliced_y.ptr() as *const u8,
+				sliced_y.len() * 4,
+				stream,
+			);
+		}
+		hip::sync(stream);
+		let mut dot = 0.0f64;
+		let mut na = 0.0f64;
+		let mut nb = 0.0f64;
+		let mut out_r = 0usize;
+		for (r0, r1) in ranges {
+			for r in r0..r1 {
+				let mut acc = 0.0f64;
+				for c in 0..cols {
+					acc += (weights[0][r * cols + c] as f64) * (x_rot[c] as f64);
+				}
+				let expected = acc as f32;
+				let actual = sliced_y[out_r];
+				dot += (actual as f64) * (expected as f64);
+				na += (actual as f64) * (actual as f64);
+				nb += (expected as f64) * (expected as f64);
+				out_r += 1;
+			}
+		}
+		let cos = dot / (na.sqrt() * nb.sqrt());
+		assert!(cos > 0.9999, "sliced gate_up cosine {cos} < 0.9999");
+
+		let RecordKind::Packed {
+			code: down_code,
+			unit: down_unit,
+			s_row: down_s_row,
+			streams: down_streams,
+			..
+		} = &recs[1].kind
+		else {
+			unreachable!();
+		};
+		let down_bytes = fq.read_span(*down_streams).unwrap();
+		let down_words: Vec<u32> =
+			down_bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
+		let col0 = 128usize;
+		let sub_cols = 128usize;
+		let sliced_down_streams = crate::qwen::weights::packed_streams_col_slice_major(
+			&down_words,
+			rows,
+			cols,
+			down_code.w,
+			col0,
+			col0 + sub_cols,
+			"sliced down",
+		)
+		.unwrap();
+		let sub_blocks = sub_cols / 32;
+		let mut sub_xq = vec![0i8; sub_blocks * xs * 32];
+		let mut sub_xd = vec![0.0f32; sub_blocks * xs];
+		let mut sub_xtot = vec![0.0f32; b];
+		for (bi, xtot) in sub_xtot.iter_mut().enumerate() {
+			for blk in 0..sub_blocks {
+				let src_cell = (col0 / 32 + blk) * xs + bi;
+				let dst_cell = blk * xs + bi;
+				sub_xd[dst_cell] = xd_host[src_cell];
+				sub_xq[dst_cell * 32..dst_cell * 32 + 32]
+					.copy_from_slice(&xq_host[src_cell * 32..src_cell * 32 + 32]);
+				let qsum: f32 = sub_xq[dst_cell * 32..dst_cell * 32 + 32].iter().map(|&q| q as f32).sum();
+				*xtot += sub_xd[dst_cell] * qsum;
+			}
+		}
+		let down_scale_bytes = fq.read_span(*down_s_row).unwrap();
+		let col_wo = [0i64];
+		let col_fq = [down_code.fq_id().expect("fq code id")];
+		let col_u = [*down_unit];
+		let d_down_st = DevBuf::<u32>::new(sliced_down_streams.len());
+		let d_down_sr = DevBuf::<f32>::new(down_scale_bytes.len() / 4);
+		let d_down_wo = DevBuf::<i64>::new(1);
+		let d_down_fq = DevBuf::<i32>::new(1);
+		let d_down_u = DevBuf::<f32>::new(1);
+		let d_down_xq = DevBuf::<i8>::new(sub_xq.len());
+		let d_down_xd = DevBuf::<f32>::new(sub_xd.len());
+		let d_down_xtot = DevBuf::<f32>::new(sub_xtot.len());
+		let d_down_y = DevBuf::<f32>::new(rows);
+		// SAFETY: down-source vectors stay live until synchronization and all output extents are explicit.
+		unsafe {
+			hip::upload_raw(
+				d_down_st.ptr() as *mut u8,
+				sliced_down_streams.as_ptr() as *const u8,
+				sliced_down_streams.len() * 4,
+				stream,
+			);
+			hip::upload_raw(
+				d_down_sr.ptr() as *mut u8,
+				down_scale_bytes.as_ptr(),
+				down_scale_bytes.len(),
+				stream,
+			);
+			hip::upload_raw(d_down_wo.ptr() as *mut u8, col_wo.as_ptr() as *const u8, 8, stream);
+			hip::upload_raw(d_down_fq.ptr() as *mut u8, col_fq.as_ptr() as *const u8, 4, stream);
+			hip::upload_raw(d_down_u.ptr() as *mut u8, col_u.as_ptr() as *const u8, 4, stream);
+			hip::upload_raw(d_down_xq.ptr() as *mut u8, sub_xq.as_ptr() as *const u8, sub_xq.len(), stream);
+			hip::upload_raw(
+				d_down_xd.ptr() as *mut u8,
+				sub_xd.as_ptr() as *const u8,
+				sub_xd.len() * 4,
+				stream,
+			);
+			hip::upload_raw(
+				d_down_xtot.ptr() as *mut u8,
+				sub_xtot.as_ptr() as *const u8,
+				sub_xtot.len() * 4,
+				stream,
+			);
+			hip::fk_moe_pairs_v2(
+				stream,
+				d_down_st.ptr(),
+				d_down_wo.ptr(),
+				d_down_fq.ptr(),
+				d_down_sr.ptr(),
+				d_down_u.ptr(),
+				rows as i32,
+				sub_cols as i32,
+				1,
+				d_ti.ptr(),
+				d_ei.ptr(),
+				d_down_xq.ptr(),
+				d_down_xd.ptr(),
+				d_down_xtot.ptr(),
+				xs as i32,
+				d_down_y.ptr(),
+			);
+		}
+		let mut down_y = vec![0.0f32; rows];
+		// SAFETY: `down_y` remains live and untouched until synchronization.
+		unsafe {
+			hip::download_raw(
+				down_y.as_mut_ptr() as *mut u8,
+				d_down_y.ptr() as *const u8,
+				down_y.len() * 4,
+				stream,
+			);
+		}
+		hip::sync(stream);
+		dot = 0.0;
+		na = 0.0;
+		nb = 0.0;
+		for r in 0..rows {
+			let mut acc = 0.0f64;
+			for c in 0..sub_cols {
+				acc += (weights[1][r * cols + col0 + c] as f64) * (x_rot[col0 + c] as f64);
+			}
+			let expected = acc as f32;
+			let actual = down_y[r];
+			dot += (actual as f64) * (expected as f64);
+			na += (actual as f64) * (actual as f64);
+			nb += (expected as f64) * (expected as f64);
+		}
+		let cos = dot / (na.sqrt() * nb.sqrt());
+		assert!(cos > 0.9999, "sliced down cosine {cos} < 0.9999");
+	}
+
+	#[test]
+	#[ignore = "requires ROCm GPU"]
+	fn gpu_moe_v2_unrotated_epilogue_and_reduce() {
+		use crate::hip::{self, DevBuf};
+
+		let n_dev = hip::init();
+		if n_dev == 0 {
+			return;
+		}
+		hip::set_device(0);
+		let s = hip::stream_create();
+		let inter = 128usize;
+		let gate: Vec<f32> = (0..inter).map(|i| ((i % 17) as f32 - 8.0) * 0.1).collect();
+		let up: Vec<f32> = (0..inter).map(|i| ((i % 13) as f32 - 6.0) * 0.07).collect();
+		let gu: Vec<f32> = gate.iter().chain(&up).copied().collect();
+		let signs = vec![u32::MAX; 8];
+		let exp = [0i32];
+		let d_gu = DevBuf::from_slice(&gu, s);
+		let d_signs = DevBuf::from_slice(&signs, s);
+		let d_exp = DevBuf::from_slice(&exp, s);
+		let d_xq = DevBuf::<i8>::new(inter);
+		let d_xd = DevBuf::<f32>::new(inter / 32);
+		let d_xtot = DevBuf::<f32>::new(1);
+		// SAFETY: all inputs are live device buffers and the output buffers have the kernel's required sizes.
+		unsafe {
+			hip::fk_moe_swiglu_had_quant_v2(
+				s,
+				d_gu.ptr(),
+				d_signs.ptr(),
+				d_signs.ptr(),
+				d_exp.ptr(),
+				d_xq.ptr(),
+				d_xd.ptr(),
+				d_xtot.ptr(),
+				1,
+				1,
+				inter as i32,
+				1,
+				1,
+			);
+		}
+		let mut got_xq = vec![0i8; inter];
+		let mut got_xd = vec![0.0f32; inter / 32];
+		let mut got_xtot = [0.0f32; 1];
+		// SAFETY: host destinations remain live and untouched until the stream is synchronized.
+		unsafe {
+			d_xq.download(&mut got_xq, s);
+			d_xd.download(&mut got_xd, s);
+			d_xtot.download(&mut got_xtot, s);
+		}
+		hip::sync(s);
+
+		let mut expected_xq = vec![0i8; inter];
+		let mut expected_xd = vec![0.0f32; inter / 32];
+		let mut expected_xtot = 0.0f32;
+		for blk in 0..inter / 32 {
+			let mut values = [0.0f32; 32];
+			let mut amax = 0.0f32;
+			for (k, slot) in values.iter_mut().enumerate() {
+				let i = blk * 32 + k;
+				let g = gate[i];
+				let v = g / (1.0 + (-g).exp()) * up[i];
+				*slot = v;
+				amax = amax.max(v.abs());
+			}
+			let d = amax / 127.0;
+			expected_xd[blk] = d;
+			let mut qsum = 0.0f32;
+			for (k, &v) in values.iter().enumerate() {
+				let q = if d > 0.0 { (v / d).round_ties_even() } else { 0.0 };
+				let qi = q.clamp(-127.0, 127.0) as i8;
+				expected_xq[blk * 32 + k] = qi;
+				qsum += qi as f32;
+			}
+			expected_xtot += d * qsum;
+		}
+		assert_eq!(got_xq, expected_xq);
+		for (got, expected) in got_xd.iter().zip(&expected_xd) {
+			assert!((got - expected).abs() < 1e-6);
+		}
+		assert!((got_xtot[0] - expected_xtot).abs() < 1e-5);
+
+		let hidden = 128usize;
+		let down: Vec<f32> = (0..2 * hidden).map(|i| if i < hidden { 1.0 } else { 2.0 }).collect();
+		let weights = [0.25f32, 0.5];
+		let exp2 = [0i32, 1];
+		let reduce_signs = vec![u32::MAX; 8];
+		let d_down = DevBuf::from_slice(&down, s);
+		let d_weights = DevBuf::from_slice(&weights, s);
+		let d_exp2 = DevBuf::from_slice(&exp2, s);
+		let d_reduce_signs = DevBuf::from_slice(&reduce_signs, s);
+		let d_out = DevBuf::<f32>::zeroed(hidden, s);
+		// SAFETY: both expert rows, weights, and sign tables are live; the output has one hidden row.
+		unsafe {
+			hip::fk_moe_down_unrot_reduce_v2(
+				s,
+				d_down.ptr(),
+				d_reduce_signs.ptr(),
+				d_exp2.ptr(),
+				d_weights.ptr(),
+				d_out.ptr(),
+				hidden as i32,
+				2,
+				1,
+				1,
+			);
+		}
+		let mut out = vec![0.0f32; hidden];
+		// SAFETY: the host output remains live and untouched until synchronization.
+		unsafe { d_out.download(&mut out, s) };
+		hip::sync(s);
+		for v in out {
+			assert!((v - 1.25).abs() < 1e-6);
+		}
+
+		let d_xq_legacy = DevBuf::<i8>::zeroed(inter, s);
+		let d_xd_legacy = DevBuf::<f32>::zeroed(inter / 32, s);
+		let d_xtot_legacy = DevBuf::<f32>::zeroed(1, s);
+		let d_xq_v2 = DevBuf::<i8>::zeroed(inter, s);
+		let d_xd_v2 = DevBuf::<f32>::zeroed(inter / 32, s);
+		let d_xtot_v2 = DevBuf::<f32>::zeroed(1, s);
+		// SAFETY: both launch pairs use the same live inputs and distinct, correctly sized outputs.
+		unsafe {
+			hip::fk_moe_swiglu_had_quant(
+				s,
+				d_gu.ptr(),
+				d_signs.ptr(),
+				d_signs.ptr(),
+				d_exp.ptr(),
+				d_xq_legacy.ptr(),
+				d_xd_legacy.ptr(),
+				d_xtot_legacy.ptr(),
+				1,
+				1,
+				inter as i32,
+				1,
+			);
+			hip::fk_moe_swiglu_had_quant_v2(
+				s,
+				d_gu.ptr(),
+				d_signs.ptr(),
+				d_signs.ptr(),
+				d_exp.ptr(),
+				d_xq_v2.ptr(),
+				d_xd_v2.ptr(),
+				d_xtot_v2.ptr(),
+				1,
+				1,
+				inter as i32,
+				1,
+				128,
+			);
+		}
+		let mut legacy_xq = vec![0i8; inter];
+		let mut v2_xq = vec![0i8; inter];
+		let mut legacy_xd = vec![0.0f32; inter / 32];
+		let mut v2_xd = vec![0.0f32; inter / 32];
+		let mut legacy_xtot = [0.0f32; 1];
+		let mut v2_xtot = [0.0f32; 1];
+		// SAFETY: all host destinations remain live and untouched until synchronization.
+		unsafe {
+			d_xq_legacy.download(&mut legacy_xq, s);
+			d_xq_v2.download(&mut v2_xq, s);
+			d_xd_legacy.download(&mut legacy_xd, s);
+			d_xd_v2.download(&mut v2_xd, s);
+			d_xtot_legacy.download(&mut legacy_xtot, s);
+			d_xtot_v2.download(&mut v2_xtot, s);
+		}
+		hip::sync(s);
+		assert_eq!(legacy_xq, v2_xq);
+		assert_eq!(legacy_xd, v2_xd);
+		assert_eq!(legacy_xtot, v2_xtot);
+
+		let d_out_legacy = DevBuf::<f32>::zeroed(hidden, s);
+		let d_out_v2 = DevBuf::<f32>::zeroed(hidden, s);
+		// SAFETY: the reduce inputs are live and each output has one hidden row.
+		unsafe {
+			hip::fk_moe_down_unrot_reduce(
+				s,
+				d_down.ptr(),
+				d_reduce_signs.ptr(),
+				d_exp2.ptr(),
+				d_weights.ptr(),
+				d_out_legacy.ptr(),
+				hidden as i32,
+				2,
+				1,
+			);
+			hip::fk_moe_down_unrot_reduce_v2(
+				s,
+				d_down.ptr(),
+				d_reduce_signs.ptr(),
+				d_exp2.ptr(),
+				d_weights.ptr(),
+				d_out_v2.ptr(),
+				hidden as i32,
+				2,
+				1,
+				128,
+			);
+		}
+		let mut legacy_out = vec![0.0f32; hidden];
+		let mut v2_out = vec![0.0f32; hidden];
+		// SAFETY: both host outputs remain live and untouched until synchronization.
+		unsafe {
+			d_out_legacy.download(&mut legacy_out, s);
+			d_out_v2.download(&mut v2_out, s);
+		}
+		hip::sync(s);
+		assert_eq!(legacy_out, v2_out);
+	}
+
+	#[test]
+	#[ignore = "requires a ROCm GPU and the upstream vectors_v2 fixtures ($FITQ_VECTORS2_DIR)"]
 	fn gpu_debug_tile_matches_host_decode() {
 		use crate::hip::{self, DevBuf};
 		let vec_dir =

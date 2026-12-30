@@ -318,6 +318,9 @@ impl QwenEngine {
 		let FfnKind::Moe { n_experts, top_k, .. } = self.geom.ffn else {
 			return Err(format!("microbench needs a MoE FFN, got {:?}", self.geom.ffn));
 		};
+		if moe.v2.is_some() {
+			return Err("microbench_layer0 supports legacy v1 MoE weights only".to_string());
+		}
 		hip::set_device(r.dev);
 		let e0 = hip::event_create();
 		let e1 = hip::event_create();

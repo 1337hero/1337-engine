@@ -871,6 +871,98 @@ __global__ void k_fitq_moe_pairs(const uint32_t * __restrict__ all_streams, cons
     }
 }
 
+template <int CODE, int NW>
+static __device__ __forceinline__ void moe_pairs_fq_body(
+    const uint32_t * __restrict__ streams, float (* __restrict__ sum)[2][8],
+    const float * __restrict__ all_srow, const float * __restrict__ exp_units,
+    const int8_t * __restrict__ xq, const float * __restrict__ xd,
+    const float * __restrict__ xtot, int xs, float * __restrict__ y, int rows, int cols,
+    int e, int p, int b, int tr, int hi, int lo) {
+    const FqCode &code = fq_code(CODE);
+    const int ntr = rows / 16;
+    const int nb = cols / 32;
+    const int wid = threadIdx.x >> 5;
+    v8f acc = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int blk = wid; blk < nb; blk += NW) {
+        v2i b0 = {0, 0}, b1 = {0, 0};
+        float dx = 0.0f;
+        if (lo == 0) {
+            const int64_t cell = (int64_t) blk * xs + b;
+            dx = xd[cell];
+            memcpy(&b0, xq + cell * 32 + hi * 8, 8);
+            memcpy(&b1, xq + cell * 32 + 16 + hi * 8, 8);
+        }
+        const v2i a0 = decode_fitq_tile_lane_code(
+            streams + ((2 * blk) * ntr + tr) * code.w, lo, hi, code);
+        const v2i a1 = decode_fitq_tile_lane_code(
+            streams + ((2 * blk + 1) * ntr + tr) * code.w, lo, hi, code);
+        v8i c = {0, 0, 0, 0, 0, 0, 0, 0};
+        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+            false, a0, true, b0, c, false);
+        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+            false, a1, true, b1, c, false);
+        #pragma unroll
+        for (int k = 0; k < 8; k++) acc[k] += (float) c[k] * dx;
+    }
+    if (lo == 0) {
+        #pragma unroll
+        for (int k = 0; k < 8; k++) sum[wid][hi][k] = acc[k];
+    }
+    __syncthreads();
+    if (wid == 0 && lo == 0) {
+        for (int w = 1; w < NW; w++) {
+            #pragma unroll
+            for (int k = 0; k < 8; k++) acc[k] += sum[w][hi][k];
+        }
+        const float corr = code.centre * xtot[b];
+        const float unit = exp_units[e];
+        float sr[8];
+        memcpy(sr, all_srow + (int64_t) e * rows + tr * 16 + hi * 8, 32);
+        float * ydst = y + (int64_t) p * rows + tr * 16 + hi * 8;
+        #pragma unroll
+        for (int k = 0; k < 8; k++) ydst[k] = (acc[k] - corr) * unit * sr[k];
+    }
+}
+
+template <int NW>
+__global__ void k_fitq_moe_pairs_fq(
+    const uint32_t * __restrict__ all_streams, const int64_t * __restrict__ exp_word_off,
+    const int32_t * __restrict__ exp_fq_id, const float * __restrict__ all_srow,
+    const float * __restrict__ exp_units, int rows, int cols,
+    const int32_t * __restrict__ tok_idx, const int32_t * __restrict__ exp_ids,
+    const int8_t * __restrict__ xq, const float * __restrict__ xd,
+    const float * __restrict__ xtot, int xs, float * __restrict__ y) {
+    const int64_t tr = blockIdx.x;
+    const int p = blockIdx.y;
+    const int b = tok_idx[p];
+    const int e = exp_ids[p];
+    if (e < 0) return;
+    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int lo = lane & 15, hi = lane >> 4;
+    __shared__ float sum[NW][2][8];
+    const uint32_t * streams = all_streams + exp_word_off[e];
+    const float * srow = all_srow;
+    const float * units = exp_units;
+    switch (exp_fq_id[e]) {
+        case 0: moe_pairs_fq_body<0, NW>(streams, sum, srow, units, xq, xd, xtot, xs, y, rows, cols, e, p, b, tr, hi, lo); break;
+        case 1: moe_pairs_fq_body<1, NW>(streams, sum, srow, units, xq, xd, xtot, xs, y, rows, cols, e, p, b, tr, hi, lo); break;
+        case 2: moe_pairs_fq_body<2, NW>(streams, sum, srow, units, xq, xd, xtot, xs, y, rows, cols, e, p, b, tr, hi, lo); break;
+        case 3: moe_pairs_fq_body<3, NW>(streams, sum, srow, units, xq, xd, xtot, xs, y, rows, cols, e, p, b, tr, hi, lo); break;
+        case 4: moe_pairs_fq_body<4, NW>(streams, sum, srow, units, xq, xd, xtot, xs, y, rows, cols, e, p, b, tr, hi, lo); break;
+        case 5: moe_pairs_fq_body<5, NW>(streams, sum, srow, units, xq, xd, xtot, xs, y, rows, cols, e, p, b, tr, hi, lo); break;
+        case 6: moe_pairs_fq_body<6, NW>(streams, sum, srow, units, xq, xd, xtot, xs, y, rows, cols, e, p, b, tr, hi, lo); break;
+        case 7: moe_pairs_fq_body<7, NW>(streams, sum, srow, units, xq, xd, xtot, xs, y, rows, cols, e, p, b, tr, hi, lo); break;
+        case 8: moe_pairs_fq_body<8, NW>(streams, sum, srow, units, xq, xd, xtot, xs, y, rows, cols, e, p, b, tr, hi, lo); break;
+        case 9: moe_pairs_fq_body<9, NW>(streams, sum, srow, units, xq, xd, xtot, xs, y, rows, cols, e, p, b, tr, hi, lo); break;
+        case 10: moe_pairs_fq_body<10, NW>(streams, sum, srow, units, xq, xd, xtot, xs, y, rows, cols, e, p, b, tr, hi, lo); break;
+        case 11: moe_pairs_fq_body<11, NW>(streams, sum, srow, units, xq, xd, xtot, xs, y, rows, cols, e, p, b, tr, hi, lo); break;
+        case 12: moe_pairs_fq_body<12, NW>(streams, sum, srow, units, xq, xd, xtot, xs, y, rows, cols, e, p, b, tr, hi, lo); break;
+        case 13: moe_pairs_fq_body<13, NW>(streams, sum, srow, units, xq, xd, xtot, xs, y, rows, cols, e, p, b, tr, hi, lo); break;
+        case 14: moe_pairs_fq_body<14, NW>(streams, sum, srow, units, xq, xd, xtot, xs, y, rows, cols, e, p, b, tr, hi, lo); break;
+        default: break;
+    }
+}
+
 static __device__ __forceinline__ float bf16_to_f32(uint16_t bits) {
     return __uint_as_float((uint32_t) bits << 16);
 }
@@ -3332,7 +3424,7 @@ static __device__ __forceinline__ void moe_swiglu_had_quant_body(
     const float * __restrict__ gu_y, const uint32_t * __restrict__ gu_out_signs,
     const uint32_t * __restrict__ down_in_signs, int e, int p, int8_t * __restrict__ xq,
     float * __restrict__ xd, float * __restrict__ xtot, int xs, int inter_local, int down_rot_in,
-    float * __restrict__ sh, float * __restrict__ wsum) {
+    float * __restrict__ sh, float * __restrict__ wsum, int gu_rot_out) {
     const int t = threadIdx.x;
     const int wid = t >> 5, lane = t & 31;
     const int gu_rows = 2 * inter_local;
@@ -3342,7 +3434,7 @@ static __device__ __forceinline__ void moe_swiglu_had_quant_body(
     for (int g = wid; g < n_groups; g += 4) {
         const float * yrow = gu_y + (int64_t) p * gu_rows + g * 128;
         float v0 = yrow[4 * lane + 0], v1 = yrow[4 * lane + 1], v2 = yrow[4 * lane + 2], v3 = yrow[4 * lane + 3];
-        wave_had128_signs(v0, v1, v2, v3, gsigns, g * 128, lane);
+        if (gu_rot_out == 128) wave_had128_signs(v0, v1, v2, v3, gsigns, g * 128, lane);
         sh[g * 128 + 4 * lane + 0] = v0;
         sh[g * 128 + 4 * lane + 1] = v1;
         sh[g * 128 + 4 * lane + 2] = v2;
@@ -3355,7 +3447,7 @@ static __device__ __forceinline__ void moe_swiglu_had_quant_body(
     const float inv_s = down_rot_in > 1 ? rsqrtf((float) down_rot_in) : 1.0f;
     for (int i = t; i < inter_local; i += 128) {
         float act = silu_f(sh[i]) * sh[inter_local + i] * inv_s;
-        if ((dsigns[i >> 5] >> (i & 31)) & 1u) act = -act;
+        if (down_rot_in > 1 && ((dsigns[i >> 5] >> (i & 31)) & 1u)) act = -act;
         sh[i] = act;
     }
     __syncthreads();
@@ -3405,14 +3497,14 @@ __global__ void k_fitq_moe_swiglu_had_quant(const float * __restrict__ gu_y,
                                             const int32_t * __restrict__ exp_ids,
                                             int8_t * __restrict__ xq, float * __restrict__ xd,
                                             float * __restrict__ xtot, int xs,
-                                            int inter_local, int down_rot_in) {
+                                            int inter_local, int down_rot_in, int gu_rot_out) {
     const int p = blockIdx.x;
     const int e = exp_ids[p];
     if (e < 0) return;
     __shared__ float sh[2048];
     __shared__ float wsum[4];
     moe_swiglu_had_quant_body(gu_y, gu_out_signs, down_in_signs, e, p, xq, xd, xtot, xs,
-                              inter_local, down_rot_in, sh, wsum);
+                              inter_local, down_rot_in, sh, wsum, gu_rot_out);
 }
 
 // One (token, 128-row block) of the top-8 unrotate, weight and sum. Four warps take two pairs
@@ -3421,7 +3513,8 @@ __global__ void k_fitq_moe_swiglu_had_quant(const float * __restrict__ gu_y,
 static __device__ __forceinline__ void moe_down_unrot_reduce_k8_body(
     const float * __restrict__ down_y, const uint32_t * __restrict__ down_out_signs,
     const int32_t * __restrict__ exp_ids, const float * __restrict__ exp_weights,
-    float * __restrict__ mlp_out, int hidden, int b, int hb, float (* __restrict__ sh)[128]) {
+    float * __restrict__ mlp_out, int hidden, int b, int hb, float (* __restrict__ sh)[128],
+    int down_rot_out) {
     const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r0 = hb * 128;
     const int sign_words = hidden >> 5;
@@ -3433,7 +3526,8 @@ static __device__ __forceinline__ void moe_down_unrot_reduce_k8_body(
             const float w = exp_weights[p];
             const float4 yv = *(const float4 *) (down_y + (int64_t) p * hidden + r0 + 4 * lane);
             float v0 = yv.x, v1 = yv.y, v2 = yv.z, v3 = yv.w;
-            wave_had128_signs(v0, v1, v2, v3, down_out_signs + (int64_t) e * sign_words, r0, lane);
+            if (down_rot_out == 128)
+                wave_had128_signs(v0, v1, v2, v3, down_out_signs + (int64_t) e * sign_words, r0, lane);
             sh[row][4 * lane + 0] = w * v0;
             sh[row][4 * lane + 1] = w * v1;
             sh[row][4 * lane + 2] = w * v2;
@@ -3465,10 +3559,10 @@ __global__ void k_fitq_moe_down_unrot_reduce_k8(const float * __restrict__ down_
                                                 const int32_t * __restrict__ exp_ids,
                                                 const float * __restrict__ exp_weights,
                                                 float * __restrict__ mlp_out,
-                                                int hidden) {
+                                                int hidden, int down_rot_out) {
     __shared__ float sh[8][128];
     moe_down_unrot_reduce_k8_body(down_y, down_out_signs, exp_ids, exp_weights, mlp_out, hidden,
-                                  blockIdx.y, blockIdx.x, sh);
+                                  blockIdx.y, blockIdx.x, sh, down_rot_out);
 }
 
 __global__ void k_fitq_moe_down_unrot_reduce(const float * __restrict__ down_y,
@@ -3476,7 +3570,7 @@ __global__ void k_fitq_moe_down_unrot_reduce(const float * __restrict__ down_y,
                                              const int32_t * __restrict__ exp_ids,
                                              const float * __restrict__ exp_weights,
                                              float * __restrict__ mlp_out,
-                                             int hidden, int top_k) {
+                                             int hidden, int top_k, int down_rot_out) {
     const int g = blockIdx.x, b = blockIdx.y, lane = threadIdx.x;
     const int r0 = g * 128;
     const int sign_words = hidden >> 5;
@@ -3488,7 +3582,8 @@ __global__ void k_fitq_moe_down_unrot_reduce(const float * __restrict__ down_y,
         const float w = exp_weights[p];
         const float * yrow = down_y + (int64_t) p * hidden + r0;
         float v0 = yrow[4 * lane + 0], v1 = yrow[4 * lane + 1], v2 = yrow[4 * lane + 2], v3 = yrow[4 * lane + 3];
-        wave_had128_signs(v0, v1, v2, v3, down_out_signs + (int64_t) e * sign_words, r0, lane);
+        if (down_rot_out == 128)
+            wave_had128_signs(v0, v1, v2, v3, down_out_signs + (int64_t) e * sign_words, r0, lane);
         s0 += w * v0; s1 += w * v1; s2 += w * v2; s3 += w * v3;
     }
     float * dst = mlp_out + (int64_t) b * hidden + r0 + 4 * lane;
@@ -3501,12 +3596,13 @@ __global__ void k_fitq_shared_swiglu(const float * __restrict__ gate, const floa
     if (i < n) act[i] = silu_f(gate[i]) * up[i];
 }
 
+template <bool GATED>
 __global__ void k_fitq_shared_gate_add(float * __restrict__ mlp_out, const float * __restrict__ shared_out,
                                        const float * __restrict__ gate_scalar, int D) {
     const int d = blockIdx.x * 256 + threadIdx.x;
     if (d >= D) return;
     const int b = blockIdx.y;
-    const float g = sigmoid_f(gate_scalar[b]);
+    const float g = GATED ? gate_scalar[b] : sigmoid_f(gate_scalar[b]);
     mlp_out[(int64_t) b * D + d] += g * shared_out[(int64_t) b * D + d];
 }
 
@@ -6325,7 +6421,7 @@ __global__ void k_fitq_moe_grouped_gu_swiglu(
         }
         __syncthreads();
         moe_swiglu_had_quant_body(y, gu_out_signs, down_in_signs, e, p, xq_out, xd_out, xtot_out,
-                                  xs, inter_local, down_rot_in, smem, smem + 2 * inter_local);
+                                  xs, inter_local, down_rot_in, smem, smem + 2 * inter_local, 128);
         if (tid == 0) pair_done[p * MOE_PAIR_DONE_STRIDE] = 0u;
     }
 }
@@ -6492,7 +6588,7 @@ __global__ void k_fitq_moe_back_half(
         }
         __syncthreads();
         moe_swiglu_had_quant_body(gu_y, gu_out_signs, down_in_signs, e, p, xq_act, xd_act, xtot_act,
-                                  xs, inter_local, down_rot_in, smem, smem + 2 * inter_local);
+                                  xs, inter_local, down_rot_in, smem, smem + 2 * inter_local, 128);
         if (tid == 0) {
             __threadfence();
             atomicAdd(&grp_sw_done[pair_grp[p] * MOE_PAIR_DONE_STRIDE], 1u);
@@ -6559,7 +6655,7 @@ __global__ void k_fitq_moe_back_half(
         }
         __syncthreads();
         moe_down_unrot_reduce_k8_body(dn_y, down_out_signs, exp_ids, exp_weights, mlp_out, hidden,
-                                      tok, hb, rsh);
+                                      tok, hb, rsh, 128);
         if (tid == 0) {
             const uint32_t ack = atomicAdd(&tok_dn_ack[tok * MOE_PAIR_DONE_STRIDE], 1u) + 1u;
             if (ack == (uint32_t) n_hb) {
@@ -8831,7 +8927,7 @@ void fk_moe_swiglu_had_quant(hipStream_t s, const float * gu_y, const uint32_t *
                              int8_t * xq, float * xd, float * xtot, int xs, int n_pairs,
                              int inter_local, int down_rot_in) {
     hipLaunchKernelGGL(k_fitq_moe_swiglu_had_quant, dim3((uint32_t) n_pairs), dim3(128), 0, s,
-                       gu_y, gu_out_signs, down_in_signs, exp_ids, xq, xd, xtot, xs, inter_local, down_rot_in);
+                       gu_y, gu_out_signs, down_in_signs, exp_ids, xq, xd, xtot, xs, inter_local, down_rot_in, 128);
 }
 
 // One launch for the gate_up grouped GEMM and the swiglu epilogue when the whole persistent grid
@@ -8880,16 +8976,38 @@ void fk_moe_grouped_gu_swiglu(hipStream_t s, const uint32_t * all_streams, const
                             xs, n_pairs, inter_local, down_rot_in);
 }
 
+void fk_moe_swiglu_had_quant_v2(hipStream_t s, const float * gu_y, const uint32_t * gu_out_signs,
+                                const uint32_t * down_in_signs, const int32_t * exp_ids,
+                                int8_t * xq, float * xd, float * xtot, int xs, int n_pairs,
+                                int inter_local, int down_rot_in, int gu_rot_out) {
+    hipLaunchKernelGGL(k_fitq_moe_swiglu_had_quant, dim3((uint32_t) n_pairs), dim3(128), 0, s,
+                       gu_y, gu_out_signs, down_in_signs, exp_ids, xq, xd, xtot, xs, inter_local,
+                       down_rot_in, gu_rot_out);
+}
+
 void fk_moe_down_unrot_reduce(hipStream_t s, const float * down_y, const uint32_t * down_out_signs,
                               const int32_t * exp_ids, const float * exp_weights, float * mlp_out,
                               int hidden, int top_k, int B) {
     if (top_k == 8) {
         hipLaunchKernelGGL(k_fitq_moe_down_unrot_reduce_k8, dim3((uint32_t) (hidden / 128), (uint32_t) B),
-                           dim3(128), 0, s, down_y, down_out_signs, exp_ids, exp_weights, mlp_out, hidden);
+                           dim3(128), 0, s, down_y, down_out_signs, exp_ids, exp_weights, mlp_out, hidden, 128);
         return;
     }
     hipLaunchKernelGGL(k_fitq_moe_down_unrot_reduce, dim3((uint32_t) (hidden / 128), (uint32_t) B), dim3(32), 0, s,
-                       down_y, down_out_signs, exp_ids, exp_weights, mlp_out, hidden, top_k);
+                       down_y, down_out_signs, exp_ids, exp_weights, mlp_out, hidden, top_k, 128);
+}
+
+void fk_moe_down_unrot_reduce_v2(hipStream_t s, const float * down_y, const uint32_t * down_out_signs,
+                                 const int32_t * exp_ids, const float * exp_weights, float * mlp_out,
+                                 int hidden, int top_k, int B, int down_rot_out) {
+    if (top_k == 8) {
+        hipLaunchKernelGGL(k_fitq_moe_down_unrot_reduce_k8, dim3((uint32_t) (hidden / 128), (uint32_t) B),
+                           dim3(128), 0, s, down_y, down_out_signs, exp_ids, exp_weights, mlp_out,
+                           hidden, down_rot_out);
+        return;
+    }
+    hipLaunchKernelGGL(k_fitq_moe_down_unrot_reduce, dim3((uint32_t) (hidden / 128), (uint32_t) B), dim3(32), 0, s,
+                       down_y, down_out_signs, exp_ids, exp_weights, mlp_out, hidden, top_k, down_rot_out);
 }
 
 // The routed MoE back half in one launch when the batch is in the fused window, the reduce is the
@@ -9011,7 +9129,7 @@ void fk_shared_swiglu(hipStream_t s, const float * gate, const float * up, float
 
 void fk_shared_gate_add(hipStream_t s, float * mlp_out, const float * shared_out,
                         const float * gate_scalar, int D, int B) {
-    hipLaunchKernelGGL(k_fitq_shared_gate_add, dim3((uint32_t) ((D + 255) / 256), (uint32_t) B), dim3(256), 0, s,
+    hipLaunchKernelGGL((k_fitq_shared_gate_add<false>), dim3((uint32_t) ((D + 255) / 256), (uint32_t) B), dim3(256), 0, s,
                        mlp_out, shared_out, gate_scalar, D);
 }
 
@@ -9249,6 +9367,18 @@ void fk_shared_down_add_plain8(hipStream_t s, const uint8_t * down_u8, const voi
                            act, gsc, own_out, M, sh_local, B, rot_in_128,
                            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0);
     }
+}
+
+void fk_shared_gsc_vec(hipStream_t s, const uint16_t * w_gsc, const float * x,
+                       float * gsc_out, int K, int B) {
+    hipLaunchKernelGGL(k_fitq_shared_gsc_vec, dim3((uint32_t) B), dim3(32), 0, s,
+                       w_gsc, x, gsc_out, K, B);
+}
+
+void fk_shared_gate_add_gated(hipStream_t s, float * mlp_out, const float * shared_out,
+                              const float * gate_scalar, int D, int B) {
+    hipLaunchKernelGGL((k_fitq_shared_gate_add<true>), dim3((uint32_t) ((D + 255) / 256), (uint32_t) B), dim3(256), 0, s,
+                       mlp_out, shared_out, gate_scalar, D);
 }
 
 void fk_shared_gate_up_swiglu(hipStream_t s, const uint16_t * w_gate, const uint16_t * w_up,
@@ -9518,6 +9648,16 @@ void fk_moe_pairs(hipStream_t s, const uint32_t * all_streams, const int64_t * e
     const dim3 grid((uint32_t) (rows / 16), (uint32_t) n_pairs);
     hipLaunchKernelGGL((k_fitq_moe_pairs<4>), grid, dim3(128), 0, s, all_streams, exp_word_off, exp_is_t6,
                        (const _Float16 *) all_srow, exp_units, rows, cols, tok_idx, exp_ids, xq, xd, xtot, xs, y);
+}
+
+void fk_moe_pairs_v2(hipStream_t s, const uint32_t * all_streams, const int64_t * exp_word_off,
+                     const int32_t * exp_fq_id, const float * all_srow, const float * exp_units,
+                     int rows, int cols, int n_pairs, const int32_t * tok_idx, const int32_t * exp_ids,
+                     const int8_t * xq, const float * xd, const float * xtot, int xs, float * y) {
+    const dim3 grid((uint32_t) (rows / 16), (uint32_t) n_pairs);
+    hipLaunchKernelGGL((k_fitq_moe_pairs_fq<4>), grid, dim3(128), 0, s,
+                       all_streams, exp_word_off, exp_fq_id, all_srow, exp_units,
+                       rows, cols, tok_idx, exp_ids, xq, xd, xtot, xs, y);
 }
 
 void fk_f32_to_f16_clamp(hipStream_t s, const float * src, void * dst, int n_elems) {

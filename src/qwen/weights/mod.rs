@@ -3,6 +3,8 @@
 pub(super) mod moe;
 pub mod mtp;
 pub(super) mod plain8;
+#[cfg(test)]
+pub(crate) use plain8::{packed_streams_col_slice_major, packed_streams_row_slice_major};
 pub(super) mod ple;
 
 use moe::load_moe;
@@ -187,6 +189,11 @@ pub enum AttnWeights {
 	Full(FullAttnWeights),
 }
 
+pub struct SharedExpertV2Weights {
+	pub gate_up: PairedProj,
+	pub down: ProjDev,
+}
+
 pub struct SharedExpertWeights {
 	pub inter_local: usize,
 	pub gate_u8: DevBuf<u8>,
@@ -197,6 +204,16 @@ pub struct SharedExpertWeights {
 	pub down_srow: DevBuf<u16>,
 	pub down_rot_in_128: bool,
 	pub gate_proj: DevBuf<u16>,
+	pub v2: Option<SharedExpertV2Weights>,
+}
+
+pub struct MoeV2Weights {
+	pub gu_fq_id: DevBuf<i32>,
+	pub down_fq_id: DevBuf<i32>,
+	pub gu_srow: DevBuf<f32>,
+	pub down_srow: DevBuf<f32>,
+	pub gu_rot_out: usize,
+	pub down_rot_out: usize,
 }
 
 pub struct MoeWeights {
@@ -220,7 +237,8 @@ pub struct MoeWeights {
 	pub down_srow: DevBuf<u16>,
 	pub down_units: DevBuf<f32>,
 	pub down_out_signs: DevBuf<u32>,
-	pub shared: Option<SharedExpertWeights>,
+	pub shared: Option<Box<SharedExpertWeights>>,
+	pub v2: Option<MoeV2Weights>,
 }
 
 pub struct DenseSwiGluWeights {

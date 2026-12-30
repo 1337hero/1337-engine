@@ -66,6 +66,12 @@ unsafe extern "C" {
 		tok_idx: *const i32, exp_ids: *const i32, xq: *const i8, xd: *const f32, xtot: *const f32,
 		xs: i32, y: *mut f32,
 	);
+	pub fn fk_moe_pairs_v2(
+		s: Stream, all_streams: *const u32, exp_word_off: *const i64, exp_fq_id: *const i32,
+		all_srow: *const f32, exp_units: *const f32, rows: i32, cols: i32, n_pairs: i32,
+		tok_idx: *const i32, exp_ids: *const i32, xq: *const i8, xd: *const f32, xtot: *const f32,
+		xs: i32, y: *mut f32,
+	);
 	pub fn fk_moe_group(
 		s: Stream, tok_idx: *const i32, exp_ids: *const i32, n_pairs: i32, n_local_experts: i32,
 		n_groups: *mut i32, grp_exp: *mut i32, grp_cnt: *mut i32, grp_pairs: *mut i32,
@@ -338,6 +344,15 @@ unsafe extern "C" {
 		s: Stream, down_y: *const f32, down_out_signs: *const u32, exp_ids: *const i32,
 		exp_weights: *const f32, mlp_out: *mut f32, hidden: i32, top_k: i32, b: i32,
 	);
+	pub fn fk_moe_swiglu_had_quant_v2(
+		s: Stream, gu_y: *const f32, gu_out_signs: *const u32, down_in_signs: *const u32,
+		exp_ids: *const i32, xq: *mut i8, xd: *mut f32, xtot: *mut f32, xs: i32, n_pairs: i32,
+		inter_local: i32, down_rot_in: i32, gu_rot_out: i32,
+	);
+	pub fn fk_moe_down_unrot_reduce_v2(
+		s: Stream, down_y: *const f32, down_out_signs: *const u32, exp_ids: *const i32,
+		exp_weights: *const f32, mlp_out: *mut f32, hidden: i32, top_k: i32, b: i32, down_rot_out: i32,
+	);
 	#[allow(dead_code)]
 	pub fn fk_shared_swiglu(s: Stream, gate: *const f32, up: *const f32, act: *mut f32, n: i32);
 	#[allow(clippy::too_many_arguments)]
@@ -352,6 +367,12 @@ unsafe extern "C" {
 		own_out: *mut f32, m: i32, sh_local: i32, b: i32, rot_in_128: i32, push_tp: i32, my_rank: i32,
 		push_seq: *mut u32, arrival_cnt: *mut u32, local_row_hash: *mut u32, peer0_scratch: *mut u64,
 		peer0_flags: *mut u64, peer1_scratch: *mut u64, peer1_flags: *mut u64,
+	);
+	pub fn fk_shared_gsc_vec(
+		s: Stream, w_gsc: *const u16, x: *const f32, gsc_out: *mut f32, k: i32, b: i32,
+	);
+	pub fn fk_shared_gate_add_gated(
+		s: Stream, mlp_out: *mut f32, shared_out: *const f32, gate_scalar: *const f32, d: i32, b: i32,
 	);
 	pub fn fk_shared_gate_up_swiglu(
 		s: Stream, w_gate: *const u16, w_up: *const u16, w_gsc: *const u16, x: *const f32, act: *mut f32,

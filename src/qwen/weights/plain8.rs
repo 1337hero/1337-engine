@@ -55,7 +55,7 @@ fn read_checked_sign_in(
 }
 
 /// `(is_t6, fq_id)`: v1 `t4`/`t6` use the IS_T6 kernel; `fq` codes use `fk_packed_code`.
-fn packed_dispatch(name: &str, code: CodeType) -> Result<(bool, Option<i32>), String> {
+pub(super) fn packed_dispatch(name: &str, code: CodeType) -> Result<(bool, Option<i32>), String> {
 	match code.name {
 		CodeName::T4 => Ok((false, None)),
 		CodeName::T6 => Ok((true, None)),
@@ -74,7 +74,7 @@ fn s_row_per_row(fq: &Fitq) -> usize {
 /// indexes 32-row groups, and `fk_had_out128` rotates 128-row groups, so a cut
 /// that is not a multiple of `rot_out` would rotate rows the source tensor
 /// never grouped together.
-fn row_cut_align(rot_out: usize, has_out_signs: bool) -> usize {
+pub(super) fn row_cut_align(rot_out: usize, has_out_signs: bool) -> usize {
 	if rot_out > 1 {
 		rot_out.max(32)
 	} else if has_out_signs {
@@ -86,11 +86,13 @@ fn row_cut_align(rot_out: usize, has_out_signs: bool) -> usize {
 
 /// `rows` comes from the file, so the derived span lengths are computed checked:
 /// a wrapping product would let `expect_len` pass against a short span.
-fn span_len(name: &str, what: &str, rows: usize, per_row: usize) -> Result<usize, String> {
+pub(super) fn span_len(
+	name: &str, what: &str, rows: usize, per_row: usize,
+) -> Result<usize, String> {
 	rows.checked_mul(per_row).ok_or_else(|| format!("{name}: {what} length overflows"))
 }
 
-fn validate_row_ranges(
+pub(super) fn validate_row_ranges(
 	name: &str, row_ranges: &[(usize, usize)], full_rows: usize, align: usize,
 ) -> Result<usize, String> {
 	let mut total = 0usize;
@@ -178,12 +180,22 @@ fn packed_streams_col_slice(
 
 /// Row cut for input-major (`[K/16, N/16, W]`) streams: tiles emitted column-major
 /// over the selected row tiles, matching `fk_packed_code`'s tile indexing.
-fn packed_streams_row_slice_major(
+pub(crate) fn packed_streams_row_slice_major(
 	streams: &[u32], full_rows: usize, cols: usize, code_w: usize, row_ranges: &[(usize, usize)],
 	name: &str,
 ) -> Result<Vec<u32>, String> {
 	let ntr_full = full_rows / 16;
 	let ntc = cols / 16;
+	let need_words = ntr_full
+		.checked_mul(ntc)
+		.and_then(|v| v.checked_mul(code_w))
+		.ok_or_else(|| format!("{name}: packed stream size overflow"))?;
+	if streams.len() != need_words {
+		return Err(format!(
+			"{name}: packed streams hold {} u32s, geometry needs {need_words}",
+			streams.len()
+		));
+	}
 	let total_tiles: usize = row_ranges.iter().map(|(a, b)| (b - a) / 16).sum();
 	let mut out = Vec::with_capacity(total_tiles * ntc * code_w);
 	for tc in 0..ntc {
@@ -198,11 +210,21 @@ fn packed_streams_row_slice_major(
 }
 
 /// Column cut for input-major streams: tiles emitted column-major over all rows.
-fn packed_streams_col_slice_major(
-	streams: &[u32], rows: usize, _full_cols: usize, code_w: usize, col0: usize, col1: usize,
+pub(crate) fn packed_streams_col_slice_major(
+	streams: &[u32], rows: usize, full_cols: usize, code_w: usize, col0: usize, col1: usize,
 	name: &str,
 ) -> Result<Vec<u32>, String> {
 	let ntr = rows / 16;
+	let need_words = ntr
+		.checked_mul(full_cols / 16)
+		.and_then(|v| v.checked_mul(code_w))
+		.ok_or_else(|| format!("{name}: packed stream size overflow"))?;
+	if streams.len() != need_words {
+		return Err(format!(
+			"{name}: packed streams hold {} u32s, geometry needs {need_words}",
+			streams.len()
+		));
+	}
 	let mut out = Vec::with_capacity(ntr * ((col1 - col0) / 16) * code_w);
 	for tc in col0 / 16..col1 / 16 {
 		for tr in 0..ntr {
@@ -975,6 +997,8 @@ mod tests {
 		assert_eq!(row1, vec![2, 3, 6, 7, 10, 11, 14, 15]);
 		let col_mid = packed_streams_col_slice_major(&streams, 32, 64, 2, 16, 48, "t").unwrap();
 		assert_eq!(col_mid, vec![4, 5, 6, 7, 8, 9, 10, 11]);
+		assert!(packed_streams_row_slice_major(&streams[..15], 32, 64, 2, &[(16, 32)], "t").is_err());
+		assert!(packed_streams_col_slice_major(&streams[..15], 32, 64, 2, 16, 48, "t").is_err());
 	}
 
 	#[test]

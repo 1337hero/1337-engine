@@ -5,9 +5,14 @@ use crate::fitq::{Fitq, RecordKind};
 use crate::hip::{DevBuf, Stream};
 use crate::qwen::geom::{FfnKind, MoeShardMode, QwenGeom, ShardPlan};
 
+use super::plain8::{
+	load_paired_proj, load_proj_cols, packed_dispatch, packed_streams_col_slice_major,
+	packed_streams_row_slice_major, row_cut_align, span_len, validate_quant_rot, validate_row_ranges,
+};
 use super::{
-	MoeWeights, SharedExpertWeights, check_2d, expect_len, pack_plain8_tiled, read_exact_bf16,
-	read_signs_u32, read_span_u16, read_span_u32, slice, upload_bf16,
+	MoeV2Weights, MoeWeights, PairedProj, ProjDev, SRowVec, SharedExpertV2Weights,
+	SharedExpertWeights, check_2d, expect_len, pack_plain8_tiled, read_exact_bf16, read_s_row,
+	read_signs_u32, read_span_u16, read_span_u32, shape2, slice, upload_bf16,
 };
 
 fn bf16_to_f32(b: u16) -> f32 {
@@ -118,11 +123,11 @@ fn quantize_bf16_to_plain8(
 pub(super) fn load_moe(
 	fq: &Fitq, l: usize, geom: &QwenGeom, plan: &ShardPlan, s: Stream,
 ) -> Result<MoeWeights, String> {
+	if fq.version == 2 {
+		return load_moe_v2(fq, l, geom, plan, s);
+	}
 	if fq.version != 1 {
-		return Err(format!(
-			"layer {l}: container v{} routed experts need per-expert code dispatch, not yet wired",
-			fq.version
-		));
+		return Err(format!("layer {l}: unsupported FITQ container v{}", fq.version));
 	}
 	let p = format!("{}layers.{l}.mlp.", geom.tensor_prefix);
 	let FfnKind::Moe { moe_inter, shared_inter, .. } = geom.ffn else {
@@ -313,7 +318,7 @@ pub(super) fn load_moe(
 			s,
 		)?;
 
-		Some(SharedExpertWeights {
+		Some(Box::new(SharedExpertWeights {
 			inter_local: sh_local,
 			gate_u8,
 			gate_srow,
@@ -323,7 +328,8 @@ pub(super) fn load_moe(
 			down_srow,
 			down_rot_in_128,
 			gate_proj: upload_bf16(fq, &format!("{p}shared_expert_gate.weight"), s)?,
-		})
+			v2: None,
+		}))
 	};
 
 	Ok(MoeWeights {
@@ -348,5 +354,279 @@ pub(super) fn load_moe(
 		down_units: DevBuf::from_slice(&down_units, s),
 		down_out_signs: DevBuf::from_slice(&down_out_signs, s),
 		shared,
+		v2: None,
+	})
+}
+
+fn validate_v2_shared_proj(name: &str, proj: &ProjDev) -> Result<(), String> {
+	let (rot_in, has_sign_in) = match proj {
+		ProjDev::Exact(_) => return Ok(()),
+		ProjDev::Plain8(p) => (p.rot_in, p.sign_in.is_some()),
+		ProjDev::Packed(p) => (p.rot_in, p.sign_in.is_some()),
+	};
+	if rot_in > 1 && !has_sign_in {
+		return Err(format!("{name}: rotated shared projection is missing sign_in"));
+	}
+	Ok(())
+}
+
+fn validate_v2_shared_paired(name: &str, proj: &PairedProj) -> Result<(), String> {
+	match proj {
+		PairedProj::Concat(p) => validate_v2_shared_proj(name, p),
+		PairedProj::Split { first, second } => {
+			validate_v2_shared_proj(name, first)?;
+			validate_v2_shared_proj(name, second)
+		}
+	}
+}
+
+fn append_f32_srow(
+	dst: &mut Vec<f32>, sr: &SRowVec, range: std::ops::Range<usize>, name: &str,
+) -> Result<(), String> {
+	match sr {
+		SRowVec::F32(v) => {
+			dst.extend_from_slice(slice(v, range, name, "s_row rows")?);
+			Ok(())
+		}
+		SRowVec::U16(_) => Err(format!("{name}: v2 s_row is not FP32")),
+	}
+}
+
+fn load_moe_v2(
+	fq: &Fitq, l: usize, geom: &QwenGeom, plan: &ShardPlan, s: Stream,
+) -> Result<MoeWeights, String> {
+	let p = format!("{}layers.{l}.mlp.", geom.tensor_prefix);
+	let FfnKind::Moe { moe_inter, shared_inter, .. } = geom.ffn else {
+		return Err(format!("layer {l}: expected MoE"));
+	};
+	let hidden = geom.hidden;
+	let owned = plan.moe_mode == MoeShardMode::OwnedExperts;
+	let (i0, i1) = if owned {
+		(0, moe_inter)
+	} else {
+		let inter_local = moe_inter / plan.tp;
+		(plan.rank * inter_local, (plan.rank + 1) * inter_local)
+	};
+	let inter_local = i1 - i0;
+	if inter_local == 0 || !inter_local.is_multiple_of(32) || !hidden.is_multiple_of(32) {
+		return Err(format!(
+			"layer {l}: v2 MoE needs a non-empty 32-aligned local expert width, got {inter_local} x {hidden}"
+		));
+	}
+	let expert_range = plan.expert_start..plan.expert_end;
+	let n_local = expert_range.len();
+	let gu_sign_name = format!("L{l}.in.mlp.experts.gate_up");
+	let gu_sign_in_host = match fq.tensors.get(&gu_sign_name) {
+		Some(rec) if matches!(rec.kind, RecordKind::Signs { .. }) => read_signs_u32(fq, &gu_sign_name)?,
+		Some(_) => return Err(format!("{gu_sign_name}: expected signs")),
+		None => Vec::new(),
+	};
+	let gu_sign_in = DevBuf::from_slice(&gu_sign_in_host, s);
+
+	let mut gu_streams = Vec::<u32>::new();
+	let mut gu_word_off = Vec::<i64>::with_capacity(n_local);
+	let mut gu_is_t6 = Vec::<u8>::with_capacity(n_local);
+	let mut gu_fq_id = Vec::<i32>::with_capacity(n_local);
+	let mut gu_srow = Vec::<f32>::with_capacity(n_local * 2 * inter_local);
+	let mut gu_units = Vec::<f32>::with_capacity(n_local);
+	let mut gu_out_signs = Vec::<u32>::with_capacity(n_local * (2 * inter_local / 32));
+	let mut down_in_signs = Vec::<u32>::with_capacity(n_local * (inter_local / 32));
+	let mut down_streams = Vec::<u32>::new();
+	let mut down_word_off = Vec::<i64>::with_capacity(n_local);
+	let mut down_is_t6 = Vec::<u8>::with_capacity(n_local);
+	let mut down_fq_id = Vec::<i32>::with_capacity(n_local);
+	let mut down_srow = Vec::<f32>::with_capacity(n_local * hidden);
+	let mut down_units = Vec::<f32>::with_capacity(n_local);
+	let mut down_out_signs = Vec::<u32>::with_capacity(n_local * (hidden / 32));
+	let mut gu_rot_in = 0usize;
+	let mut gu_rot_out = 1usize;
+	let mut down_rot_in = 0usize;
+	let mut down_rot_out = 1usize;
+
+	for e in expert_range {
+		let gu_name = format!("{p}experts.{e}.gate_up");
+		let rec = fq.get(&gu_name)?;
+		let (full_rows, full_cols) = shape2(rec, &gu_name)?;
+		if full_rows != 2 * moe_inter || full_cols != hidden {
+			return Err(format!(
+				"{gu_name}: expected [{}, {hidden}], got [{full_rows}, {full_cols}]",
+				2 * moe_inter
+			));
+		}
+		let RecordKind::Packed { code, unit, rot_in, rot_out, sign_in, s_row, streams, out_signs } =
+			&rec.kind
+		else {
+			return Err(format!("{gu_name}: expected packed"));
+		};
+		let (_, fq_id) = packed_dispatch(&gu_name, *code)?;
+		let fq_id = fq_id.ok_or_else(|| format!("{gu_name}: v2 requires an fq code"))?;
+		let ranges = [(i0, i1), (moe_inter + i0, moe_inter + i1)];
+		let total_rows =
+			validate_row_ranges(&gu_name, &ranges, full_rows, row_cut_align(*rot_out, out_signs.is_some()))?;
+		validate_quant_rot(&gu_name, total_rows, hidden, *rot_in, *rot_out, out_signs.is_some())?;
+		expect_len(s_row, span_len(&gu_name, "s_row", full_rows, 4)?, &gu_name, "s_row")?;
+		if let Some(sp) = out_signs {
+			expect_len(sp, span_len(&gu_name, "out_signs", full_rows / 32, 4)?, &gu_name, "out_signs")?;
+		}
+		if gu_rot_in == 0 {
+			gu_rot_in = *rot_in;
+			gu_rot_out = *rot_out;
+		} else if gu_rot_in != *rot_in || gu_rot_out != *rot_out {
+			return Err(format!("{gu_name}: experts disagree on gate_up rotations"));
+		}
+		if *rot_in > 1 {
+			let sin = sign_in.as_deref().ok_or_else(|| format!("{gu_name}: missing sign_in"))?;
+			if sin != gu_sign_name {
+				return Err(format!("{gu_name}: expected shared gate_up sign_in {gu_sign_name:?}"));
+			}
+			if gu_sign_in_host.is_empty() {
+				return Err(format!("{gu_name}: missing shared gate_up sign_in {gu_sign_name:?}"));
+			}
+		}
+
+		gu_word_off.push(gu_streams.len() as i64);
+		gu_is_t6.push(0);
+		gu_fq_id.push(fq_id);
+		gu_units.push(*unit);
+		let all_st = read_span_u32(fq, *streams, &gu_name)?;
+		gu_streams.extend_from_slice(&packed_streams_row_slice_major(
+			&all_st, full_rows, hidden, code.w, &ranges, &gu_name,
+		)?);
+		let sr = read_s_row(fq, *s_row, &gu_name, full_rows)?;
+		append_f32_srow(&mut gu_srow, &sr, i0..i1, &gu_name)?;
+		append_f32_srow(&mut gu_srow, &sr, moe_inter + i0..moe_inter + i1, &gu_name)?;
+		if let Some(sp) = out_signs {
+			let os = read_span_u32(fq, *sp, &gu_name)?;
+			gu_out_signs.extend_from_slice(slice(&os, i0 / 32..i1 / 32, &gu_name, "gate signs")?);
+			gu_out_signs.extend_from_slice(slice(
+				&os,
+				(moe_inter + i0) / 32..(moe_inter + i1) / 32,
+				&gu_name,
+				"up signs",
+			)?);
+		} else {
+			gu_out_signs.resize(gu_out_signs.len() + 2 * inter_local / 32, 0);
+		}
+
+		let dn_name = format!("{p}experts.{e}.down");
+		let rec = fq.get(&dn_name)?;
+		let (full_rows, full_cols) = shape2(rec, &dn_name)?;
+		if full_rows != hidden || full_cols != moe_inter {
+			return Err(format!(
+				"{dn_name}: expected [{hidden}, {moe_inter}], got [{full_rows}, {full_cols}]"
+			));
+		}
+		let RecordKind::Packed { code, unit, rot_in, rot_out, sign_in, s_row, streams, out_signs } =
+			&rec.kind
+		else {
+			return Err(format!("{dn_name}: expected packed"));
+		};
+		let (_, fq_id) = packed_dispatch(&dn_name, *code)?;
+		let fq_id = fq_id.ok_or_else(|| format!("{dn_name}: v2 requires an fq code"))?;
+		if !i0.is_multiple_of(32) || !inter_local.is_multiple_of(32) {
+			return Err(format!("{dn_name}: packed column cut is not 32-aligned"));
+		}
+		if *rot_in > 1 && (!i0.is_multiple_of(*rot_in) || !inter_local.is_multiple_of(*rot_in)) {
+			return Err(format!("{dn_name}: TP col cut crosses rot_in={rot_in}"));
+		}
+		validate_quant_rot(&dn_name, hidden, inter_local, *rot_in, *rot_out, out_signs.is_some())?;
+		expect_len(s_row, span_len(&dn_name, "s_row", full_rows, 4)?, &dn_name, "s_row")?;
+		if let Some(sp) = out_signs {
+			expect_len(sp, span_len(&dn_name, "out_signs", full_rows / 32, 4)?, &dn_name, "out_signs")?;
+		}
+		if down_rot_in == 0 {
+			down_rot_in = *rot_in;
+			down_rot_out = *rot_out;
+		} else if down_rot_in != *rot_in || down_rot_out != *rot_out {
+			return Err(format!("{dn_name}: experts disagree on down rotations"));
+		}
+
+		down_word_off.push(down_streams.len() as i64);
+		down_is_t6.push(0);
+		down_fq_id.push(fq_id);
+		down_units.push(*unit);
+		let all_st = read_span_u32(fq, *streams, &dn_name)?;
+		down_streams.extend_from_slice(&packed_streams_col_slice_major(
+			&all_st, hidden, moe_inter, code.w, i0, i1, &dn_name,
+		)?);
+		let sr = read_s_row(fq, *s_row, &dn_name, full_rows)?;
+		append_f32_srow(&mut down_srow, &sr, 0..hidden, &dn_name)?;
+		if let Some(sp) = out_signs {
+			down_out_signs.extend_from_slice(&read_span_u32(fq, *sp, &dn_name)?);
+		} else {
+			down_out_signs.resize(down_out_signs.len() + hidden / 32, 0);
+		}
+		if let Some(sin_name) = sign_in.as_deref() {
+			let sin = read_signs_u32(fq, sin_name)?;
+			down_in_signs.extend_from_slice(slice(&sin, i0 / 32..i1 / 32, &dn_name, "down sign_in")?);
+		} else {
+			if *rot_in > 1 {
+				return Err(format!("{dn_name}: missing sign_in"));
+			}
+			down_in_signs.resize(down_in_signs.len() + inter_local / 32, 0);
+		}
+	}
+
+	let shared = if owned && plan.rank != 0 {
+		None
+	} else {
+		let (sh0, sh1) = if owned {
+			(0, shared_inter)
+		} else {
+			let sh_local = shared_inter / plan.tp;
+			(plan.rank * sh_local, (plan.rank + 1) * sh_local)
+		};
+		let sh_local = sh1 - sh0;
+		let gate_name = format!("{p}shared_expert.gate_proj.weight");
+		let up_name = format!("{p}shared_expert.up_proj.weight");
+		let down_name = format!("{p}shared_expert.down_proj.weight");
+		let gate_up = load_paired_proj(fq, &gate_name, &up_name, sh0, sh1, hidden, s)?;
+		let down = load_proj_cols(fq, &down_name, sh0, sh1, s)?;
+		validate_v2_shared_paired(&gate_name, &gate_up)?;
+		validate_v2_shared_proj(&down_name, &down)?;
+		Some(Box::new(SharedExpertWeights {
+			inter_local: sh_local,
+			gate_u8: DevBuf::from_slice(&[], s),
+			gate_srow: DevBuf::from_slice(&[], s),
+			up_u8: DevBuf::from_slice(&[], s),
+			up_srow: DevBuf::from_slice(&[], s),
+			down_u8: DevBuf::from_slice(&[], s),
+			down_srow: DevBuf::from_slice(&[], s),
+			down_rot_in_128: false,
+			gate_proj: upload_bf16(fq, &format!("{p}shared_expert_gate.weight"), s)?,
+			v2: Some(SharedExpertV2Weights { gate_up, down }),
+		}))
+	};
+
+	Ok(MoeWeights {
+		router: upload_bf16(fq, &format!("{p}gate.weight"), s)?,
+		expert_offset: plan.expert_start,
+		n_local_experts: n_local,
+		inter_local,
+		gu_rot_in,
+		down_rot_in,
+		gu_sign_in,
+		gu_streams: DevBuf::from_slice(&gu_streams, s),
+		gu_word_off: DevBuf::from_slice(&gu_word_off, s),
+		gu_is_t6: DevBuf::from_slice(&gu_is_t6, s),
+		gu_srow: DevBuf::from_slice(&[], s),
+		gu_units: DevBuf::from_slice(&gu_units, s),
+		gu_out_signs: DevBuf::from_slice(&gu_out_signs, s),
+		down_in_signs: DevBuf::from_slice(&down_in_signs, s),
+		down_streams: DevBuf::from_slice(&down_streams, s),
+		down_word_off: DevBuf::from_slice(&down_word_off, s),
+		down_is_t6: DevBuf::from_slice(&down_is_t6, s),
+		down_srow: DevBuf::from_slice(&[], s),
+		down_units: DevBuf::from_slice(&down_units, s),
+		down_out_signs: DevBuf::from_slice(&down_out_signs, s),
+		shared,
+		v2: Some(MoeV2Weights {
+			gu_fq_id: DevBuf::from_slice(&gu_fq_id, s),
+			down_fq_id: DevBuf::from_slice(&down_fq_id, s),
+			gu_srow: DevBuf::from_slice(&gu_srow, s),
+			down_srow: DevBuf::from_slice(&down_srow, s),
+			gu_rot_out,
+			down_rot_out,
+		}),
 	})
 }

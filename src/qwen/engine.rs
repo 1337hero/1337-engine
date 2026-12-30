@@ -901,7 +901,7 @@ impl QwenEngine {
 				moe_sw_xq: DevBuf::new(if n_experts > 0 { moe_inter_local.div_ceil(32) * xs * 32 } else { 0 }),
 				moe_sw_xd: DevBuf::new(if n_experts > 0 { moe_inter_local.div_ceil(32) * xs } else { 0 }),
 				moe_sw_xtot: DevBuf::new(if n_experts > 0 { xs } else { 0 }),
-				moe_gu_y: DevBuf::new(xs * 2 * moe_inter_local),
+				moe_gu_y: DevBuf::new(xs * 2 * moe_inter_local.max(shared_inter)),
 				moe_dn_y: DevBuf::new(if n_experts > 0 { xs * hidden } else { 0 }),
 				sh_act: DevBuf::new(MAX_BATCH * shared_inter),
 				sh_gsc: DevBuf::new(if shared_inter > 0 { MAX_BATCH } else { 0 }),

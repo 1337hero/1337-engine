@@ -531,6 +531,158 @@ impl QwenEngine {
 		}
 	}
 
+	fn launch_rank_moe_v2(&self, rank_idx: usize, l: usize, b: usize, push_bf16: bool) {
+		let r = &self.ranks[rank_idx];
+		let hidden = self.geom.hidden;
+		let FfnKind::Moe { n_experts, top_k, .. } = self.geom.ffn else { unreachable!() };
+		let FfnWeights::Moe(moe) = &r.w.layers[l].ffn else { unreachable!() };
+		let v2 = moe.v2.as_ref().expect("v2 MoE weights missing");
+		let n_pairs = (b * top_k) as i32;
+		let gu_rows = (2 * moe.inter_local) as i32;
+		let xs = i32::try_from((b * top_k).max(b)).expect("MoE xs overflow");
+		let shared_v2 = moe.shared.as_ref().and_then(|sh| sh.v2.as_ref().map(|packed| (sh, packed)));
+		hip::set_device(r.dev);
+		// SAFETY: all weight, routing, and scratch buffers are device allocations on `r.dev`.
+		unsafe {
+			if let Some((shared, packed)) = shared_v2 {
+				Self::run_paired_proj(
+					r,
+					&packed.gate_up,
+					r.mixed.ptr(),
+					r.moe_gu_y.ptr(),
+					shared.inter_local,
+					b,
+				);
+				hip::fk_swiglu_split(
+					r.s,
+					r.moe_gu_y.ptr(),
+					r.sh_act.ptr(),
+					shared.inter_local as i32,
+					b as i32,
+				);
+				hip::fk_shared_gsc_vec(
+					r.s,
+					shared.gate_proj.ptr(),
+					r.mixed.ptr(),
+					r.sh_gsc.ptr(),
+					hidden as i32,
+					b as i32,
+				);
+			}
+			hip::fk_bf16_gemm(
+				r.s,
+				moe.router.ptr(),
+				r.mixed.ptr(),
+				r.router_logits.ptr(),
+				n_experts as i32,
+				hidden as i32,
+				b as i32,
+				n_experts as i32,
+			);
+			hip::fk_moe_route(
+				r.s,
+				r.router_logits.ptr(),
+				r.moe_tok_idx.ptr(),
+				r.moe_exp_ids.ptr(),
+				r.moe_weights.ptr(),
+				b as i32,
+				n_experts as i32,
+				top_k as i32,
+				moe.expert_offset as i32,
+				(moe.expert_offset + moe.n_local_experts) as i32,
+			);
+			hip::fk_had_quant(
+				r.s,
+				r.mixed.ptr(),
+				moe.gu_sign_in.ptr(),
+				hidden as i32,
+				moe.gu_rot_in as i32,
+				b as i32,
+				r.xq.ptr(),
+				r.xd.ptr(),
+				r.xtot.ptr(),
+				xs,
+			);
+			hip::fk_moe_pairs_v2(
+				r.s,
+				moe.gu_streams.ptr(),
+				moe.gu_word_off.ptr(),
+				v2.gu_fq_id.ptr(),
+				v2.gu_srow.ptr(),
+				moe.gu_units.ptr(),
+				gu_rows,
+				hidden as i32,
+				n_pairs,
+				r.moe_tok_idx.ptr(),
+				r.moe_exp_ids.ptr(),
+				r.xq.ptr(),
+				r.xd.ptr(),
+				r.xtot.ptr(),
+				xs,
+				r.moe_gu_y.ptr(),
+			);
+			hip::fk_moe_swiglu_had_quant_v2(
+				r.s,
+				r.moe_gu_y.ptr(),
+				moe.gu_out_signs.ptr(),
+				moe.down_in_signs.ptr(),
+				r.moe_exp_ids.ptr(),
+				r.moe_sw_xq.ptr(),
+				r.moe_sw_xd.ptr(),
+				r.moe_sw_xtot.ptr(),
+				xs,
+				n_pairs,
+				moe.inter_local as i32,
+				moe.down_rot_in as i32,
+				v2.gu_rot_out as i32,
+			);
+			hip::fk_moe_pairs_v2(
+				r.s,
+				moe.down_streams.ptr(),
+				moe.down_word_off.ptr(),
+				v2.down_fq_id.ptr(),
+				v2.down_srow.ptr(),
+				moe.down_units.ptr(),
+				hidden as i32,
+				moe.inter_local as i32,
+				n_pairs,
+				r.moe_pair_idx.ptr(),
+				r.moe_exp_ids.ptr(),
+				r.moe_sw_xq.ptr(),
+				r.moe_sw_xd.ptr(),
+				r.moe_sw_xtot.ptr(),
+				xs,
+				r.moe_dn_y.ptr(),
+			);
+			hip::fk_moe_down_unrot_reduce_v2(
+				r.s,
+				r.moe_dn_y.ptr(),
+				moe.down_out_signs.ptr(),
+				r.moe_exp_ids.ptr(),
+				r.moe_weights.ptr(),
+				r.own_out.ptr(),
+				hidden as i32,
+				top_k as i32,
+				b as i32,
+				v2.down_rot_out as i32,
+			);
+			if let Some((_, packed)) = shared_v2 {
+				Self::run_proj(r, &packed.down, r.sh_act.ptr(), r.moe_dn_y.ptr(), b, true);
+				hip::fk_shared_gate_add_gated(
+					r.s,
+					r.own_out.ptr(),
+					r.moe_dn_y.ptr(),
+					r.sh_gsc.ptr(),
+					hidden as i32,
+					b as i32,
+				);
+			}
+		}
+		if push_bf16 {
+			self.push_residual_bf16_rank(rank_idx, b, std::ptr::null(), false);
+		}
+	}
+
 	fn launch_rank_mlp_core(
 		&self, rank_idx: usize, l: usize, b: usize, pending_p2p_bf16: bool, push_bf16: bool,
 		deferred_push: Option<super::engine::PushSide>,
@@ -542,6 +694,7 @@ impl QwenEngine {
 
 		let p2p_recv = if pending_p2p_bf16 { Some((rank_idx, self.ranks.len())) } else { None };
 		let q_next = if let FfnWeights::Moe(moe) = &lw.ffn
+			&& moe.v2.is_none()
 			&& moe.gu_rot_in == 2048
 			&& let FfnKind::Moe { top_k, .. } = self.geom.ffn
 		{
@@ -555,6 +708,11 @@ impl QwenEngine {
 		};
 		let q_done =
 			Self::run_residual_norm(r, &lw.mlp_res, b, &self.geom, p2p_recv, q_next, deferred_push);
+
+		if matches!(&lw.ffn, FfnWeights::Moe(moe) if moe.v2.is_some()) {
+			self.launch_rank_moe_v2(rank_idx, l, b, push_bf16);
+			return;
+		}
 
 		match &lw.ffn {
 			FfnWeights::Moe(moe) => {
