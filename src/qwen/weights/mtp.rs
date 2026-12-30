@@ -129,7 +129,9 @@ fn check_quant_parts(
 	sign_in: Option<&str>, s_row: &Span, out_signs: Option<&Span>,
 ) -> Result<(), String> {
 	validate_quant_rot(name, rows, cols, rot_in, rot_out, out_signs.is_some())?;
-	let s_row_bytes = rows.checked_mul(2).ok_or_else(|| format!("{name}: s_row size overflows"))?;
+	let s_row_elem = if fq.version == 2 { 4 } else { 2 };
+	let s_row_bytes =
+		rows.checked_mul(s_row_elem).ok_or_else(|| format!("{name}: s_row size overflows"))?;
 	expect_span_len(name, "s_row", s_row, s_row_bytes)?;
 	if let Some(sp) = out_signs {
 		let os_bytes =
@@ -162,10 +164,15 @@ fn expect_proj(fq: &Fitq, name: &str, want_rows: usize, want_cols: usize) -> Res
 			}
 		}
 		RecordKind::Packed { code, rot_in, rot_out, sign_in, s_row, streams, out_signs, .. } => {
-			if !matches!(code.name, CodeName::T4 | CodeName::T6) {
+			let supported = if fq.version == 2 {
+				code.fq_id().is_some()
+			} else {
+				matches!(code.name, CodeName::T4 | CodeName::T6)
+			};
+			if !supported {
 				return Err(format!(
-					"{name}: unsupported packed code {:?} (engine supports T4 and T6)",
-					code.name
+					"{name}: unsupported packed code {:?} for container v{}",
+					code.name, fq.version
 				));
 			}
 			check_quant_parts(
@@ -297,7 +304,11 @@ mod tests {
 	static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
 
 	fn anchor(model_type: &str, config_sha256: &str) -> TargetAnchor {
-		TargetAnchor { model_type: model_type.into(), config_sha256: config_sha256.into() }
+		TargetAnchor {
+			model_type: model_type.into(),
+			config_sha256: config_sha256.into(),
+			weights_sha256: None,
+		}
 	}
 
 	fn tiny_config() -> Value {
@@ -582,13 +593,219 @@ mod tests {
 		crate::testsupport::fixture_dir("QWEN38_MODEL_DIR")
 	}
 
+	fn build_mtp_v2_folder(
+		declared: &TargetAnchor, omit: Option<&str>, override_shape: Option<(&str, [usize; 2])>,
+		override_rot_in: Option<(&str, usize)>,
+	) -> (Fitq, PathBuf) {
+		use crate::fitq::v2::tests::write_valid_v2_folder;
+		use std::collections::BTreeMap;
+
+		struct V2Builder<'a> {
+			tensors: serde_json::Map<String, Value>,
+			parts: BTreeMap<String, (String, Vec<usize>, Vec<u8>)>,
+			override_shape: Option<(&'a str, [usize; 2])>,
+			override_rot_in: Option<(&'a str, usize)>,
+			fq4_w: usize,
+		}
+		impl V2Builder<'_> {
+			fn exact(&mut self, name: &str, shape: &[usize]) {
+				let elems: usize = shape.iter().product();
+				self.tensors.insert(
+					name.into(),
+					json!({
+						"kind": "exact", "dtype": "BF16", "layer": -1, "role": "mtp",
+						"shape": shape, "shard": 0, "parts": {"data": name},
+					}),
+				);
+				self.parts.insert(name.into(), ("BF16".into(), shape.to_vec(), vec![0u8; elems * 2]));
+			}
+			fn signs(&mut self, name: &str, n: usize, block: usize) {
+				let st = format!("{name}.signs");
+				self.tensors.insert(
+					name.into(),
+					json!({
+						"kind": "signs", "n": n, "block": block, "layer": -1, "role": "signs",
+						"shape": [n], "shard": 0, "parts": {"bits": st},
+					}),
+				);
+				self.parts.insert(st, ("U32".into(), vec![n / 32], vec![0u8; (n / 32) * 4]));
+			}
+			fn packed(&mut self, name: &str, rows: usize, cols: usize, rot_in: usize, sign_in: &str) {
+				let st_os = format!("{name}.out_signs");
+				let st_sr = format!("{name}.s_row");
+				let st_st = format!("{name}.streams");
+				let actual_rot_in = self.override_rot_in.filter(|&(n, _)| n == name).map_or(rot_in, |(_, r)| r);
+				let actual_shape =
+					self.override_shape.filter(|&(n, _)| n == name).map_or([rows, cols], |(_, s)| s);
+				let (sr_rows, st_cols) = (actual_shape[0], actual_shape[1]);
+				self.tensors.insert(
+					name.into(),
+					json!({
+						"kind": "packed", "code": "fq4", "effort": "1x", "unit": 0.12019884f32,
+						"rot_in": actual_rot_in, "rot_out": 128, "sign_in": sign_in,
+						"tile_order": "input_major", "layer": -1, "role": "mtp",
+						"shape": actual_shape, "shard": 0,
+						"parts": {"out_signs": st_os, "s_row": st_sr, "streams": st_st},
+					}),
+				);
+				self.parts.insert(st_os, ("U32".into(), vec![sr_rows / 32], vec![0u8; (sr_rows / 32) * 4]));
+				self.parts.insert(st_sr, ("F32".into(), vec![sr_rows], 1.0f32.to_le_bytes().repeat(sr_rows)));
+				self.parts.insert(
+					st_st,
+					(
+						"U32".into(),
+						vec![st_cols / 16, sr_rows / 16, self.fq4_w],
+						vec![0u8; (st_cols / 16) * (sr_rows / 16) * self.fq4_w * 4],
+					),
+				);
+			}
+		}
+
+		let mut b = V2Builder {
+			tensors: serde_json::Map::new(),
+			parts: BTreeMap::new(),
+			override_shape,
+			override_rot_in,
+			fq4_w: CodeType::from_str_v2("fq4").expect("fq4 code").w,
+		};
+
+		b.signs("MTP.in.fc", 2 * HIDDEN, 256);
+		b.signs("MTP.in.layers.0.self_attn.q_proj", HIDDEN, 128);
+		b.signs("MTP.in.layers.0.self_attn.o_proj", HEADS * HEAD_DIM, 128);
+		b.signs("MTP.in.layers.0.mlp.gate_proj", HIDDEN, 128);
+		b.signs("MTP.in.layers.0.mlp.down_proj", INTER, 128);
+
+		b.exact("mtp.pre_fc_norm_embedding.weight", &[HIDDEN]);
+		b.exact("mtp.pre_fc_norm_hidden.weight", &[HIDDEN]);
+		b.exact("mtp.layers.0.input_layernorm.weight", &[HIDDEN]);
+		b.exact("mtp.layers.0.post_attention_layernorm.weight", &[HIDDEN]);
+		b.exact("mtp.layers.0.self_attn.q_norm.weight", &[HEAD_DIM]);
+		b.exact("mtp.layers.0.self_attn.k_norm.weight", &[HEAD_DIM]);
+		b.exact("mtp.norm.weight", &[HIDDEN]);
+
+		b.packed(MTP_PROBE, HIDDEN, 2 * HIDDEN, 256, "MTP.in.fc");
+		b.packed(
+			"mtp.layers.0.self_attn.q_proj.weight",
+			HEADS * 2 * HEAD_DIM,
+			HIDDEN,
+			128,
+			"MTP.in.layers.0.self_attn.q_proj",
+		);
+		b.packed(
+			"mtp.layers.0.self_attn.k_proj.weight",
+			KV_HEADS * HEAD_DIM,
+			HIDDEN,
+			128,
+			"MTP.in.layers.0.self_attn.q_proj",
+		);
+		b.packed(
+			"mtp.layers.0.self_attn.v_proj.weight",
+			KV_HEADS * HEAD_DIM,
+			HIDDEN,
+			128,
+			"MTP.in.layers.0.self_attn.q_proj",
+		);
+		b.packed(
+			"mtp.layers.0.self_attn.o_proj.weight",
+			HIDDEN,
+			HEADS * HEAD_DIM,
+			128,
+			"MTP.in.layers.0.self_attn.o_proj",
+		);
+		b.packed(
+			"mtp.layers.0.mlp.gate_proj.weight",
+			INTER,
+			HIDDEN,
+			128,
+			"MTP.in.layers.0.mlp.gate_proj",
+		);
+		b.packed("mtp.layers.0.mlp.up_proj.weight", INTER, HIDDEN, 128, "MTP.in.layers.0.mlp.gate_proj");
+		b.packed(
+			"mtp.layers.0.mlp.down_proj.weight",
+			HIDDEN,
+			INTER,
+			128,
+			"MTP.in.layers.0.mlp.down_proj",
+		);
+
+		if let Some(name) = omit {
+			b.tensors.remove(name).expect("fixture tensor to omit exists");
+		}
+		let mut extra_meta = serde_json::Map::new();
+		extra_meta.insert(
+			"model".into(),
+			json!({
+				"model_type": declared.model_type,
+				"config_sha256": declared.config_sha256,
+			}),
+		);
+		let dir = std::env::temp_dir().join(format!(
+			"mtp_v2_fixture_{}_{}",
+			std::process::id(),
+			NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+		));
+		let _ = fs::remove_dir_all(&dir);
+		write_valid_v2_folder(&dir, &extra_meta, b.tensors, &b.parts);
+		let fq = Fitq::open(&dir).unwrap();
+		(fq, dir)
+	}
+
+	#[test]
+	fn validates_and_rejects_v2_builtin_mtp_fixtures() {
+		let target = anchor("qwen3_5", CONFIG_SHA);
+
+		let (fq, dir) = build_mtp_v2_folder(&target, None, None, None);
+		assert_eq!(fq.version, 2);
+		validate(&fq, &tiny_geom(Some(target.clone()))).unwrap().expect("v2 mtp block present");
+		let _ = fs::remove_dir_all(&dir);
+
+		let (fq, dir) = build_mtp_v2_folder(&target, Some(MTP_PROBE), None, None);
+		let err = validate(&fq, &tiny_geom(Some(target.clone()))).unwrap_err();
+		assert!(err.contains(MTP_PROBE), "{err}");
+		let _ = fs::remove_dir_all(&dir);
+
+		let missing = "mtp.layers.0.self_attn.k_proj.weight";
+		let (fq, dir) = build_mtp_v2_folder(&target, Some(missing), None, None);
+		let err = validate(&fq, &tiny_geom(Some(target.clone()))).unwrap_err();
+		assert!(err.contains(missing), "{err}");
+		let _ = fs::remove_dir_all(&dir);
+
+		let bad_shape = "mtp.layers.0.mlp.up_proj.weight";
+		let (fq, dir) = build_mtp_v2_folder(&target, None, Some((bad_shape, [INTER, 2 * HIDDEN])), None);
+		let err = validate(&fq, &tiny_geom(Some(target.clone()))).unwrap_err();
+		assert!(err.contains(bad_shape), "{err}");
+		let _ = fs::remove_dir_all(&dir);
+
+		let (fq, dir) = build_mtp_v2_folder(&target, None, None, None);
+		let other = anchor("qwen3_5", &"f".repeat(64));
+		let err = validate(&fq, &tiny_geom(Some(other))).unwrap_err();
+		assert!(err.contains(CONFIG_SHA), "{err}");
+		let _ = fs::remove_dir_all(&dir);
+
+		let dir = std::env::temp_dir().join(format!(
+			"mtp_v2_empty_{}_{}",
+			std::process::id(),
+			NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed)
+		));
+		let _ = fs::remove_dir_all(&dir);
+		crate::fitq::v2::tests::write_valid_v2_folder(
+			&dir,
+			&serde_json::Map::new(),
+			serde_json::Map::new(),
+			&std::collections::BTreeMap::new(),
+		);
+		let fq = Fitq::open(&dir).unwrap();
+		assert!(validate(&fq, &tiny_geom(None)).unwrap().is_none());
+		let _ = fs::remove_dir_all(&dir);
+	}
+
 	#[test]
 	fn qwen38_27b_mtp_header_validates() {
 		let Some(dir) = qwen38_dir() else {
 			eprintln!("skipping: set $QWEN38_MODEL_DIR to the Qwen3.8-27B-FITQ directory");
 			return;
 		};
-		if !dir.join("model.fitq").exists() {
+		if !dir.join("model.fitq").exists() && !dir.join("fitq_manifest.json").exists() {
 			return;
 		}
 		let fq = Fitq::open(&dir).expect("open Qwen3.8-27B-FITQ");

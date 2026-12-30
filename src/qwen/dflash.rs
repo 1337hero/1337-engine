@@ -1,6 +1,7 @@
-//! DFlash2-FITQ-t6 5-layer parallel block drafter sharded across TP=1/2 (reusing target `lm_head`).
+//! DFlash2 5-layer parallel block drafter sharded across TP=1/2 (reusing target `lm_head`,
+//! optionally restricted to the drafter's `hot_vocab` subset).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::time::Instant;
 
@@ -10,7 +11,9 @@ use crate::fitq::{Fitq, RecordKind};
 use crate::hip::{self, DevBuf, FinegrainedBuf, Stream};
 use crate::qwen::engine::MAX_VERIFY_ROWS;
 use crate::qwen::geom::{QwenGeom, TargetAnchor};
-use crate::qwen::weights::{PackedDev as ContainerPacked, load_drafter_packed};
+use crate::qwen::weights::{
+	PackedDev as ContainerPacked, Plain8Dev, ProjDev, load_drafter_linear, load_lm_head_hot_rows,
+};
 use crate::qwen::{EPS, HIDDEN, VOCAB};
 
 pub const DF2_LAYERS: usize = 5;
@@ -55,18 +58,71 @@ impl PackedDev {
 	}
 }
 
+/// A drafter linear: either a packed trellis projection (`t6` or v2 `fq4`/`fq5`/`fq6`) or a
+/// `plain8` projection (unrotated `rot_in=1` or rotated `rot_in=128`).
+enum DraftLinear {
+	Packed(PackedDev),
+	Plain8(Plain8Dev),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinearKind {
+	LegacyT6,
+	Fq,
+	Plain8Unrot,
+	Plain8Rot128,
+}
+
+impl DraftLinear {
+	fn kind(&self) -> LinearKind {
+		match self {
+			Self::Packed(p) => match p.code {
+				PackedCode::LegacyT6 => LinearKind::LegacyT6,
+				PackedCode::Fq(_) => LinearKind::Fq,
+			},
+			Self::Plain8(p) => {
+				if p.rot_in == 1 {
+					LinearKind::Plain8Unrot
+				} else {
+					LinearKind::Plain8Rot128
+				}
+			}
+		}
+	}
+
+	fn sign_ptr(&self) -> *const u32 {
+		match self {
+			Self::Packed(p) => p.sign_ptr(),
+			Self::Plain8(p) => p.sign_in.as_ref().map_or(ptr::null(), |b| b.ptr()),
+		}
+	}
+
+	fn rot_in(&self) -> usize {
+		match self {
+			Self::Packed(p) => p.rot_in,
+			Self::Plain8(p) => p.rot_in,
+		}
+	}
+}
+
+struct HotHeadRank {
+	proj: ProjDev,
+	ids: DevBuf<i32>,
+	n: usize,
+}
+
 struct Df2Layer {
 	input_ln: DevBuf<u16>,
 	post_ln: DevBuf<u16>,
 	q_norm: DevBuf<u16>,
 	k_norm: DevBuf<u16>,
-	q_proj: PackedDev,
-	k_proj: PackedDev,
-	v_proj: PackedDev,
-	o_proj: PackedDev,
-	gate_proj: PackedDev,
-	up_proj: PackedDev,
-	down_proj: PackedDev,
+	q_proj: DraftLinear,
+	k_proj: DraftLinear,
+	v_proj: DraftLinear,
+	o_proj: DraftLinear,
+	gate_proj: DraftLinear,
+	up_proj: DraftLinear,
+	down_proj: DraftLinear,
 	attn_conv_kp: DevBuf<u16>,   // [512, 2048]
 	attn_conv_base: DevBuf<u16>, // [2, 2, 2048]
 	mlp_conv_kp: DevBuf<u16>,    // [512, 2048]
@@ -96,10 +152,11 @@ struct Df2P2p {
 struct Df2Rank {
 	dev: usize,
 	s: Stream,
-	fc: PackedDev,
+	fc: DraftLinear,
 	hidden_norm: DevBuf<u16>,
 	norm: DevBuf<u16>,
 	layers: Vec<Df2Layer>,
+	hot_head: Option<HotHeadRank>,
 	// 2048-row sliding context KV rings per layer and slot (fp16, [DF2_WINDOW, hkv_local * 128]),
 	// laid out [layer][slot]. Slot rings are independent so each slot's context is its own.
 	kr: Vec<DevBuf<u16>>,
@@ -167,19 +224,75 @@ pub struct DFlash2Drafter {
 	selector: Df2Selector,
 }
 
-/// The fused q/k/v and gate/up kernels pick one decode kind per launch, so a drafter's linears
-/// must all come from the same container version.
-fn require_one_container_code(fc: &PackedDev, layers: &[Df2Layer]) -> Result<(), String> {
-	let is_fq = |p: &PackedDev| matches!(p.code, PackedCode::Fq(_));
-	let want = is_fq(fc);
+/// The drafter's fused q/k/v and gate/up paths dispatch on one linear mode across a container.
+fn require_uniform_linears(fc: &DraftLinear, layers: &[Df2Layer]) -> Result<LinearKind, String> {
+	let want = fc.kind();
 	for (i, l) in layers.iter().enumerate() {
 		for p in [&l.q_proj, &l.k_proj, &l.v_proj, &l.o_proj, &l.gate_proj, &l.up_proj, &l.down_proj] {
-			if is_fq(p) != want {
-				return Err(format!("drafter layer {i}: linears mix container versions"));
+			if p.kind() != want {
+				return Err(format!("drafter layer {i}: linears mix storage/rotation modes"));
 			}
 		}
 	}
-	Ok(())
+	Ok(want)
+}
+
+/// Resolve a drafter path: FITQ 2.0 folders hold `fitq_manifest.json` directly, whereas legacy
+/// v1 drafter directories hold `drafter.fitq`.
+fn resolve_drafter_path(path: &Path) -> PathBuf {
+	if path.is_dir() {
+		if path.join("fitq_manifest.json").is_file() {
+			return path.to_path_buf();
+		}
+		let legacy = path.join("drafter.fitq");
+		if legacy.is_file() {
+			return legacy;
+		}
+	}
+	path.to_path_buf()
+}
+
+/// Parse and validate an optional `hot_vocab` `exact` `U32` tensor (`K > 0`, `K % 128 == 0`,
+/// unique token IDs in `0..vocab`).
+fn parse_hot_vocab(fq: &Fitq, vocab: usize) -> Result<Option<Vec<u32>>, String> {
+	let Ok(rec) = fq.get("hot_vocab") else {
+		return Ok(None);
+	};
+	let RecordKind::Exact { dtype, data } = &rec.kind else {
+		return Err("hot_vocab: expected exact U32 tensor".to_string());
+	};
+	if dtype != "U32" {
+		return Err(format!("hot_vocab: expected dtype U32, got {dtype}"));
+	}
+	if rec.shape.len() != 1 {
+		return Err(format!("hot_vocab: expected 1D shape [K], got {:?}", rec.shape));
+	}
+	let k = rec.shape[0];
+	if k == 0 || !k.is_multiple_of(128) {
+		return Err(format!("hot_vocab: length {k} must be a positive multiple of 128"));
+	}
+	if k > vocab {
+		return Err(format!("hot_vocab: length {k} exceeds model vocab {vocab}"));
+	}
+	let want_bytes = k.checked_mul(4).ok_or("hot_vocab: byte length overflows")?;
+	if data.len != want_bytes {
+		return Err(format!("hot_vocab: payload holds {} bytes, expected {want_bytes}", data.len));
+	}
+	let raw = fq.read_span(*data).map_err(|e| format!("hot_vocab: {e}"))?;
+	let mut ids = Vec::with_capacity(k);
+	let mut seen = vec![false; vocab];
+	for chunk in raw.as_chunks::<4>().0 {
+		let id = u32::from_le_bytes(*chunk);
+		let idx = id as usize;
+		if idx >= vocab || id > i32::MAX as u32 {
+			return Err(format!("hot_vocab: token id {id} out of range (vocab={vocab})"));
+		}
+		if std::mem::replace(&mut seen[idx], true) {
+			return Err(format!("hot_vocab: duplicate token id {id}"));
+		}
+		ids.push(id);
+	}
+	Ok(Some(ids))
 }
 
 fn bytes_to_u16(raw: &[u8]) -> Vec<u16> {
@@ -198,22 +311,26 @@ fn load_bf16(fq: &Fitq, name: &str, s: Stream) -> Result<DevBuf<u16>, String> {
 	Ok(DevBuf::from_slice(&bytes_to_u16(&raw), s))
 }
 
-/// Load one drafter linear through the container's packed reader (v1 `t6` or a v2 `fq` code),
-/// slicing rows or columns for this rank's TP shard.
-fn load_packed_slice(
+/// Load one drafter linear (`t6`, v2 `fq4`/`fq5`/`fq6`, or `plain8`), slicing rows or columns
+/// for this rank's TP shard.
+fn load_linear_slice(
 	fq: &Fitq, name: &str, row_range: Option<(usize, usize)>, col_range: Option<(usize, usize)>,
 	s: Stream,
-) -> Result<PackedDev, String> {
-	let dev = load_drafter_packed(fq, name, row_range, col_range, s)?;
-	let code = match (dev.fq_id, dev.is_t6) {
-		(Some(id), _) => PackedCode::Fq(id),
-		// The drafter's fused q/k/v and gate/up kernels read `t6` tiles only.
-		(None, true) => PackedCode::LegacyT6,
-		(None, false) => {
-			return Err(format!("{name}: drafter linears need t6 or an fq code, got t4"));
+) -> Result<DraftLinear, String> {
+	match load_drafter_linear(fq, name, row_range, col_range, s)? {
+		ProjDev::Packed(dev) => {
+			let code = match (dev.fq_id, dev.is_t6) {
+				(Some(id), _) => PackedCode::Fq(id),
+				(None, true) => PackedCode::LegacyT6,
+				(None, false) => {
+					return Err(format!("{name}: drafter linears need t6, an fq code, or plain8, got t4"));
+				}
+			};
+			Ok(DraftLinear::Packed(PackedDev { dev, code }))
 		}
-	};
-	Ok(PackedDev { dev, code })
+		ProjDev::Plain8(dev) => Ok(DraftLinear::Plain8(dev)),
+		ProjDev::Exact(_) => Err(format!("{name}: drafter linears must be packed or plain8")),
+	}
 }
 
 /// The target a drafter declares it was converted for (`meta.drafter.target`).
@@ -229,7 +346,8 @@ fn require_matching_anchor(declared: &TargetAnchor, target: &TargetAnchor) -> Re
 impl DFlash2Drafter {
 	/// Load the DFlash2 block drafter sharded across `devs_and_streams` (`TP=1` or `TP=2`).
 	pub fn load(
-		path: &Path, devs_and_streams: &[(usize, Stream)], geom: &QwenGeom, n_slots: usize,
+		path: &Path, target_dir: &Path, devs_and_streams: &[(usize, Stream)], geom: &QwenGeom,
+		n_slots: usize,
 	) -> Result<Self, String> {
 		if geom.hidden != HIDDEN || geom.vocab != VOCAB || geom.rms_norm_eps != EPS {
 			return Err(format!(
@@ -253,7 +371,7 @@ impl DFlash2Drafter {
 		if n_slots == 0 || n_slots > MAX_VERIFY_ROWS / DF2_BLOCK {
 			return Err(format!("DFlash2 drafter n_slots {n_slots} out of range (1..=8)"));
 		}
-		let fq_path = if path.is_dir() { path.join("drafter.fitq") } else { path.to_path_buf() };
+		let fq_path = resolve_drafter_path(path);
 		let fq = Fitq::open(&fq_path)?;
 		let hq_local = 16 / tp;
 		let hkv_local = 2 / tp;
@@ -272,10 +390,20 @@ impl DFlash2Drafter {
 			declared.model_type, declared.config_sha256
 		);
 
+		let hot_vocab = parse_hot_vocab(&fq, geom.vocab)?;
+		let target_fq = if hot_vocab.is_some() { Some(Fitq::open(target_dir)?) } else { None };
+		if let Some(hv) = &hot_vocab {
+			eprintln!(
+				"dflash2: restricting drafter lm_head to hot_vocab ({} / {} tokens)",
+				hv.len(),
+				geom.vocab
+			);
+		}
+
 		let mut ranks = Vec::with_capacity(tp);
 		for (ri, &(dev, s)) in devs_and_streams.iter().enumerate() {
 			hip::set_device(dev);
-			let fc = load_packed_slice(&fq, "fc.weight", None, None, s)?;
+			let fc = load_linear_slice(&fq, "fc.weight", None, None, s)?;
 			let hidden_norm = load_bf16(&fq, "hidden_norm.weight", s)?;
 			let norm = load_bf16(&fq, "norm.weight", s)?;
 
@@ -293,13 +421,13 @@ impl DFlash2Drafter {
 					post_ln: load_bf16(&fq, &format!("{p}post_attention_layernorm.weight"), s)?,
 					q_norm: load_bf16(&fq, &format!("{p}self_attn.q_norm.weight"), s)?,
 					k_norm: load_bf16(&fq, &format!("{p}self_attn.k_norm.weight"), s)?,
-					q_proj: load_packed_slice(&fq, &format!("{p}self_attn.q_proj.weight"), Some(q_r), None, s)?,
-					k_proj: load_packed_slice(&fq, &format!("{p}self_attn.k_proj.weight"), Some(kv_r), None, s)?,
-					v_proj: load_packed_slice(&fq, &format!("{p}self_attn.v_proj.weight"), Some(kv_r), None, s)?,
-					o_proj: load_packed_slice(&fq, &format!("{p}self_attn.o_proj.weight"), None, Some(q_r), s)?,
-					gate_proj: load_packed_slice(&fq, &format!("{p}mlp.gate_proj.weight"), Some(ff_r), None, s)?,
-					up_proj: load_packed_slice(&fq, &format!("{p}mlp.up_proj.weight"), Some(ff_r), None, s)?,
-					down_proj: load_packed_slice(&fq, &format!("{p}mlp.down_proj.weight"), None, Some(ff_r), s)?,
+					q_proj: load_linear_slice(&fq, &format!("{p}self_attn.q_proj.weight"), Some(q_r), None, s)?,
+					k_proj: load_linear_slice(&fq, &format!("{p}self_attn.k_proj.weight"), Some(kv_r), None, s)?,
+					v_proj: load_linear_slice(&fq, &format!("{p}self_attn.v_proj.weight"), Some(kv_r), None, s)?,
+					o_proj: load_linear_slice(&fq, &format!("{p}self_attn.o_proj.weight"), None, Some(q_r), s)?,
+					gate_proj: load_linear_slice(&fq, &format!("{p}mlp.gate_proj.weight"), Some(ff_r), None, s)?,
+					up_proj: load_linear_slice(&fq, &format!("{p}mlp.up_proj.weight"), Some(ff_r), None, s)?,
+					down_proj: load_linear_slice(&fq, &format!("{p}mlp.down_proj.weight"), None, Some(ff_r), s)?,
 					attn_conv_kp: load_bf16(&fq, &format!("{p}attention_conv.kernel_projection.weight"), s)?,
 					attn_conv_base: load_bf16(&fq, &format!("{p}attention_conv.base_kernel"), s)?,
 					mlp_conv_kp: load_bf16(&fq, &format!("{p}mlp_conv.kernel_projection.weight"), s)?,
@@ -311,7 +439,17 @@ impl DFlash2Drafter {
 				vr.push(DevBuf::zeroed(n_slots * DF2_WINDOW * kv_rows, s));
 			}
 
-			require_one_container_code(&fc, &layers)?;
+			let _mode = require_uniform_linears(&fc, &layers)?;
+
+			let hot_head = if let (Some(hv), Some(tfq)) = (&hot_vocab, &target_fq) {
+				let per_rank = hv.len() / tp;
+				let sub = &hv[ri * per_rank..(ri + 1) * per_rank];
+				let proj = load_lm_head_hot_rows(tfq, "lm_head.weight", sub, geom.hidden, s)?;
+				let ids_i32: Vec<i32> = sub.iter().map(|&id| id as i32).collect();
+				Some(HotHeadRank { proj, ids: DevBuf::from_slice(&ids_i32, s), n: sub.len() })
+			} else {
+				None
+			};
 
 			let draft_blks = (ff_local.max(HIDDEN)) / 32;
 			let make_draft_q = || QuantScratch {
@@ -341,6 +479,7 @@ impl DFlash2Drafter {
 				hidden_norm,
 				norm,
 				layers,
+				hot_head,
 				kr,
 				vr,
 				cat5: DevBuf::new(DF2_XS * 10240),
@@ -434,6 +573,10 @@ impl DFlash2Drafter {
 		self.ranks[rank_idx].h_draft.ptr()
 	}
 
+	pub fn hot_head(&self, rank_idx: usize) -> Option<(&ProjDev, *const i32, usize)> {
+		self.ranks[rank_idx].hot_head.as_ref().map(|h| (&h.proj, h.ids.ptr() as *const i32, h.n))
+	}
+
 	#[allow(dead_code)]
 	pub fn draft_ids_buf(&self) -> &DevBuf<i32> {
 		&self.ranks[0].draft_ids
@@ -524,41 +667,126 @@ impl DFlash2Drafter {
 		}
 	}
 
-	fn run_packed_ctx(r: &Df2Rank, w: &PackedDev, x: *const f32, y: *mut f32, b: usize) {
+	fn plain8_gemm(
+		r: &Df2Rank, w: &Plain8Dev, xq: *const i8, xd: *const f32, xs: i32, y: *mut f32, rows: usize,
+	) {
+		// SAFETY: `xq`/`xd` hold `xs` rows of `[w.cols]`, `y` holds `rows` rows of `[w.rows]`,
+		// and `w`'s tiled weights and scales live on `r.dev`.
+		unsafe {
+			if rows <= 16 {
+				if w.s_row.is_f32() {
+					hip::fk_plain8_tiled_f32(
+						r.s,
+						w.u8_w.ptr(),
+						w.s_row.ptr_f32(),
+						xq,
+						xd,
+						xs,
+						0,
+						y,
+						w.rows as i64,
+						w.cols as i32,
+						rows as i32,
+						w.rows as i32,
+					);
+				} else {
+					hip::fk_plain8_tiled(
+						r.s,
+						w.u8_w.ptr(),
+						w.s_row.ptr_u16(),
+						xq,
+						xd,
+						xs,
+						0,
+						y,
+						w.rows as i64,
+						w.cols as i32,
+						rows as i32,
+						w.rows as i32,
+					);
+				}
+			} else if w.s_row.is_f32() {
+				hip::fk_plain8_tiled_m64_f32(
+					r.s,
+					w.u8_w.ptr(),
+					w.s_row.ptr_f32(),
+					xq,
+					xd,
+					xs,
+					0,
+					y,
+					w.rows as i64,
+					w.cols as i32,
+					rows as i32,
+					w.rows as i32,
+				);
+			} else {
+				hip::fk_plain8_tiled_m64(
+					r.s,
+					w.u8_w.ptr(),
+					w.s_row.ptr_u16(),
+					xq,
+					xd,
+					xs,
+					0,
+					y,
+					w.rows as i64,
+					w.cols as i32,
+					rows as i32,
+					w.rows as i32,
+				);
+			}
+		}
+	}
+
+	fn run_ctx_linear(r: &Df2Rank, w: &DraftLinear, x: *const f32, y: *mut f32, b: usize) {
 		let xs = DF2_XS as i32;
+		let cols = match w {
+			DraftLinear::Packed(p) => p.cols,
+			DraftLinear::Plain8(p) => p.cols,
+		};
+		let xtot_ptr = match w {
+			DraftLinear::Packed(_) => r.ctx_q.xtot.ptr(),
+			DraftLinear::Plain8(_) => ptr::null_mut(),
+		};
 		// SAFETY: all context scratch buffers and weights live on `r.dev`.
 		unsafe {
 			hip::fk_had_quant(
 				r.s,
 				x,
 				w.sign_ptr(),
-				w.cols as i32,
-				w.rot_in as i32,
+				cols as i32,
+				w.rot_in() as i32,
 				b as i32,
 				r.ctx_q.xq.ptr(),
 				r.ctx_q.xd.ptr(),
-				r.ctx_q.xtot.ptr(),
+				xtot_ptr,
 				xs,
 			);
 		}
-		let mut b_off = 0usize;
-		while b_off < b {
-			let n = (b - b_off).min(16);
-			// SAFETY: the chunk stays inside the `b`-row quantized scratch and the output bounds.
-			unsafe {
-				Self::packed_gemm(
-					r,
-					w,
-					r.ctx_q.xq.ptr(),
-					r.ctx_q.xd.ptr(),
-					r.ctx_q.xtot.ptr(),
-					xs,
-					b_off as i32,
-					y.add(b_off * w.rows),
-					n as i32,
-				);
+		match w {
+			DraftLinear::Packed(p) => {
+				let mut b_off = 0usize;
+				while b_off < b {
+					let n = (b - b_off).min(16);
+					// SAFETY: the chunk stays inside the `b`-row quantized scratch and the output bounds.
+					unsafe {
+						Self::packed_gemm(
+							r,
+							p,
+							r.ctx_q.xq.ptr(),
+							r.ctx_q.xd.ptr(),
+							r.ctx_q.xtot.ptr(),
+							xs,
+							b_off as i32,
+							y.add(b_off * p.rows),
+							n as i32,
+						);
+					}
+					b_off += n;
+				}
 			}
-			b_off += n;
+			DraftLinear::Plain8(p) => Self::plain8_gemm(r, p, r.ctx_q.xq.ptr(), r.ctx_q.xd.ptr(), xs, y, b),
 		}
 	}
 
@@ -591,15 +819,15 @@ impl DFlash2Drafter {
 			r.ctx_pos_buf.upload_at(slot, &r.host_ctx_pos[slot..slot + 1], r.s);
 			hip::fk_df2_cat5(r.s, taps, tap_stride_rows as i32, r.cat5.ptr(), m as i32);
 		}
-		Self::run_packed_ctx(r, &r.fc, r.cat5.ptr(), r.ax.ptr(), m);
+		Self::run_ctx_linear(r, &r.fc, r.cat5.ptr(), r.ax.ptr(), m);
 		// SAFETY: all context scratch buffers and KV rings live on `r.dev`.
 		unsafe {
 			hip::fk_df2_rms(r.s, r.ax.ptr(), r.hidden_norm.ptr(), r.axn.ptr(), HIDDEN as i32, m as i32, EPS);
 		}
 		for i in 0..DF2_LAYERS {
 			let l = &r.layers[i];
-			Self::run_packed_ctx(r, &l.k_proj, r.axn.ptr(), r.ck.ptr(), m);
-			Self::run_packed_ctx(r, &l.v_proj, r.axn.ptr(), r.cv.ptr(), m);
+			Self::run_ctx_linear(r, &l.k_proj, r.axn.ptr(), r.ck.ptr(), m);
+			Self::run_ctx_linear(r, &l.v_proj, r.axn.ptr(), r.cv.ptr(), m);
 			// SAFETY: `ck`/`cv` hold `[m, kv_dim]` and each layer's ring buffer holds
 			// `n_slots` rings of `[DF2_WINDOW, kv_dim]`; this slot's rings are at `slot * stride`.
 			let ring_off = slot * DF2_WINDOW * kv_dim;
@@ -669,21 +897,26 @@ impl DFlash2Drafter {
 		}
 	}
 
-	/// `fk_packed` scores at most 16 rows per launch; chunk a full-slot draft row set through it.
+	/// Run a draft-block linear over `rows` quantized activation rows.
 	#[allow(clippy::too_many_arguments)]
-	fn run_packed_rows(
-		r: &Df2Rank, w: &PackedDev, xq: *const i8, xd: *const f32, xtot: *const f32, y: *mut f32,
+	fn run_linear_rows(
+		r: &Df2Rank, w: &DraftLinear, xq: *const i8, xd: *const f32, xtot: *const f32, y: *mut f32,
 		rows: usize,
 	) {
 		let xs = i32::try_from(rows).expect("draft row count overflow");
-		let mut b_off = 0usize;
-		while b_off < rows {
-			let n = (rows - b_off).min(16);
-			// SAFETY: all buffers live on `r.dev` and the chunk stays inside the `rows`-row slice.
-			unsafe {
-				Self::packed_gemm(r, w, xq, xd, xtot, xs, b_off as i32, y.add(b_off * w.rows), n as i32);
+		match w {
+			DraftLinear::Packed(p) => {
+				let mut b_off = 0usize;
+				while b_off < rows {
+					let n = (rows - b_off).min(16);
+					// SAFETY: all buffers live on `r.dev` and the chunk stays inside the `rows`-row slice.
+					unsafe {
+						Self::packed_gemm(r, p, xq, xd, xtot, xs, b_off as i32, y.add(b_off * p.rows), n as i32);
+					}
+					b_off += n;
+				}
 			}
-			b_off += n;
+			DraftLinear::Plain8(p) => Self::plain8_gemm(r, p, xq, xd, xs, y, rows),
 		}
 	}
 
@@ -866,37 +1099,125 @@ impl DFlash2Drafter {
 					n_rows,
 					512,
 				);
-				hip::fk_df2_conv_quant_3_rows(
-					r.s,
-					r.n_buf.ptr(),
-					r.cf.ptr(),
-					l.attn_conv_base.ptr(),
-					l.q_proj.sign_ptr(),
-					r.q_scratch[0].xq.ptr(),
-					r.q_scratch[0].xd.ptr(),
-					r.q_scratch[0].xtot.ptr(),
-					l.k_proj.sign_ptr(),
-					r.q_scratch[1].xq.ptr(),
-					r.q_scratch[1].xd.ptr(),
-					r.q_scratch[1].xtot.ptr(),
-					l.v_proj.sign_ptr(),
-					r.q_scratch[2].xq.ptr(),
-					r.q_scratch[2].xd.ptr(),
-					r.q_scratch[2].xtot.ptr(),
-					n_rows,
-					n_rows,
-				);
-				for s in 0..n_slots {
-					Self::qkv_packed(
-						r,
-						&l.q_proj,
-						&l.k_proj,
-						&l.v_proj,
-						q_rows,
-						kv_rows,
-						n_rows,
-						(s * DF2_BLOCK) as i32,
-					);
+				match l.q_proj.kind() {
+					LinearKind::Plain8Unrot => {
+						hip::fk_df2_conv_quant_1_unrot_rows(
+							r.s,
+							r.n_buf.ptr(),
+							r.cf.ptr(),
+							l.attn_conv_base.ptr(),
+							r.q_scratch[0].xq.ptr(),
+							r.q_scratch[0].xd.ptr(),
+							n_rows,
+							n_rows,
+						);
+						Self::run_linear_rows(
+							r,
+							&l.q_proj,
+							r.q_scratch[0].xq.ptr(),
+							r.q_scratch[0].xd.ptr(),
+							ptr::null(),
+							r.q_buf.ptr(),
+							n_rows as usize,
+						);
+						Self::run_linear_rows(
+							r,
+							&l.k_proj,
+							r.q_scratch[0].xq.ptr(),
+							r.q_scratch[0].xd.ptr(),
+							ptr::null(),
+							r.bk_buf.ptr(),
+							n_rows as usize,
+						);
+						Self::run_linear_rows(
+							r,
+							&l.v_proj,
+							r.q_scratch[0].xq.ptr(),
+							r.q_scratch[0].xd.ptr(),
+							ptr::null(),
+							r.bv_buf.ptr(),
+							n_rows as usize,
+						);
+					}
+					LinearKind::Plain8Rot128 => {
+						hip::fk_df2_conv_quant_3_rows(
+							r.s,
+							r.n_buf.ptr(),
+							r.cf.ptr(),
+							l.attn_conv_base.ptr(),
+							l.q_proj.sign_ptr(),
+							r.q_scratch[0].xq.ptr(),
+							r.q_scratch[0].xd.ptr(),
+							r.q_scratch[0].xtot.ptr(),
+							l.k_proj.sign_ptr(),
+							r.q_scratch[1].xq.ptr(),
+							r.q_scratch[1].xd.ptr(),
+							r.q_scratch[1].xtot.ptr(),
+							l.v_proj.sign_ptr(),
+							r.q_scratch[2].xq.ptr(),
+							r.q_scratch[2].xd.ptr(),
+							r.q_scratch[2].xtot.ptr(),
+							n_rows,
+							n_rows,
+						);
+						Self::run_linear_rows(
+							r,
+							&l.q_proj,
+							r.q_scratch[0].xq.ptr(),
+							r.q_scratch[0].xd.ptr(),
+							ptr::null(),
+							r.q_buf.ptr(),
+							n_rows as usize,
+						);
+						Self::run_linear_rows(
+							r,
+							&l.k_proj,
+							r.q_scratch[1].xq.ptr(),
+							r.q_scratch[1].xd.ptr(),
+							ptr::null(),
+							r.bk_buf.ptr(),
+							n_rows as usize,
+						);
+						Self::run_linear_rows(
+							r,
+							&l.v_proj,
+							r.q_scratch[2].xq.ptr(),
+							r.q_scratch[2].xd.ptr(),
+							ptr::null(),
+							r.bv_buf.ptr(),
+							n_rows as usize,
+						);
+					}
+					LinearKind::LegacyT6 | LinearKind::Fq => {
+						let (DraftLinear::Packed(qp), DraftLinear::Packed(kp), DraftLinear::Packed(vp)) =
+							(&l.q_proj, &l.k_proj, &l.v_proj)
+						else {
+							unreachable!("uniform linear mode validated on load");
+						};
+						hip::fk_df2_conv_quant_3_rows(
+							r.s,
+							r.n_buf.ptr(),
+							r.cf.ptr(),
+							l.attn_conv_base.ptr(),
+							qp.sign_ptr(),
+							r.q_scratch[0].xq.ptr(),
+							r.q_scratch[0].xd.ptr(),
+							r.q_scratch[0].xtot.ptr(),
+							kp.sign_ptr(),
+							r.q_scratch[1].xq.ptr(),
+							r.q_scratch[1].xd.ptr(),
+							r.q_scratch[1].xtot.ptr(),
+							vp.sign_ptr(),
+							r.q_scratch[2].xq.ptr(),
+							r.q_scratch[2].xd.ptr(),
+							r.q_scratch[2].xtot.ptr(),
+							n_rows,
+							n_rows,
+						);
+						for s in 0..n_slots {
+							Self::qkv_packed(r, qp, kp, vp, q_rows, kv_rows, n_rows, (s * DF2_BLOCK) as i32);
+						}
+					}
 				}
 				hip::fk_df2_qk_hnr_rows(
 					r.s,
@@ -914,26 +1235,45 @@ impl DFlash2Drafter {
 				// the rings for this layer are contiguous over slots.
 				{
 					let kv_dim = self.hkv_local * 128;
-					hip::fk_df2_attn_quant_rows(
-						r.s,
-						r.q_buf.ptr(),
-						r.kr[i].ptr() as *const u16,
-						r.vr[i].ptr() as *const u16,
-						r.bk_buf.ptr(),
-						r.bv_buf.ptr(),
-						l.o_proj.sign_ptr(),
-						r.q_scratch[0].xq.ptr(),
-						r.q_scratch[0].xd.ptr(),
-						r.q_scratch[0].xtot.ptr(),
-						self.hq_local as i32,
-						self.hkv_local as i32,
-						n_rows,
-						n_rows,
-						pos0_ptr,
-						(DF2_WINDOW * kv_dim) as i32,
-					);
+					if l.o_proj.rot_in() == 1 {
+						hip::fk_df2_attn_quant_unrot_rows(
+							r.s,
+							r.q_buf.ptr(),
+							r.kr[i].ptr() as *const u16,
+							r.vr[i].ptr() as *const u16,
+							r.bk_buf.ptr(),
+							r.bv_buf.ptr(),
+							r.q_scratch[0].xq.ptr(),
+							r.q_scratch[0].xd.ptr(),
+							self.hq_local as i32,
+							self.hkv_local as i32,
+							n_rows,
+							n_rows,
+							pos0_ptr,
+							(DF2_WINDOW * kv_dim) as i32,
+						);
+					} else {
+						hip::fk_df2_attn_quant_rows(
+							r.s,
+							r.q_buf.ptr(),
+							r.kr[i].ptr() as *const u16,
+							r.vr[i].ptr() as *const u16,
+							r.bk_buf.ptr(),
+							r.bv_buf.ptr(),
+							l.o_proj.sign_ptr(),
+							r.q_scratch[0].xq.ptr(),
+							r.q_scratch[0].xd.ptr(),
+							r.q_scratch[0].xtot.ptr(),
+							self.hq_local as i32,
+							self.hkv_local as i32,
+							n_rows,
+							n_rows,
+							pos0_ptr,
+							(DF2_WINDOW * kv_dim) as i32,
+						);
+					}
 				}
-				Self::run_packed_rows(
+				Self::run_linear_rows(
 					r,
 					&l.o_proj,
 					r.q_scratch[0].xq.ptr(),
@@ -984,42 +1324,132 @@ impl DFlash2Drafter {
 					n_rows,
 					512,
 				);
-				hip::fk_df2_conv_quant_2_rows(
-					r.s,
-					r.n_buf.ptr(),
-					r.cf.ptr(),
-					l.mlp_conv_base.ptr(),
-					l.gate_proj.sign_ptr(),
-					r.q_scratch[0].xq.ptr(),
-					r.q_scratch[0].xd.ptr(),
-					r.q_scratch[0].xtot.ptr(),
-					l.up_proj.sign_ptr(),
-					r.q_scratch[1].xq.ptr(),
-					r.q_scratch[1].xd.ptr(),
-					r.q_scratch[1].xtot.ptr(),
-					std::ptr::null(),
-					std::ptr::null_mut(),
-					std::ptr::null_mut(),
-					std::ptr::null_mut(),
-					n_rows,
-					n_rows,
-				);
-				for s in 0..n_slots {
-					Self::gu_packed(r, &l.gate_proj, &l.up_proj, ff_local, n_rows, (s * DF2_BLOCK) as i32);
+				match l.gate_proj.kind() {
+					LinearKind::Plain8Unrot => {
+						hip::fk_df2_conv_quant_1_unrot_rows(
+							r.s,
+							r.n_buf.ptr(),
+							r.cf.ptr(),
+							l.mlp_conv_base.ptr(),
+							r.q_scratch[0].xq.ptr(),
+							r.q_scratch[0].xd.ptr(),
+							n_rows,
+							n_rows,
+						);
+						Self::run_linear_rows(
+							r,
+							&l.gate_proj,
+							r.q_scratch[0].xq.ptr(),
+							r.q_scratch[0].xd.ptr(),
+							ptr::null(),
+							r.mg_buf.ptr(),
+							n_rows as usize,
+						);
+						Self::run_linear_rows(
+							r,
+							&l.up_proj,
+							r.q_scratch[0].xq.ptr(),
+							r.q_scratch[0].xd.ptr(),
+							ptr::null(),
+							r.mu_buf.ptr(),
+							n_rows as usize,
+						);
+					}
+					LinearKind::Plain8Rot128 => {
+						hip::fk_df2_conv_quant_2_rows(
+							r.s,
+							r.n_buf.ptr(),
+							r.cf.ptr(),
+							l.mlp_conv_base.ptr(),
+							l.gate_proj.sign_ptr(),
+							r.q_scratch[0].xq.ptr(),
+							r.q_scratch[0].xd.ptr(),
+							r.q_scratch[0].xtot.ptr(),
+							l.up_proj.sign_ptr(),
+							r.q_scratch[1].xq.ptr(),
+							r.q_scratch[1].xd.ptr(),
+							r.q_scratch[1].xtot.ptr(),
+							std::ptr::null(),
+							std::ptr::null_mut(),
+							std::ptr::null_mut(),
+							std::ptr::null_mut(),
+							n_rows,
+							n_rows,
+						);
+						Self::run_linear_rows(
+							r,
+							&l.gate_proj,
+							r.q_scratch[0].xq.ptr(),
+							r.q_scratch[0].xd.ptr(),
+							ptr::null(),
+							r.mg_buf.ptr(),
+							n_rows as usize,
+						);
+						Self::run_linear_rows(
+							r,
+							&l.up_proj,
+							r.q_scratch[1].xq.ptr(),
+							r.q_scratch[1].xd.ptr(),
+							ptr::null(),
+							r.mu_buf.ptr(),
+							n_rows as usize,
+						);
+					}
+					LinearKind::LegacyT6 | LinearKind::Fq => {
+						let (DraftLinear::Packed(gp), DraftLinear::Packed(up)) = (&l.gate_proj, &l.up_proj) else {
+							unreachable!("uniform linear mode validated on load");
+						};
+						hip::fk_df2_conv_quant_2_rows(
+							r.s,
+							r.n_buf.ptr(),
+							r.cf.ptr(),
+							l.mlp_conv_base.ptr(),
+							gp.sign_ptr(),
+							r.q_scratch[0].xq.ptr(),
+							r.q_scratch[0].xd.ptr(),
+							r.q_scratch[0].xtot.ptr(),
+							up.sign_ptr(),
+							r.q_scratch[1].xq.ptr(),
+							r.q_scratch[1].xd.ptr(),
+							r.q_scratch[1].xtot.ptr(),
+							std::ptr::null(),
+							std::ptr::null_mut(),
+							std::ptr::null_mut(),
+							std::ptr::null_mut(),
+							n_rows,
+							n_rows,
+						);
+						for s in 0..n_slots {
+							Self::gu_packed(r, gp, up, ff_local, n_rows, (s * DF2_BLOCK) as i32);
+						}
+					}
 				}
-				hip::fk_df2_swiglu_quant_rows(
-					r.s,
-					r.mg_buf.ptr(),
-					r.mu_buf.ptr(),
-					l.down_proj.sign_ptr(),
-					r.q_scratch[0].xq.ptr(),
-					r.q_scratch[0].xd.ptr(),
-					r.q_scratch[0].xtot.ptr(),
-					ff_local,
-					n_rows,
-					n_rows,
-				);
-				Self::run_packed_rows(
+				if l.down_proj.rot_in() == 1 {
+					hip::fk_df2_swiglu_quant_unrot_rows(
+						r.s,
+						r.mg_buf.ptr(),
+						r.mu_buf.ptr(),
+						r.q_scratch[0].xq.ptr(),
+						r.q_scratch[0].xd.ptr(),
+						ff_local,
+						n_rows,
+						n_rows,
+					);
+				} else {
+					hip::fk_df2_swiglu_quant_rows(
+						r.s,
+						r.mg_buf.ptr(),
+						r.mu_buf.ptr(),
+						l.down_proj.sign_ptr(),
+						r.q_scratch[0].xq.ptr(),
+						r.q_scratch[0].xd.ptr(),
+						r.q_scratch[0].xtot.ptr(),
+						ff_local,
+						n_rows,
+						n_rows,
+					);
+				}
+				Self::run_linear_rows(
 					r,
 					&l.down_proj,
 					r.q_scratch[0].xq.ptr(),
@@ -1153,7 +1583,11 @@ mod tests {
 	use super::*;
 
 	fn anchor(model_type: &str, config_sha256: &str) -> TargetAnchor {
-		TargetAnchor { model_type: model_type.into(), config_sha256: config_sha256.into() }
+		TargetAnchor {
+			model_type: model_type.into(),
+			config_sha256: config_sha256.into(),
+			weights_sha256: None,
+		}
 	}
 
 	fn meta(target: serde_json::Value) -> serde_json::Value {
@@ -1218,18 +1652,317 @@ mod tests {
 	}
 
 	#[test]
+	fn resolve_drafter_path_supports_v2_and_v1_folders() {
+		let base = std::env::temp_dir().join(format!("df2_resolve_{}", std::process::id()));
+		let v2_dir = base.join("v2");
+		let v1_dir = base.join("v1");
+		let _ = std::fs::remove_dir_all(&base);
+		std::fs::create_dir_all(&v2_dir).unwrap();
+		std::fs::create_dir_all(&v1_dir).unwrap();
+		std::fs::write(v2_dir.join("fitq_manifest.json"), b"{}").unwrap();
+		std::fs::write(v1_dir.join("drafter.fitq"), b"").unwrap();
+
+		assert_eq!(resolve_drafter_path(&v2_dir), v2_dir);
+		assert_eq!(resolve_drafter_path(&v1_dir), v1_dir.join("drafter.fitq"));
+		let direct = v1_dir.join("custom.fitq");
+		assert_eq!(resolve_drafter_path(&direct), direct);
+
+		let _ = std::fs::remove_dir_all(&base);
+	}
+
+	#[test]
+	fn parse_hot_vocab_validates_u32_alignment_uniqueness_and_bounds() {
+		use crate::fitq::v2::tests::write_valid_v2_folder;
+		use serde_json::json;
+		use std::collections::BTreeMap;
+
+		let make_folder = |tag: &str, dtype: &str, ids: &[u32]| -> (Fitq, PathBuf) {
+			let dir = std::env::temp_dir().join(format!("df2_hv_{tag}_{}", std::process::id()));
+			let _ = std::fs::remove_dir_all(&dir);
+			let mut tensors = serde_json::Map::new();
+			let mut parts: BTreeMap<String, (String, Vec<usize>, Vec<u8>)> = BTreeMap::new();
+			if !dtype.is_empty() {
+				let bytes: Vec<u8> = ids.iter().flat_map(|v| v.to_le_bytes()).collect();
+				tensors.insert(
+					"hot_vocab".into(),
+					json!({"kind": "exact", "dtype": dtype, "layer": -1, "role": "drafter",
+						"shape": [ids.len()], "shard": 0, "parts": {"data": "hot_vocab"}}),
+				);
+				parts.insert("hot_vocab".into(), (dtype.into(), vec![ids.len()], bytes));
+			}
+			write_valid_v2_folder(&dir, &serde_json::Map::new(), tensors, &parts);
+			let fq = Fitq::open(&dir).unwrap();
+			(fq, dir)
+		};
+
+		// Absent hot_vocab returns Ok(None).
+		let (fq, dir) = make_folder("none", "", &[]);
+		assert_eq!(parse_hot_vocab(&fq, 1024).unwrap(), None);
+		let _ = std::fs::remove_dir_all(&dir);
+
+		// Valid 128-entry hot_vocab succeeds.
+		let valid: Vec<u32> = (0..128).map(|i| i * 3 + 1).collect();
+		let (fq, dir) = make_folder("ok", "U32", &valid);
+		assert_eq!(parse_hot_vocab(&fq, 1024).unwrap(), Some(valid.clone()));
+		let _ = std::fs::remove_dir_all(&dir);
+
+		// Non-multiple of 128 rejected.
+		let (fq, dir) = make_folder("align", "U32", &[0, 1, 2, 3]);
+		assert!(parse_hot_vocab(&fq, 1024).unwrap_err().contains("128"));
+		let _ = std::fs::remove_dir_all(&dir);
+
+		// Duplicate token ID rejected.
+		let mut dup = valid.clone();
+		dup[127] = dup[0];
+		let (fq, dir) = make_folder("dup", "U32", &dup);
+		assert!(parse_hot_vocab(&fq, 1024).unwrap_err().contains("duplicate"));
+		let _ = std::fs::remove_dir_all(&dir);
+
+		// Out-of-range token ID rejected.
+		let mut oob = valid.clone();
+		oob[0] = 1024;
+		let (fq, dir) = make_folder("oob", "U32", &oob);
+		assert!(parse_hot_vocab(&fq, 1024).unwrap_err().contains("out of range"));
+		let _ = std::fs::remove_dir_all(&dir);
+
+		// Wrong dtype rejected.
+		let (fq, dir) = make_folder("dtype", "I32", &valid);
+		assert!(parse_hot_vocab(&fq, 1024).unwrap_err().contains("U32"));
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "requires a ROCm GPU"]
+	fn gpu_df2_top16_indexed_and_unrotated_plain8_quant_match_cpu() {
+		let n_dev = hip::init();
+		assert!(n_dev > 0, "need a ROCm GPU");
+		hip::set_device(if n_dev > 2 { 2 } else { 0 });
+		let s = hip::stream_create();
+
+		// 1. Verify fk_df2_top16_indexed with small n=64 (exercises gi < n guard when csize=4 < 16)
+		//    and arbitrary non-contiguous vocab_ids.
+		let n = 64usize;
+		let rows = 2usize;
+		let vocab_ids: Vec<i32> = (0..n).map(|i| 10_000 + (i as i32) * 37).collect();
+		let mut logits = vec![0.0f32; rows * n];
+		for r in 0..rows {
+			for i in 0..n {
+				logits[r * n + i] = ((r * 131 + i * 17) as f32 * 0.19).sin() * 5.0;
+			}
+		}
+		let d_logits = DevBuf::from_slice(&logits, s);
+		let d_vids = DevBuf::from_slice(&vocab_ids, s);
+		let d_part_i = DevBuf::<i32>::new(rows * 256);
+		let d_part_v = DevBuf::<f32>::new(rows * 256);
+		let d_cand = DevBuf::<i32>::new(rows * 16);
+		let d_unary = DevBuf::<f32>::new(rows * 16);
+		// SAFETY: all device buffers live on the selected device until `hip::sync(s)`.
+		unsafe {
+			hip::fk_df2_top16_indexed(
+				s,
+				d_logits.ptr(),
+				rows as i32,
+				n as i32,
+				d_vids.ptr(),
+				d_part_i.ptr(),
+				d_part_v.ptr(),
+				d_cand.ptr(),
+				d_unary.ptr(),
+			);
+		}
+		let mut got_cand = vec![0i32; rows * 16];
+		let mut got_unary = vec![0.0f32; rows * 16];
+		// SAFETY: host slices remain live until `hip::sync(s)`.
+		unsafe {
+			d_cand.download(&mut got_cand, s);
+			d_unary.download(&mut got_unary, s);
+		}
+		hip::sync(s);
+
+		for r in 0..rows {
+			let mut pairs: Vec<(f32, i32)> = (0..n).map(|i| (logits[r * n + i], vocab_ids[i])).collect();
+			pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+			for k in 0..16 {
+				assert_eq!(got_cand[r * 16 + k], pairs[k].1, "row {r} rank {k} id");
+				assert_eq!(got_unary[r * 16 + k].to_bits(), pairs[k].0.to_bits(), "row {r} rank {k} val");
+			}
+		}
+
+		// 2. Verify unrotated fk_had_quant (rot_in=1, K=10240 > 8192) + load_lm_head_hot_rows +
+		//    fk_plain8_tiled_f32 against CPU reference.
+		let k_in = 10_240usize;
+		let b = 2usize;
+		let xs = 2usize;
+		let x: Vec<f32> = (0..b * k_in).map(|i| ((i as f32) * 0.073).sin() * 1.3).collect();
+		let d_x = DevBuf::from_slice(&x, s);
+		let d_xq = DevBuf::<i8>::new((k_in / 32) * xs * 32);
+		let d_xd = DevBuf::<f32>::new((k_in / 32) * xs);
+		let d_xtot = DevBuf::<f32>::new(b);
+		// SAFETY: all device buffers live on the selected device until `hip::sync(s)`.
+		unsafe {
+			hip::fk_had_quant(
+				s,
+				d_x.ptr(),
+				ptr::null(),
+				k_in as i32,
+				1,
+				b as i32,
+				d_xq.ptr(),
+				d_xd.ptr(),
+				d_xtot.ptr(),
+				xs as i32,
+			);
+		}
+		let mut got_xq = vec![0i8; (k_in / 32) * xs * 32];
+		let mut got_xd = vec![0.0f32; (k_in / 32) * xs];
+		let mut got_xtot = vec![0.0f32; b];
+		// SAFETY: host buffers remain live until `hip::sync(s)`.
+		unsafe {
+			d_xq.download(&mut got_xq, s);
+			d_xd.download(&mut got_xd, s);
+			d_xtot.download(&mut got_xtot, s);
+		}
+		hip::sync(s);
+
+		for (bi, &xtot_val) in got_xtot.iter().enumerate() {
+			let mut cpu_tot = 0.0f32;
+			for blk in 0..k_in / 32 {
+				let base = bi * k_in + blk * 32;
+				let amax = x[base..base + 32].iter().fold(0.0f32, |m, v| m.max(v.abs()));
+				let d = amax / 127.0f32;
+				let cell = blk * xs + bi;
+				assert!((got_xd[cell] - d).abs() <= 1e-6, "xd mismatch at b={bi} blk={blk}");
+				let mut qsum = 0i32;
+				for l in 0..32 {
+					let q =
+						if d > 0.0 { (x[base + l] / d).round_ties_even().clamp(-127.0, 127.0) as i8 } else { 0 };
+					assert!((got_xq[cell * 32 + l] as i32 - q as i32).abs() <= 1, "xq mismatch");
+					qsum += got_xq[cell * 32 + l] as i32;
+				}
+				cpu_tot += got_xd[cell] * (qsum as f32);
+			}
+			assert!((xtot_val - cpu_tot).abs() <= 1e-2, "xtot mismatch: {xtot_val} vs {cpu_tot}");
+		}
+
+		// 3. Verify load_lm_head_hot_rows on a v2 plain8 lm_head.weight gathers the exact hot rows.
+		let dir = std::env::temp_dir().join(format!("df2_hot_head_gpu_{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		let full_vocab = 256usize;
+		let cols = 128usize;
+		let mut u8_all = vec![0u8; full_vocab * cols];
+		for r in 0..full_vocab {
+			for c in 0..cols {
+				u8_all[r * cols + c] = ((r * 31 + c * 7) % 255) as u8;
+			}
+		}
+		let sr_all: Vec<f32> = (0..full_vocab).map(|r| 0.01 + (r as f32) * 0.001).collect();
+		let mut tensors = serde_json::Map::new();
+		tensors.insert(
+			"lm_head.weight".into(),
+			serde_json::json!({
+				"kind": "plain8", "layer": -1, "role": "head", "shape": [full_vocab, cols],
+				"rot_in": 1, "rot_out": 1, "sign_in": null, "shard": 0,
+				"parts": {"s_row": "lm_head.weight.s_row", "u8": "lm_head.weight.q"}
+			}),
+		);
+		let mut parts = std::collections::BTreeMap::new();
+		parts.insert(
+			"lm_head.weight.s_row".into(),
+			("F32".into(), vec![full_vocab], sr_all.iter().flat_map(|v| v.to_le_bytes()).collect()),
+		);
+		parts.insert("lm_head.weight.q".into(), ("U8".into(), vec![full_vocab, cols], u8_all.clone()));
+		crate::fitq::v2::tests::write_valid_v2_folder(&dir, &serde_json::Map::new(), tensors, &parts);
+
+		let tfq = Fitq::open(&dir).unwrap();
+		let hot_ids: Vec<u32> = (0..64).map(|i| ((i * 3 + 5) % full_vocab) as u32).collect();
+		let ProjDev::Plain8(hot_p8) =
+			load_lm_head_hot_rows(&tfq, "lm_head.weight", &hot_ids, cols, s).unwrap()
+		else {
+			panic!("expected Plain8 hot head");
+		};
+		let x_h: Vec<f32> = (0..cols).map(|c| ((c as f32) * 0.13).cos()).collect();
+		let d_xh = DevBuf::from_slice(&x_h, s);
+		let d_xqh = DevBuf::<i8>::new((cols / 32) * 32);
+		let d_xdh = DevBuf::<f32>::new(cols / 32);
+		let d_y = DevBuf::<f32>::new(hot_ids.len());
+		// SAFETY: all device buffers live on the selected device until `hip::sync(s)`.
+		unsafe {
+			hip::fk_had_quant(
+				s,
+				d_xh.ptr(),
+				ptr::null(),
+				cols as i32,
+				1,
+				1,
+				d_xqh.ptr(),
+				d_xdh.ptr(),
+				ptr::null_mut(),
+				1,
+			);
+			hip::fk_plain8_tiled_f32(
+				s,
+				hot_p8.u8_w.ptr(),
+				hot_p8.s_row.ptr_f32(),
+				d_xqh.ptr(),
+				d_xdh.ptr(),
+				1,
+				0,
+				d_y.ptr(),
+				hot_p8.rows as i64,
+				hot_p8.cols as i32,
+				1,
+				hot_p8.rows as i32,
+			);
+		}
+		let mut got_y = vec![0.0f32; hot_ids.len()];
+		let mut xqh_host = vec![0i8; cols];
+		let mut xdh_host = vec![0.0f32; cols / 32];
+		// SAFETY: host buffers remain live until `hip::sync(s)`.
+		unsafe {
+			d_y.download(&mut got_y, s);
+			d_xqh.download(&mut xqh_host, s);
+			d_xdh.download(&mut xdh_host, s);
+		}
+		hip::sync(s);
+
+		for (idx, &tid) in hot_ids.iter().enumerate() {
+			let r = tid as usize;
+			let mut acc = 0.0f32;
+			for blk in 0..cols / 32 {
+				let mut bdot = 0i32;
+				for l in 0..32 {
+					bdot += ((u8_all[r * cols + blk * 32 + l] as i32) - 128) * (xqh_host[blk * 32 + l] as i32);
+				}
+				acc += (bdot as f32) * xdh_host[blk];
+			}
+			let want = acc * sr_all[r];
+			assert!(
+				(got_y[idx] - want).abs() <= 1e-4,
+				"hot row {idx} (tok {tid}): got {} want {want}",
+				got_y[idx]
+			);
+		}
+
+		let _ = std::fs::remove_dir_all(&dir);
+		// SAFETY: `s` was drained by `hip::sync(s)` above.
+		unsafe { hip::stream_destroy(s) };
+	}
+
+	#[test]
 	#[ignore = "requires local Qwen4-35B-A3B-FITQ target and DFlash2 drafter on disk"]
 	fn served_drafter_is_anchored_to_the_served_target() {
 		let target_dir =
 			crate::testsupport::require_fixture("QWEN4_MODEL_DIR", "the Qwen4-35B-A3B-FITQ directory");
-		let config = std::fs::read(target_dir.join("config.json")).unwrap();
-		let cfg: serde_json::Value = serde_json::from_slice(&config).unwrap();
-		let model_type = cfg["model_type"].as_str().unwrap();
-		let target = anchor(model_type, &crate::fitq::codec::sha256_hex(&config));
+		let target_fq = Fitq::open(&target_dir).unwrap();
+		let geom =
+			QwenGeom::from_config_and_fitq(&target_dir, &target_fq, crate::qwen::geom::PlePlacement::Vram)
+				.unwrap();
+		let target = geom.target_anchor.expect("target anchor");
 
-		let drafter_path =
-			crate::testsupport::require_fixture("DFLASH_DIR", "the Qwen4-35B-A3B-DFlash2-FITQ-t6 directory")
-				.join("drafter.fitq");
+		let drafter_path = resolve_drafter_path(&crate::testsupport::require_fixture(
+			"DFLASH_DIR",
+			"the Qwen4-35B-A3B-DFlash2-FITQ-t6 directory",
+		));
 		let drafter = Fitq::open(&drafter_path).unwrap();
 		let declared =
 			declared_target_anchor(&drafter.meta, &drafter_path.display().to_string()).unwrap();

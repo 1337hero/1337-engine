@@ -216,18 +216,34 @@ impl QwenEngine {
 				let g = unsafe {
 					hip::CapturedGraph::capture(r.s, |_| {
 						dr.launch_rank_hidden(ri, r.w.embed_u8.ptr(), r.w.embed_scale.ptr(), r.err.ptr(), n_slots);
-						QwenEngine::run_proj(r, &r.w.lm_head, dr.h_draft_ptr(ri), r.logits.ptr(), n_drafts, true);
-						hip::fk_df2_top16(
-							r.s,
-							r.logits.ptr(),
-							n_drafts as i32,
-							r.w.vocab_n as i32,
-							r.w.vocab0 as i32,
-							r.top16_part_i.ptr(),
-							r.top16_part_v.ptr(),
-							r.top16_cand.ptr(),
-							r.top16_unary.ptr(),
-						);
+						if let Some((hot_head, hot_ids, hot_n)) = dr.hot_head(ri) {
+							debug_assert!(hot_n <= r.w.vocab_n);
+							QwenEngine::run_proj(r, hot_head, dr.h_draft_ptr(ri), r.logits.ptr(), n_drafts, true);
+							hip::fk_df2_top16_indexed(
+								r.s,
+								r.logits.ptr(),
+								n_drafts as i32,
+								hot_n as i32,
+								hot_ids,
+								r.top16_part_i.ptr(),
+								r.top16_part_v.ptr(),
+								r.top16_cand.ptr(),
+								r.top16_unary.ptr(),
+							);
+						} else {
+							QwenEngine::run_proj(r, &r.w.lm_head, dr.h_draft_ptr(ri), r.logits.ptr(), n_drafts, true);
+							hip::fk_df2_top16(
+								r.s,
+								r.logits.ptr(),
+								n_drafts as i32,
+								r.w.vocab_n as i32,
+								r.w.vocab0 as i32,
+								r.top16_part_i.ptr(),
+								r.top16_part_v.ptr(),
+								r.top16_cand.ptr(),
+								r.top16_unary.ptr(),
+							);
+						}
 						dr.launch_rank_top16_and_select(
 							ri,
 							r.top16_cand.ptr(),

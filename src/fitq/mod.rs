@@ -6,7 +6,7 @@
 //! with the `fq` codec; until then those records open but refuse to decode.
 
 pub mod codec;
-mod v2;
+pub(crate) mod v2;
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};

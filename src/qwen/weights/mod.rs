@@ -3,7 +3,7 @@
 pub(super) mod moe;
 pub mod mtp;
 pub(super) mod plain8;
-pub(crate) use plain8::load_drafter_packed;
+pub(crate) use plain8::{load_drafter_linear, load_lm_head_hot_rows};
 #[cfg(test)]
 pub(crate) use plain8::{packed_streams_col_slice_major, packed_streams_row_slice_major};
 pub(super) mod ple;
@@ -433,6 +433,29 @@ impl SRowVec {
 		match self {
 			Self::U16(v) => Ok(Self::U16(slice(v, range, ctx, "s_row rows")?.to_vec())),
 			Self::F32(v) => Ok(Self::F32(slice(v, range, ctx, "s_row rows")?.to_vec())),
+		}
+	}
+
+	pub fn gather(&self, indices: &[u32], ctx: &str) -> Result<Self, String> {
+		match self {
+			Self::U16(v) => {
+				let mut out = Vec::with_capacity(indices.len());
+				for &id in indices {
+					let &val =
+						v.get(id as usize).ok_or_else(|| format!("{ctx}: s_row index {id} out of bounds"))?;
+					out.push(val);
+				}
+				Ok(Self::U16(out))
+			}
+			Self::F32(v) => {
+				let mut out = Vec::with_capacity(indices.len());
+				for &id in indices {
+					let &val =
+						v.get(id as usize).ok_or_else(|| format!("{ctx}: s_row index {id} out of bounds"))?;
+					out.push(val);
+				}
+				Ok(Self::F32(out))
+			}
 		}
 	}
 

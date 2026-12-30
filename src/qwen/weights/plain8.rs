@@ -18,7 +18,7 @@ pub(super) fn validate_quant_rot(
 			"{name}: quantized projection needs 16-aligned rows and 32-aligned cols, got [{rows}, {cols}]"
 		));
 	}
-	let valid_rot_in = (rot_in == 1 && cols <= 8192)
+	let valid_rot_in = (rot_in == 1 && (cols <= 8192 || cols.is_multiple_of(128)))
 		|| (rot_in.is_power_of_two() && (128..=8192).contains(&rot_in) && cols.is_multiple_of(rot_in));
 	if !valid_rot_in {
 		return Err(format!("{name}: unsupported rot_in={rot_in} for cols={cols}"));
@@ -524,29 +524,142 @@ pub(super) fn load_plain8_concat_rows(
 	})
 }
 
-/// DFlash2 drafter linear: one packed projection, optionally row- or column-sliced for TP.
-/// Only packed codes are readable by the drafter's kernels (v1 `t4`/`t6`, v2 `fq4`/`fq5`/`fq6`).
-pub(crate) fn load_drafter_packed(
+/// DFlash2 drafter linear: one packed (`t6` / v2 `fq4`/`fq5`/`fq6`) or `plain8` (unrotated
+/// `rot_in=1` or rotated `rot_in=128`) projection, optionally row- or column-sliced for TP.
+pub(crate) fn load_drafter_linear(
 	fq: &Fitq, name: &str, row_range: Option<(usize, usize)>, col_range: Option<(usize, usize)>,
 	s: Stream,
-) -> Result<PackedDev, String> {
+) -> Result<ProjDev, String> {
 	let rec = fq.get(name)?;
-	if !matches!(rec.kind, RecordKind::Packed { .. }) {
-		return Err(format!("{name}: drafter linears must be packed codes, not plain8 or exact"));
-	}
 	let (full_rows, full_cols) = shape2(rec, name)?;
-	let dev = match (row_range, col_range) {
-		(Some((r0, r1)), None) => load_packed_rows(fq, name, &[(r0, r1)], full_cols, true, s)?,
-		(None, Some((c0, c1))) => load_packed_cols(fq, name, c0, c1, s)?,
-		(None, None) => load_packed_rows(fq, name, &[(0, full_rows)], full_cols, true, s)?,
-		(Some(_), Some(_)) => {
-			return Err(format!("{name}: drafter linear takes a row or a column cut, not both"));
+	match &rec.kind {
+		RecordKind::Packed { .. } => {
+			let dev = match (row_range, col_range) {
+				(Some((r0, r1)), None) => load_packed_rows(fq, name, &[(r0, r1)], full_cols, true, s)?,
+				(None, Some((c0, c1))) => load_packed_cols(fq, name, c0, c1, s)?,
+				(None, None) => load_packed_rows(fq, name, &[(0, full_rows)], full_cols, true, s)?,
+				(Some(_), Some(_)) => {
+					return Err(format!("{name}: drafter linear takes a row or a column cut, not both"));
+				}
+			};
+			if dev.rot_out != 1 {
+				return Err(format!("{name}: drafter linears need rot_out=1, got {}", dev.rot_out));
+			}
+			Ok(ProjDev::Packed(dev))
 		}
-	};
-	if dev.rot_out != 1 {
-		return Err(format!("{name}: drafter linears need rot_out=1, got {}", dev.rot_out));
+		RecordKind::Plain8 { .. } => {
+			let dev = match (row_range, col_range) {
+				(Some((r0, r1)), None) => load_plain8_rows(fq, name, &[(r0, r1)], full_cols, true, true, s)?,
+				(None, Some((c0, c1))) => load_plain8_cols(fq, name, c0, c1, true, s)?,
+				(None, None) => load_plain8_rows(fq, name, &[(0, full_rows)], full_cols, true, true, s)?,
+				(Some(_), Some(_)) => {
+					return Err(format!("{name}: drafter linear takes a row or a column cut, not both"));
+				}
+			};
+			if dev.rot_out != 1 {
+				return Err(format!("{name}: drafter linears need rot_out=1, got {}", dev.rot_out));
+			}
+			if dev.rot_in != 1 && dev.rot_in != 128 {
+				return Err(format!(
+					"{name}: plain8 drafter linears support rot_in=1 or 128, got {}",
+					dev.rot_in
+				));
+			}
+			Ok(ProjDev::Plain8(dev))
+		}
+		_ => Err(format!("{name}: drafter linears must be packed or plain8")),
 	}
-	Ok(dev)
+}
+
+/// Gather an arbitrary subset of rows from `lm_head.weight` (for a drafter's `hot_vocab`) into a
+/// compact `ProjDev` on `s`. Preserves the target's `plain8` or `exact` BF16 storage without
+/// repacking math; `hot_ids.len()` must be a positive multiple of 16.
+pub(crate) fn load_lm_head_hot_rows(
+	fq: &Fitq, name: &str, hot_ids: &[u32], cols: usize, s: Stream,
+) -> Result<ProjDev, String> {
+	if hot_ids.is_empty() || !hot_ids.len().is_multiple_of(16) {
+		return Err(format!(
+			"{name}: hot_vocab slice length {} must be a positive multiple of 16",
+			hot_ids.len()
+		));
+	}
+	let rec = fq.get(name)?;
+	let (full_rows, full_cols) = shape2(rec, name)?;
+	if full_cols != cols {
+		return Err(format!("{name}: expected {cols} cols, got {full_cols}"));
+	}
+	for &id in hot_ids {
+		if (id as usize) >= full_rows {
+			return Err(format!("{name}: hot_vocab token id {id} >= vocab {full_rows}"));
+		}
+	}
+	match &rec.kind {
+		RecordKind::Plain8 { rot_in, rot_out, sign_in, s_row, u8_part, out_signs } => {
+			if *rot_out != 1 || out_signs.is_some() {
+				return Err(format!(
+					"{name}: hot_vocab requires unrotated output rows (rot_out=1), got rot_out={rot_out}"
+				));
+			}
+			validate_quant_rot(name, hot_ids.len(), cols, *rot_in, *rot_out, false)?;
+			expect_len(u8_part, span_len(name, "u8 body", full_rows, cols)?, name, "u8 body")?;
+			expect_len(s_row, span_len(name, "s_row", full_rows, s_row_per_row(fq))?, name, "s_row")?;
+			let u8_all = fq.read_span(*u8_part).map_err(|e| format!("{name}: {e}"))?;
+			let sr_all = read_s_row(fq, *s_row, name, full_rows)?;
+			let mut u8_sub = Vec::with_capacity(hot_ids.len() * cols);
+			for &id in hot_ids {
+				let r = id as usize;
+				u8_sub.extend_from_slice(slice(&u8_all, r * cols..(r + 1) * cols, name, "hot u8 row")?);
+			}
+			let sr_sub = sr_all.gather(hot_ids, name)?;
+			let sin = match sign_in {
+				Some(sn) => Some(DevBuf::from_slice(&read_checked_sign_in(fq, sn, cols, name)?, s)),
+				None => None,
+			};
+			let u8_tiled = pack_plain8_tiled(&u8_sub, hot_ids.len(), cols)?;
+			Ok(ProjDev::Plain8(Plain8Dev {
+				u8_w: DevBuf::from_slice(&u8_tiled, s),
+				s_row: sr_sub.upload(s),
+				sign_in: sin,
+				out_signs: None,
+				rows: hot_ids.len(),
+				cols,
+				rot_in: *rot_in,
+				rot_out: 1,
+			}))
+		}
+		RecordKind::Exact { dtype, .. } => {
+			if dtype != "BF16" {
+				return Err(format!("{name}: expected BF16 lm_head, got {dtype}"));
+			}
+			let all = read_exact_bf16(fq, name)?;
+			let mut sub = Vec::with_capacity(hot_ids.len() * cols);
+			for &id in hot_ids {
+				let r = id as usize;
+				sub.extend_from_slice(slice(&all, r * cols..(r + 1) * cols, name, "hot bf16 row")?);
+			}
+			Ok(ProjDev::Exact(ExactDev { w: DevBuf::from_slice(&sub, s), rows: hot_ids.len(), cols }))
+		}
+		RecordKind::Packed { rot_out, .. } => {
+			if *rot_out != 1 {
+				return Err(format!(
+					"{name}: hot_vocab requires unrotated output rows (rot_out=1), got rot_out={rot_out}"
+				));
+			}
+			let orig = fq.decode_unrotated_f32(name)?;
+			let mut sub = Vec::with_capacity(hot_ids.len() * cols);
+			for &id in hot_ids {
+				let r = id as usize;
+				for &v in slice(&orig, r * cols..(r + 1) * cols, name, "hot packed row")? {
+					// Round-to-nearest-even FP32 -> BF16.
+					let bits = v.to_bits();
+					let round = bits.wrapping_add(0x7fff + ((bits >> 16) & 1));
+					sub.push((round >> 16) as u16);
+				}
+			}
+			Ok(ProjDev::Exact(ExactDev { w: DevBuf::from_slice(&sub, s), rows: hot_ids.len(), cols }))
+		}
+		_ => Err(format!("{name}: unsupported lm_head storage kind for hot_vocab")),
+	}
 }
 
 fn load_packed_rows(
@@ -1054,7 +1167,8 @@ mod tests {
 		assert!(validate_quant_rot("onesided", 128, 5120, 1024, 1, false).is_ok());
 		assert!(validate_quant_rot("no_os", 128, 5120, 1024, 128, false).is_err());
 		assert!(validate_quant_rot("bad_rot_in", 128, 5120, 2048, 128, true).is_err());
-		assert!(validate_quant_rot("huge_unrot", 128, 17408, 1, 1, false).is_err());
+		assert!(validate_quant_rot("wide_unrot_128", 128, 10240, 1, 1, false).is_ok());
+		assert!(validate_quant_rot("huge_unrot_unaligned", 128, 17440, 1, 1, false).is_err());
 		assert!(validate_quant_rot("os_unaligned", 48, 5120, 1024, 1, true).is_err());
 		assert!(validate_quant_rot("os_aligned", 64, 5120, 1024, 1, true).is_ok());
 	}

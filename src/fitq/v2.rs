@@ -729,7 +729,7 @@ fn packedrow_words(name: &str, code: CodeType, d: usize) -> Result<usize, String
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use super::*;
 	use std::io::Write;
 	use std::path::PathBuf;
@@ -957,5 +957,356 @@ mod tests {
 		write_folder(&dir, base_meta(), tensors, &[]);
 		let err = Fitq::open(&dir).err().expect("open should fail");
 		assert!(err.contains("illegal code"), "legacy code not refused: {err}");
+	}
+
+	/// Build a spec-valid, integrity-checked single-shard FITQ 2.0 folder for tests across modules.
+	/// `parts` maps safetensors entry name -> `(dtype, shape, raw_bytes)`.
+	pub(crate) fn write_valid_v2_folder(
+		dir: &Path, extra_meta: &serde_json::Map<String, Value>, tensors: serde_json::Map<String, Value>,
+		parts: &BTreeMap<String, (String, Vec<usize>, Vec<u8>)>,
+	) {
+		std::fs::create_dir_all(dir).unwrap();
+		// Lay out every entry on a 256-byte boundary inside the data section, with a 256-byte
+		// header and 16 KiB total shard size per FORMAT.md §7.
+		let mut st_entries: Vec<(String, String, Vec<usize>, Vec<u8>)> = Vec::new();
+		let mut data_off: usize = 0;
+		let mut pad_idx: usize = 0;
+		for (name, (dtype, shape, raw)) in parts {
+			let rem = data_off % 256;
+			if rem != 0 {
+				let need = 256 - rem;
+				st_entries.push((format!("__fitq_pad_{pad_idx}"), "U8".into(), vec![need], vec![0u8; need]));
+				pad_idx += 1;
+				data_off += need;
+			}
+			st_entries.push((name.clone(), dtype.clone(), shape.clone(), raw.clone()));
+			data_off += raw.len();
+		}
+
+		let build_header = |entries: &[(String, String, Vec<usize>, Vec<u8>)]| -> String {
+			let mut h = String::from(
+				"{\"__metadata__\":{\"format\":\"fitq\",\"manifest\":\"fitq_manifest.json\",\"tile_order\":\"input_major\",\"version\":\"2.0\"}",
+			);
+			let mut off: u64 = 0;
+			for (name, dtype, shape, data) in entries {
+				let end = off + data.len() as u64;
+				let shape_json = shape.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
+				h.push_str(&format!(
+					",\"{name}\":{{\"dtype\":\"{dtype}\",\"shape\":[{shape_json}],\"data_offsets\":[{off},{end}]}}"
+				));
+				off = end;
+			}
+			h.push('}');
+			let total = 8 + h.len();
+			let pad = (256 - total % 256) % 256;
+			for _ in 0..pad {
+				h.push(' ');
+			}
+			h
+		};
+
+		let mut header = build_header(&st_entries);
+		let mut data_offset = 8 + header.len();
+		let total_no_tail = data_offset + data_off;
+		let tail_rem = total_no_tail % 16384;
+		if tail_rem != 0 {
+			let mut tail_need = 16384 - tail_rem;
+			st_entries.push(("__fitq_shard_pad".into(), "U8".into(), vec![tail_need], vec![0u8; tail_need]));
+			header = build_header(&st_entries);
+			data_offset = 8 + header.len();
+			let new_total = data_offset + data_off + tail_need;
+			if !new_total.is_multiple_of(16384) {
+				let extra = 16384 - (new_total % 16384);
+				tail_need += extra;
+				let last = st_entries.last_mut().unwrap();
+				last.2 = vec![tail_need];
+				last.3 = vec![0u8; tail_need];
+				header = build_header(&st_entries);
+				data_offset = 8 + header.len();
+				assert!((data_offset + data_off + tail_need).is_multiple_of(16384));
+			}
+		}
+
+		let mut shard_bytes = Vec::with_capacity(data_offset + data_off);
+		shard_bytes.extend_from_slice(&(header.len() as u64).to_le_bytes());
+		shard_bytes.extend_from_slice(header.as_bytes());
+		for (_, _, _, raw) in &st_entries {
+			shard_bytes.extend_from_slice(raw);
+		}
+		let shard_path = dir.join("model.safetensors");
+		std::fs::write(&shard_path, &shard_bytes).unwrap();
+		let shard_sha = codec::sha256_hex(&shard_bytes);
+
+		// Compute per-tensor sha256 over parts concatenated in sorted part-name order.
+		let mut tensor_sha = serde_json::Map::new();
+		let mut logical = BTreeMap::new();
+		for (tname, rec) in &tensors {
+			let obj = rec.as_object().unwrap();
+			let pmap = obj.get("parts").and_then(Value::as_object).unwrap();
+			let mut sorted_keys: Vec<&String> = pmap.keys().collect();
+			sorted_keys.sort();
+			let mut cat = Vec::new();
+			for k in sorted_keys {
+				let st_name = pmap[k].as_str().unwrap();
+				cat.extend_from_slice(&parts[st_name].2);
+			}
+			tensor_sha.insert(tname.clone(), Value::String(codec::sha256_hex(&cat)));
+
+			let mut ent = BTreeMap::new();
+			for (k, v) in obj {
+				if k == "parts" || k == "shard" {
+					continue;
+				}
+				if k == "unit" {
+					let f = v.as_f64().unwrap() as f32;
+					ent.insert(k.clone(), Value::String(format!("{:08x}", f.to_bits())));
+				} else {
+					ent.insert(k.clone(), v.clone());
+				}
+			}
+			logical.insert(tname.clone(), Value::Object(ent.into_iter().collect()));
+		}
+		let mut preimage = BTreeMap::new();
+		preimage.insert("tensor_sha256".into(), Value::Object(tensor_sha.clone()));
+		preimage.insert("tensors".into(), Value::Object(logical.into_iter().collect()));
+		let weights_sha = codec::sha256_hex(
+			canonical_json(&Value::Object(preimage.into_iter().collect())).unwrap().as_bytes(),
+		);
+
+		let mut meta = serde_json::Map::new();
+		meta.insert(
+			"names".into(),
+			serde_json::json!({"embedding": "model.embed_tokens.weight", "experts": "mlp.experts", "head": "lm_head.weight", "layers": "model.layers."}),
+		);
+		meta.insert("partial".into(), Value::Null);
+		meta.insert("a8_block_size".into(), serde_json::json!(128));
+		meta.insert(
+			"shards".into(),
+			serde_json::json!([{
+				"file": "model.safetensors",
+				"bytes": shard_bytes.len(),
+				"data_offset": data_offset,
+				"sha256": shard_sha,
+			}]),
+		);
+		meta.insert("tensor_sha256".into(), Value::Object(tensor_sha));
+		meta.insert("weights_sha256".into(), Value::String(weights_sha));
+		meta.insert("signature".into(), Value::String("0".repeat(64)));
+		for (k, v) in extra_meta {
+			meta.insert(k.clone(), v.clone());
+		}
+
+		let manifest = manifest_with(Value::Object(meta), Value::Object(tensors));
+		let mut text = serde_json::to_string(&manifest).unwrap();
+		let (start, end) = signature_value_span(&text).unwrap();
+		let sig = codec::sha256_hex(text.as_bytes());
+		text.replace_range(start..end, &sig);
+		std::fs::write(dir.join(MANIFEST), text.as_bytes()).unwrap();
+	}
+
+	#[test]
+	fn decodes_upstream_vectors_v2_e2e_256x512_against_expected_json() {
+		let Some(vec_dir) = std::env::var_os("FITQ_VECTORS2_DIR").map(PathBuf::from) else {
+			eprintln!("skipping: set $FITQ_VECTORS2_DIR to the upstream vectors_v2 directory");
+			return;
+		};
+		let e2e_dir = vec_dir.join("e2e_256x512");
+		let exp: Value =
+			serde_json::from_slice(&std::fs::read(e2e_dir.join("e2e_expected.json")).unwrap()).unwrap();
+		assert_eq!(exp["format"].as_str(), Some("fitq-e2e-golden/1"));
+
+		let fq = Fitq::open(&e2e_dir).expect("open vectors_v2/e2e_256x512");
+		assert_eq!(fq.meta["weights_sha256"].as_str(), exp["weights_sha256"].as_str());
+
+		let npz_path = e2e_dir.join(exp["reference_npz"].as_str().unwrap());
+		assert_eq!(
+			codec::sha256_hex(&std::fs::read(&npz_path).unwrap()),
+			exp["reference_npz_sha256"].as_str().unwrap()
+		);
+
+		let n = exp["shape"][0].as_u64().unwrap() as usize;
+		let k = exp["shape"][1].as_u64().unwrap() as usize;
+		let m = exp["batch"].as_u64().unwrap() as usize;
+		let rot_in = exp["rot_in"].as_u64().unwrap() as usize;
+		let rot_out = exp["rot_out"].as_u64().unwrap() as usize;
+		let a8_b = exp["a8_block_size"].as_u64().unwrap() as usize;
+		let n_blk = k / a8_b;
+
+		// Read raw little-endian f32 `X` from the compressed .npz without adding a zip crate.
+		let py = std::process::Command::new("python3")
+			.args([
+				"-c",
+				"import sys, zipfile, io, struct; z=zipfile.ZipFile(sys.argv[1]); b=z.read('X.npy'); \
+				 maj=b[6]; hl=struct.unpack('<H', b[8:10])[0] if maj==1 else struct.unpack('<I', b[8:12])[0]; \
+				 off=(10 if maj==1 else 12)+hl; sys.stdout.buffer.write(b[off:])",
+			])
+			.arg(&npz_path)
+			.output()
+			.expect("run python3 to read X.npy");
+		assert!(py.status.success(), "python3 failed: {}", String::from_utf8_lossy(&py.stderr));
+		assert_eq!(py.stdout.len(), m * k * 4);
+		let x: Vec<f32> = py.stdout.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
+
+		let fwht_f64 = |vals: &mut [f64], b: usize| {
+			let inv = 1.0 / (b as f64).sqrt();
+			for seg in vals.chunks_exact_mut(b) {
+				let mut h = 1usize;
+				while h < b {
+					for base in (0..b).step_by(h * 2) {
+						for j in 0..h {
+							let a = seg[base + j];
+							let c = seg[base + j + h];
+							seg[base + j] = a + c;
+							seg[base + j + h] = a - c;
+						}
+					}
+					h <<= 1;
+				}
+				for v in seg.iter_mut() {
+					*v *= inv;
+				}
+			}
+		};
+
+		let sig_in = fq.decode_signs(exp["sign_in"].as_str().unwrap()).unwrap();
+		let mut x_rot = vec![0.0f32; m * k];
+		for mi in 0..m {
+			let mut row: Vec<f64> =
+				(0..k).map(|ki| x[mi * k + ki] as f64 * if sig_in[ki] != 0 { -1.0 } else { 1.0 }).collect();
+			fwht_f64(&mut row, rot_in);
+			for ki in 0..k {
+				x_rot[mi * k + ki] = row[ki] as f32;
+			}
+		}
+
+		// Normative block-128 A8 quantization (FORMAT.md §4).
+		let mut x_q = vec![0i8; m * k];
+		let mut x_scale = vec![0.0f32; m * n_blk];
+		let mut x_block_sum = vec![0i32; m * n_blk];
+		for mi in 0..m {
+			for bj in 0..n_blk {
+				let base = mi * k + bj * a8_b;
+				let mut amax = 1e-8f32;
+				for i in 0..a8_b {
+					amax = amax.max(x_rot[base + i].abs());
+				}
+				let s_inv = 127.0f32 / amax;
+				let mut bsum = 0i32;
+				for i in 0..a8_b {
+					let q = (x_rot[base + i] * s_inv).round_ties_even().clamp(-127.0, 127.0) as i8;
+					x_q[base + i] = q;
+					bsum += q as i32;
+				}
+				x_scale[mi * n_blk + bj] = amax / 127.0f32;
+				x_block_sum[mi * n_blk + bj] = bsum;
+			}
+		}
+
+		let codes = exp["codes"].as_object().unwrap();
+		assert_eq!(codes.len(), 15);
+		for (code_name, cexp) in codes {
+			let tname = cexp["tensor"].as_str().unwrap();
+			fq.verify_tensor_sha256(tname).unwrap();
+			let rec = fq.get(tname).unwrap();
+			let RecordKind::Packed { code, unit, s_row, streams, out_signs, .. } = &rec.kind else {
+				panic!("{tname}: expected packed");
+			};
+			let raw_st = fq.read_span(*streams).unwrap();
+			let words: Vec<u32> = raw_st.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect();
+			let mut q_u8 = vec![0u8; n * k];
+			let n_tr = n / 16;
+			let n_tc = k / 16;
+			let mut tile = [0u8; 256];
+			for tc in 0..n_tc {
+				for tr in 0..n_tr {
+					let off = (tc * n_tr + tr) * code.w;
+					codec::decode_ring_into(&words[off..off + code.w], 256, *code, &mut tile);
+					for r in 0..16 {
+						q_u8[(tr * 16 + r) * k + tc * 16..(tr * 16 + r) * k + tc * 16 + 16]
+							.copy_from_slice(&tile[r * 16..r * 16 + 16]);
+					}
+				}
+			}
+
+			let mut dot_u8 = vec![0i32; m * n * n_blk];
+			for mi in 0..m {
+				for ni in 0..n {
+					for bj in 0..n_blk {
+						let mut acc = 0i32;
+						for i in 0..a8_b {
+							acc += x_q[mi * k + bj * a8_b + i] as i32 * q_u8[ni * k + bj * a8_b + i] as i32;
+						}
+						dot_u8[(mi * n + ni) * n_blk + bj] = acc;
+						if cexp["signed_i8_xor"].as_bool().unwrap() {
+							let mut acc_s8 = 0i32;
+							for i in 0..a8_b {
+								let qs = (q_u8[ni * k + bj * a8_b + i] ^ 0x80) as i8 as i32;
+								acc_s8 += x_q[mi * k + bj * a8_b + i] as i32 * qs;
+							}
+							assert_eq!(acc_s8, acc - 128 * x_block_sum[mi * n_blk + bj], "{code_name} s8 xor");
+						}
+					}
+				}
+			}
+			let dot_bytes: Vec<u8> = dot_u8.iter().flat_map(|v| v.to_le_bytes()).collect();
+			assert_eq!(
+				codec::sha256_hex(&dot_bytes),
+				cexp["dot_u8_sha256"].as_str().unwrap(),
+				"{code_name}: dot_u8_sha256"
+			);
+
+			let sr_raw = fq.read_span(*s_row).unwrap();
+			let sr: Vec<f32> = sr_raw.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect();
+			let os_raw = fq.read_span(out_signs.unwrap()).unwrap();
+			let os_words: Vec<u32> =
+				os_raw.as_chunks::<4>().0.iter().map(|&c| u32::from_le_bytes(c)).collect();
+			let s_out: Vec<f64> =
+				(0..n).map(|i| if (os_words[i >> 5] >> (i & 31)) & 1 != 0 { -1.0 } else { 1.0 }).collect();
+
+			let mut y_a8 = vec![0.0f32; m * n];
+			for mi in 0..m {
+				let weighted_sum_a: f64 = (0..n_blk)
+					.map(|bj| x_block_sum[mi * n_blk + bj] as f64 * x_scale[mi * n_blk + bj] as f64)
+					.sum();
+				let mut y_rot = vec![0.0f64; n];
+				for ni in 0..n {
+					let weighted_acc: f64 = (0..n_blk)
+						.map(|bj| dot_u8[(mi * n + ni) * n_blk + bj] as f64 * x_scale[mi * n_blk + bj] as f64)
+						.sum();
+					let yr = (sr[ni] as f64
+						* (*unit as f64)
+						* (weighted_acc - (code.centre() as f64) * weighted_sum_a)) as f32;
+					y_rot[ni] = yr as f64;
+				}
+				fwht_f64(&mut y_rot, rot_out);
+				for ni in 0..n {
+					y_a8[mi * n + ni] = (y_rot[ni] * s_out[ni]) as f32;
+				}
+			}
+			let y_a8_bytes: Vec<u8> = y_a8.iter().flat_map(|v| v.to_le_bytes()).collect();
+			assert_eq!(
+				codec::sha256_hex(&y_a8_bytes),
+				cexp["y_a8_sha256"].as_str().unwrap(),
+				"{code_name}: y_a8_sha256"
+			);
+
+			let (_, w_orig) = fq.decode_f32(tname).unwrap();
+			let mut y_fp32 = vec![0.0f32; m * n];
+			for mi in 0..m {
+				for ni in 0..n {
+					let mut acc = 0.0f64;
+					for ki in 0..k {
+						acc += x[mi * k + ki] as f64 * w_orig[ni * k + ki] as f64;
+					}
+					y_fp32[mi * n + ni] = acc as f32;
+				}
+			}
+			let y_fp32_bytes: Vec<u8> = y_fp32.iter().flat_map(|v| v.to_le_bytes()).collect();
+			assert_eq!(
+				codec::sha256_hex(&y_fp32_bytes),
+				cexp["y_fp32_sha256"].as_str().unwrap(),
+				"{code_name}: y_fp32_sha256"
+			);
+		}
 	}
 }

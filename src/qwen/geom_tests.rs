@@ -325,3 +325,128 @@ fn dense_gqa_snapshot_saves_and_restores_every_full_attention_tail_page() {
 	assert_eq!(restored_k, k_live, "every full-attention layer's K tail page must round-trip");
 	assert_eq!(restored_v, v_live, "every full-attention layer's V tail page must round-trip");
 }
+
+#[test]
+fn v2_target_anchor_reads_meta_model_instead_of_annotated_config_json() {
+	use crate::fitq::v2::tests::write_valid_v2_folder;
+	use serde_json::json;
+	use std::collections::BTreeMap;
+
+	let dir = std::env::temp_dir().join(format!("geom_v2_anchor_{}", std::process::id()));
+	let _ = std::fs::remove_dir_all(&dir);
+	std::fs::create_dir_all(&dir).unwrap();
+
+	let pre_annot_sha = "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba";
+	let annotated_cfg = json!({
+		"model_type": "qwen3_5",
+		"quantization_config": {
+			"quant_method": "fitq",
+			"version": "2.0",
+			"tile_order": "input_major",
+			"manifest": "fitq_manifest.json"
+		},
+		"text_config": {
+			"model_type": "qwen3_5_text",
+			"hidden_size": 128,
+			"num_hidden_layers": 1,
+			"vocab_size": 256,
+			"linear_num_key_heads": 1,
+			"linear_num_value_heads": 1,
+			"linear_value_head_dim": 128,
+			"linear_conv_kernel_dim": 4,
+			"num_attention_heads": 2,
+			"num_key_value_heads": 1,
+			"head_dim": 256,
+			"intermediate_size": 128,
+			"layer_types": ["full_attention"],
+			"rope_parameters": {"rope_theta": 10000000.0, "partial_rotary_factor": 0.25}
+		}
+	});
+	let cfg_text = serde_json::to_string_pretty(&annotated_cfg).unwrap();
+	std::fs::write(dir.join("config.json"), &cfg_text).unwrap();
+
+	let mut tensors = serde_json::Map::new();
+	let mut parts: BTreeMap<String, (String, Vec<usize>, Vec<u8>)> = BTreeMap::new();
+	// Minimum tensors needed by QwenGeom::from_config_and_fitq + validate.
+	tensors.insert(
+		"model.embed_tokens.weight".into(),
+		json!({"kind": "int8row", "layer": -1, "role": "embed", "shape": [256, 128], "shard": 0,
+			"parts": {"scale": "model.embed_tokens.weight.scales", "u8": "model.embed_tokens.weight.q"}}),
+	);
+	parts
+		.insert("model.embed_tokens.weight.scales".into(), ("F16".into(), vec![256], vec![0u8; 256 * 2]));
+	parts.insert(
+		"model.embed_tokens.weight.q".into(),
+		("U8".into(), vec![256, 128], vec![128u8; 256 * 128]),
+	);
+	tensors.insert(
+		"lm_head.weight".into(),
+		json!({"kind": "plain8", "layer": -1, "role": "head", "shape": [256, 128], "rot_in": 1,
+			"rot_out": 1, "sign_in": null, "shard": 0,
+			"parts": {"s_row": "lm_head.weight.s_row", "u8": "lm_head.weight.q"}}),
+	);
+	parts.insert(
+		"lm_head.weight.s_row".into(),
+		("F32".into(), vec![256], 1.0f32.to_le_bytes().repeat(256)),
+	);
+	parts.insert("lm_head.weight.q".into(), ("U8".into(), vec![256, 128], vec![128u8; 256 * 128]));
+	for probe in [
+		"model.layers.0.input_layernorm.weight",
+		"model.layers.0.post_attention_layernorm.weight",
+		"model.layers.0.self_attn.q_proj.weight",
+		"model.layers.0.self_attn.o_proj.weight",
+		"model.layers.0.mlp.gate_proj.weight",
+		"model.layers.0.mlp.up_proj.weight",
+		"model.layers.0.mlp.down_proj.weight",
+	] {
+		tensors.insert(
+			probe.into(),
+			json!({"kind": "exact", "dtype": "BF16", "layer": 0, "role": "weight", "shape": [128],
+				"shard": 0, "parts": {"data": probe}}),
+		);
+		parts.insert(probe.into(), ("BF16".into(), vec![128], vec![0u8; 128 * 2]));
+	}
+
+	let mut extra_meta = serde_json::Map::new();
+	extra_meta
+		.insert("model".into(), json!({"model_type": "qwen3_5", "config_sha256": pre_annot_sha}));
+	write_valid_v2_folder(&dir, &extra_meta, tensors, &parts);
+
+	let fq = crate::fitq::Fitq::open(&dir).unwrap();
+	let geom = QwenGeom::from_config_and_fitq(&dir, &fq, PlePlacement::Vram).unwrap();
+	let target = geom.target_anchor.expect("v2 target anchor present");
+	assert_eq!(target.model_type, "qwen3_5");
+	assert_eq!(target.config_sha256, pre_annot_sha);
+	assert_ne!(target.config_sha256, crate::fitq::codec::sha256_hex(cfg_text.as_bytes()));
+	assert_eq!(target.weights_sha256.as_deref(), fq.meta["weights_sha256"].as_str());
+
+	// Generic drafter anchor pairs by (model_type, config_sha256).
+	let generic = declared_anchor(
+		&json!({"drafter": {"target": {"model_type": "qwen3_5", "config_sha256": pre_annot_sha}}}),
+		&["drafter", "target"],
+		"drafter",
+	)
+	.unwrap();
+	require_matching_anchor("drafter", &generic, &target).unwrap();
+
+	// Pinned drafter anchor pairs only when weights_sha256 matches.
+	let wsha = target.weights_sha256.clone().unwrap();
+	let pinned = declared_anchor(
+		&json!({"drafter": {"target": {"model_type": "qwen3_5", "config_sha256": pre_annot_sha, "weights_sha256": wsha}}}),
+		&["drafter", "target"],
+		"drafter",
+	)
+	.unwrap();
+	require_matching_anchor("drafter", &pinned, &target).unwrap();
+
+	let wrong_pin = declared_anchor(
+		&json!({"drafter": {"target": {"model_type": "qwen3_5", "config_sha256": pre_annot_sha, "weights_sha256": "a".repeat(64)}}}),
+		&["drafter", "target"],
+		"drafter",
+	)
+	.unwrap();
+	let err = require_matching_anchor("drafter", &wrong_pin, &target).unwrap_err();
+	assert!(err.contains("weights_sha256"), "{err}");
+
+	let _ = std::fs::remove_dir_all(&dir);
+}

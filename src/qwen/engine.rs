@@ -613,6 +613,7 @@ pub struct QwenEngine {
 	pub(super) commit_graphs: Vec<Vec<CapturedGraph>>,
 	pub(super) draft_graphs: Vec<CapturedGraph>,
 	pub(super) ranks: Vec<RankState>,
+	pub(super) model_dir: std::path::PathBuf,
 	pub(super) geom: QwenGeom,
 	pub(super) ple_hasher: Option<Vec<PleHasher>>,
 	pub(super) drafter: Option<DFlash2Drafter>,
@@ -1020,6 +1021,7 @@ impl QwenEngine {
 			commit_graphs: Vec::new(),
 			draft_graphs: Vec::new(),
 			ranks,
+			model_dir: model_dir.to_path_buf(),
 			geom,
 			ple_hasher,
 			drafter: None,
@@ -1047,7 +1049,13 @@ impl QwenEngine {
 	pub fn load_drafter(&mut self, drafter_path: &Path) -> Result<(), String> {
 		self.draft_graphs.clear();
 		let devs_and_streams: Vec<(usize, Stream)> = self.ranks.iter().map(|r| (r.dev, r.s)).collect();
-		let dr = DFlash2Drafter::load(drafter_path, &devs_and_streams, &self.geom, self.n_slots)?;
+		let dr = DFlash2Drafter::load(
+			drafter_path,
+			&self.model_dir,
+			&devs_and_streams,
+			&self.geom,
+			self.n_slots,
+		)?;
 		self.drafter = Some(dr);
 		Ok(())
 	}

@@ -489,6 +489,10 @@ unsafe extern "C" {
 		s: Stream, logits: *const f32, rows: i32, n: i32, vocab0: i32, part_i: *mut i32,
 		part_v: *mut f32, cand_out: *mut i32, unary_out: *mut f32,
 	);
+	pub fn fk_df2_top16_indexed(
+		s: Stream, logits: *const f32, rows: i32, n: i32, vocab_ids: *const i32, part_i: *mut i32,
+		part_v: *mut f32, cand_out: *mut i32, unary_out: *mut f32,
+	);
 	#[allow(dead_code)]
 	pub fn fk_df2_selector_score(
 		s: Stream, pred_cb: *const u16, succ_cb: *const u16, cand: *const i32, unary: *const f32,
@@ -513,6 +517,10 @@ unsafe extern "C" {
 		xd0: *mut f32, xtot0: *mut f32, s1: *const u32, xq1: *mut i8, xd1: *mut f32, xtot1: *mut f32,
 		s2: *const u32, xq2: *mut i8, xd2: *mut f32, xtot2: *mut f32, rows: i32, xs: i32,
 	);
+	pub fn fk_df2_conv_quant_1_unrot_rows(
+		s: Stream, x: *const f32, cf: *const f32, base_w: *const u16, xq: *mut i8, xd: *mut f32,
+		rows: i32, xs: i32,
+	);
 	#[allow(clippy::too_many_arguments)]
 	pub fn fk_df2_conv_rows(
 		s: Stream, x: *const f32, cf: *const f32, base: *const u16, side: i32, rows: i32, out: *mut f32,
@@ -529,9 +537,19 @@ unsafe extern "C" {
 		rows: i32, xs: i32, pos0_ptr: *const i32, slot_stride: i32,
 	);
 	#[allow(clippy::too_many_arguments)]
+	pub fn fk_df2_attn_quant_unrot_rows(
+		s: Stream, q: *const f32, kr: *const u16, vr: *const u16, bk: *const f32, bv: *const f32,
+		xq: *mut i8, xd: *mut f32, hq_local: i32, hkv_local: i32, rows: i32, xs: i32,
+		pos0_ptr: *const i32, slot_stride: i32,
+	);
+	#[allow(clippy::too_many_arguments)]
 	pub fn fk_df2_swiglu_quant_rows(
 		s: Stream, mg: *const f32, mu: *const f32, down_sign_in: *const u32, xq: *mut i8, xd: *mut f32,
 		xtot: *mut f32, ff_local: i32, rows: i32, xs: i32,
+	);
+	pub fn fk_df2_swiglu_quant_unrot_rows(
+		s: Stream, mg: *const f32, mu: *const f32, xq: *mut i8, xd: *mut f32, ff_local: i32, rows: i32,
+		xs: i32,
 	);
 	pub fn fk_df2_rms_rows_gather(
 		s: Stream, x: *const f32, gain: *const u16, out: *mut f32, d: i32, rows: i32, block_rows: i32,

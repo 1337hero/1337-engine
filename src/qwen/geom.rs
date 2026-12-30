@@ -12,6 +12,7 @@ use crate::fitq::{Fitq, RecordKind};
 pub struct TargetAnchor {
 	pub model_type: String,
 	pub config_sha256: String,
+	pub weights_sha256: Option<String>,
 }
 
 /// The `model_type` a drafter's anchor records: the checkpoint's own top-level declaration
@@ -22,21 +23,37 @@ pub(crate) fn anchor_model_type(cfg: &Value, derived: &str) -> String {
 	cfg.get("model_type").and_then(Value::as_str).unwrap_or(derived).to_string()
 }
 
-/// Read a checkpoint anchor from `meta` at `path` (e.g. `["drafter", "target"]`).
+fn is_hex64(s: &str) -> bool {
+	s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Read a checkpoint anchor from `meta` at `path` (e.g. `["drafter", "target"]` or `["model"]`).
 pub(crate) fn declared_anchor(
 	meta: &Value, path: &[&str], origin: &str,
 ) -> Result<TargetAnchor, String> {
+	let mut v = Some(meta);
+	for part in path {
+		v = v.and_then(|m| m.get(*part));
+	}
 	let field = |key: &str| {
-		let mut v = Some(meta);
-		for part in path {
-			v = v.and_then(|m| m.get(*part));
-		}
 		v.and_then(|t| t.get(key))
 			.and_then(Value::as_str)
+			.filter(|s| !s.is_empty())
 			.ok_or_else(|| format!("{origin}: meta.{}.{key} is missing or not a string", path.join(".")))
 			.map(str::to_string)
 	};
-	Ok(TargetAnchor { model_type: field("model_type")?, config_sha256: field("config_sha256")? })
+	let weights_sha256 = match v.and_then(|t| t.get("weights_sha256")) {
+		None | Some(Value::Null) => None,
+		Some(Value::String(s)) if is_hex64(s) => Some(s.clone()),
+		Some(_) => {
+			return Err(format!("{origin}: meta.{}.weights_sha256 must be 64 hex digits", path.join(".")));
+		}
+	};
+	Ok(TargetAnchor {
+		model_type: field("model_type")?,
+		config_sha256: field("config_sha256")?,
+		weights_sha256,
+	})
 }
 
 /// Reject a standalone block whose declared anchor names a different checkpoint than the target.
@@ -55,6 +72,17 @@ pub(crate) fn require_matching_anchor(
 			 {role} and target were not built together",
 			declared.config_sha256, target.config_sha256
 		));
+	}
+	if let Some(want_w) = &declared.weights_sha256 {
+		let got_w = target.weights_sha256.as_deref().ok_or_else(|| {
+			format!("{role} pins target weights_sha256 {want_w}, but target carries no weights_sha256")
+		})?;
+		if !want_w.eq_ignore_ascii_case(got_w) {
+			return Err(format!(
+				"{role} pins target weights_sha256 {want_w}, this checkpoint's weights_sha256 is {got_w}: \
+				 {role} and target weights do not match"
+			));
+		}
 	}
 	Ok(())
 }
@@ -385,10 +413,30 @@ impl QwenGeom {
 		let cfg: Value =
 			serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
 		let mut geom = Self::from_config(&cfg, ple_placement)?;
-		geom.target_anchor = Some(TargetAnchor {
-			model_type: anchor_model_type(&cfg, &geom.model_type),
-			config_sha256: sha256_hex(text.as_bytes()),
-		});
+		let weights_sha256 = fitq
+			.meta
+			.get("weights_sha256")
+			.and_then(Value::as_str)
+			.filter(|s| is_hex64(s))
+			.map(str::to_string);
+		// FITQ 2.0 annotates `config.json` on disk with `quantization_config`, so hashing the
+		// file on disk will never match `meta.drafter.target.config_sha256` (which hashes the
+		// pre-annotation source config and is recorded in `meta.model`).
+		geom.target_anchor = if fitq.version == 2 {
+			if fitq.meta.get("model").is_some() {
+				let mut a = declared_anchor(&fitq.meta, &["model"], &fitq.path.display().to_string())?;
+				a.weights_sha256 = weights_sha256;
+				Some(a)
+			} else {
+				None
+			}
+		} else {
+			Some(TargetAnchor {
+				model_type: anchor_model_type(&cfg, &geom.model_type),
+				config_sha256: sha256_hex(text.as_bytes()),
+				weights_sha256,
+			})
+		};
 
 		let gen_cfg_path = dir.join("generation_config.json");
 		if let Ok(gen_text) = std::fs::read_to_string(&gen_cfg_path)
