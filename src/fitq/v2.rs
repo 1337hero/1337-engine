@@ -722,15 +722,8 @@ fn packedrow_words(name: &str, code: CodeType, d: usize) -> Result<usize, String
 				code.name
 			));
 		}
-		words += (n_steps * code.ks_c).div_ceil(32);
-		words += match code.f_bits {
-			0 => 0,
-			1 => n_steps.div_ceil(8),
-			2 => n_steps / 4,
-			3 => (3 * n_steps).div_ceil(8),
-			4 => n_steps / 2,
-			_ => return Err(format!("tensor {name:?}: bad f_bits {}", code.f_bits)),
-		};
+		let (wc, wf) = codec::ring_word_counts(n_steps, code);
+		words += wc + wf;
 	}
 	Ok(words)
 }
@@ -915,10 +908,37 @@ mod tests {
 							"{label}:{tname} int8row"
 						);
 					}
-					RecordKind::Packed { .. } | RecordKind::Plain8 { .. } | RecordKind::PackedRow { .. } => {
-						assert!(
-							fq.decode_f32(tname).is_err(),
-							"{label}:{tname} v2 decode should refuse until the fq codec lands"
+					RecordKind::Packed { .. } | RecordKind::Plain8 { .. } => {
+						let (rot, orig) = fq.decode_f32(tname).unwrap();
+						let f32_bytes = |v: &[f32]| -> Vec<u8> {
+							let mut b = Vec::with_capacity(v.len() * 4);
+							for x in v {
+								b.extend_from_slice(&x.to_le_bytes());
+							}
+							b
+						};
+						assert_eq!(
+							codec::sha256_hex(&f32_bytes(&rot)),
+							texp["rotated_f32_sha256"].as_str().unwrap(),
+							"{label}:{tname} rotated"
+						);
+						assert_eq!(
+							codec::sha256_hex(&f32_bytes(&orig)),
+							texp["orig_f32_sha256"].as_str().unwrap(),
+							"{label}:{tname} orig"
+						);
+						assert_eq!(fq.decode_unrotated_f32(tname).unwrap(), orig, "{label}:{tname} unrotated");
+					}
+					RecordKind::PackedRow { .. } => {
+						let vals = fq.decode_unrotated_f32(tname).unwrap();
+						let mut bytes = Vec::with_capacity(vals.len() * 4);
+						for v in &vals {
+							bytes.extend_from_slice(&v.to_le_bytes());
+						}
+						assert_eq!(
+							codec::sha256_hex(&bytes),
+							texp["values_f32_sha256"].as_str().unwrap(),
+							"{label}:{tname} packedrow"
 						);
 					}
 				}

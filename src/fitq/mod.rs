@@ -251,23 +251,6 @@ impl Fitq {
 		Ok(raw.as_chunks::<8>().0.iter().map(|&b| i64::from_le_bytes(b)).collect())
 	}
 
-	/// Refuses v2 `packed`/`plain8`/`packedrow` decoding until the `fq` codec lands;
-	/// v1 records and v2 `exact`/`signs`/`int8row` decode through the same paths.
-	fn check_decodable(&self, name: &str, rec: &TensorRec) -> Result<(), String> {
-		if self.version == 2
-			&& matches!(
-				rec.kind,
-				RecordKind::Packed { .. } | RecordKind::Plain8 { .. } | RecordKind::PackedRow { .. }
-			)
-		{
-			return Err(format!(
-				"{name}: container v2 {:?} decoding lands with the fq codec",
-				std::mem::discriminant(&rec.kind)
-			));
-		}
-		Ok(())
-	}
-
 	/// Verifies `meta.tensor_sha256[name]` over the record's part bytes in sorted
 	/// part-name order. v2 only; callers verify on demand, not on open.
 	pub fn verify_tensor_sha256(&self, name: &str) -> Result<(), String> {
@@ -296,9 +279,29 @@ impl Fitq {
 		Ok(())
 	}
 
+	/// `s_row` is FP16 in v1 and FP32 in v2 (`FORMAT.md` §1.2 rule 9).
+	fn read_s_row(&self, name: &str, span: Span, rows: usize) -> Result<Vec<f32>, String> {
+		if self.version == 2 {
+			check_part_rows(name, "s_row", span, rows, 4)?;
+			let raw = self.read_span(span).map_err(|e| format!("{name}: {e}"))?;
+			Ok(raw.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect())
+		} else {
+			check_part_rows(name, "s_row", span, rows, 2)?;
+			let raw = self.read_span(span).map_err(|e| format!("{name}: {e}"))?;
+			Ok(codec::f16_slice_to_f32(&raw))
+		}
+	}
+
+	fn decode_packed_q(&self, raw: &[u8], rows: usize, cols: usize, code: codec::CodeType) -> Vec<u8> {
+		if self.version == 2 {
+			codec::decode_packed_matrix_q_input_major(raw, rows, cols, code)
+		} else {
+			codec::decode_packed_matrix_q(raw, rows, cols, code)
+		}
+	}
+
 	pub fn decode_table_rows(&self, name: &str, rows: &[usize]) -> Result<Vec<f32>, String> {
 		let rec = self.get(name)?;
-		self.check_decodable(name, rec)?;
 		let &[n_rows, d] = rec.shape.as_slice() else {
 			return Err(format!("{name}: table shape {:?} is not 2-D", rec.shape));
 		};
@@ -360,7 +363,6 @@ impl Fitq {
 
 	pub fn decode_unrotated_f32(&self, name: &str) -> Result<Vec<f32>, String> {
 		let rec = self.get(name)?;
-		self.check_decodable(name, rec)?;
 		match &rec.kind {
 			RecordKind::Exact { dtype, data } => {
 				let elems = checked_shape_elems(name, &rec.shape)?;
@@ -418,9 +420,8 @@ impl Fitq {
 			}
 			RecordKind::Plain8 { rot_in, rot_out, sign_in, s_row, u8_part, out_signs } => {
 				let (rows, cols, total) = checked_2d_shape(name, &rec.shape)?;
-				check_part_rows(name, "s_row", *s_row, rows, 2)?;
 				check_part_rows(name, "u8", *u8_part, rows, cols)?;
-				let sr = codec::f16_slice_to_f32(&self.read_span(*s_row).map_err(|e| format!("{name}: {e}"))?);
+				let sr = self.read_s_row(name, *s_row, rows)?;
 				let q = self.read_span(*u8_part).map_err(|e| format!("{name}: {e}"))?;
 				let mut data = vec![0.0f32; total];
 				for r in 0..rows {
@@ -436,10 +437,9 @@ impl Fitq {
 			}
 			RecordKind::Packed { code, unit, rot_in, rot_out, sign_in, s_row, streams, out_signs } => {
 				let (rows, cols, total) = checked_2d_shape(name, &rec.shape)?;
-				check_part_rows(name, "s_row", *s_row, rows, 2)?;
-				let sr = codec::f16_slice_to_f32(&self.read_span(*s_row).map_err(|e| format!("{name}: {e}"))?);
+				let sr = self.read_s_row(name, *s_row, rows)?;
 				let raw = self.read_span(*streams).map_err(|e| format!("{name}: {e}"))?;
-				let q = codec::decode_packed_matrix_q(&raw, rows, cols, *code);
+				let q = self.decode_packed_q(&raw, rows, cols, *code);
 				drop(raw);
 				let centre = code.centre();
 				let mut data = vec![0.0f32; total];
@@ -501,7 +501,6 @@ impl Fitq {
 	/// Reference CPU decode: returns `(rotated_or_table_f32, unrotated_f32)`.
 	pub fn decode_f32(&self, name: &str) -> Result<(Vec<f32>, Vec<f32>), String> {
 		let rec = self.get(name)?;
-		self.check_decodable(name, rec)?;
 		match &rec.kind {
 			RecordKind::Exact { dtype, data } => {
 				let raw = self.read_span(*data).map_err(|e| e.to_string())?;
@@ -544,7 +543,7 @@ impl Fitq {
 			}
 			RecordKind::Plain8 { rot_in, rot_out, sign_in, s_row, u8_part, out_signs } => {
 				let (rows, cols) = (rec.shape[0], rec.shape[1]);
-				let sr = codec::f16_slice_to_f32(&self.read_span(*s_row).map_err(|e| e.to_string())?);
+				let sr = self.read_s_row(name, *s_row, rows)?;
 				let q = self.read_span(*u8_part).map_err(|e| e.to_string())?;
 				let mut rot = vec![0.0f32; rows * cols];
 				for r in 0..rows {
@@ -567,9 +566,9 @@ impl Fitq {
 			}
 			RecordKind::Packed { code, unit, rot_in, rot_out, sign_in, s_row, streams, out_signs } => {
 				let (rows, cols) = (rec.shape[0], rec.shape[1]);
-				let sr = codec::f16_slice_to_f32(&self.read_span(*s_row).map_err(|e| e.to_string())?);
+				let sr = self.read_s_row(name, *s_row, rows)?;
 				let raw = self.read_span(*streams).map_err(|e| e.to_string())?;
-				let q = codec::decode_packed_matrix_q(&raw, rows, cols, *code);
+				let q = self.decode_packed_q(&raw, rows, cols, *code);
 				let centre = code.centre();
 				let mut rot = vec![0.0f32; rows * cols];
 				for r in 0..rows {

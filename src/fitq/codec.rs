@@ -59,6 +59,17 @@ pub enum CodeName {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoarseFamily {
+	Syav,
+	V16Lin,
+	V16Tern,
+	U4,
+	Q2,
+	Q3,
+	Q4,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodeType {
 	pub name: CodeName,
 	pub v: usize,
@@ -68,7 +79,7 @@ pub struct CodeType {
 	pub c256: u32,
 	pub ks_c: usize,
 	pub f_bits: usize,
-	pub is_q2: bool,
+	pub family: CoarseFamily,
 	pub sc: u32,
 	pub delta: u32,
 }
@@ -87,39 +98,51 @@ impl CodeType {
 		})
 	}
 
-	#[allow(clippy::too_many_arguments)]
 	/// FITQ 2.0 ladder (`FORMAT.md` §2): `(V, L, kS_c, f_bits, sc, delta, W, centre*256)`.
-	/// `ks` is the total `kS_c + V * f_bits`; `is_q2` marks the Q2 coarse family.
+	/// `ks` is the total `kS_c + V * f_bits`.
+	#[allow(clippy::too_many_arguments)]
 	const fn fq(
-		name: CodeName, v: usize, l: usize, ks_c: usize, f_bits: usize, is_q2: bool, sc: u32, delta: u32,
-		w: usize, c256: u32,
+		name: CodeName, v: usize, l: usize, ks_c: usize, f_bits: usize, family: CoarseFamily, sc: u32,
+		delta: u32, w: usize, c256: u32,
 	) -> Self {
-		Self { name, v, l, ks: ks_c + v * f_bits, w, c256, ks_c, f_bits, is_q2, sc, delta }
+		Self { name, v, l, ks: ks_c + v * f_bits, w, c256, ks_c, f_bits, family, sc, delta }
 	}
 
 	pub fn from_str_v2(s: &str) -> Option<Self> {
 		Some(match s {
-			"fq0p5" => Self::fq(CodeName::Fq0p5, 16, 32, 8, 0, false, 1, 0, 4, 384),
-			"fq0p75" => Self::fq(CodeName::Fq0p75, 16, 32, 12, 0, false, 1, 0, 6, 256),
-			"fq1" => Self::fq(CodeName::Fq1, 8, 32, 8, 0, false, 1, 0, 8, 1920),
-			"fq1p25" => Self::fq(CodeName::Fq1p25, 8, 32, 10, 0, true, 1, 0, 10, 3840),
-			"fq1p5" => Self::fq(CodeName::Fq1p5, 8, 32, 12, 0, true, 1, 0, 12, 3840),
-			"fq1p75" => Self::fq(CodeName::Fq1p75, 4, 32, 7, 0, true, 1, 0, 14, 3840),
-			"fq2" => Self::fq(CodeName::Fq2, 4, 32, 8, 0, false, 1, 0, 16, 5760),
-			"fq2p5" => Self::fq(CodeName::Fq2p5, 4, 32, 10, 0, false, 1, 0, 20, 5760),
-			"fq3" => Self::fq(CodeName::Fq3, 4, 32, 8, 1, true, 1, 8, 24, 4864),
-			"fq3p5" => Self::fq(CodeName::Fq3p5, 4, 24, 6, 2, true, 1, 4, 28, 5376),
-			"fq4" => Self::fq(CodeName::Fq4, 4, 32, 8, 2, false, 1, 4, 32, 7296),
-			"fq4p5" => Self::fq(CodeName::Fq4p5, 4, 32, 10, 2, false, 1, 4, 36, 7296),
-			"fq5" => Self::fq(CodeName::Fq5, 4, 32, 8, 3, false, 4, 7, 40, 29312),
-			"fq5p5" => Self::fq(CodeName::Fq5p5, 4, 24, 6, 4, false, 3, 4, 44, 24960),
-			"fq6" => Self::fq(CodeName::Fq6, 4, 32, 8, 4, false, 3, 4, 48, 30720),
+			"fq0p5" => Self::fq(CodeName::Fq0p5, 16, 32, 8, 0, CoarseFamily::V16Lin, 1, 0, 4, 384),
+			"fq0p75" => Self::fq(CodeName::Fq0p75, 16, 32, 12, 0, CoarseFamily::V16Tern, 1, 0, 6, 256),
+			"fq1" => Self::fq(CodeName::Fq1, 8, 32, 8, 0, CoarseFamily::U4, 1, 0, 8, 1920),
+			"fq1p25" => Self::fq(CodeName::Fq1p25, 8, 32, 10, 0, CoarseFamily::Q2, 1, 0, 10, 3840),
+			"fq1p5" => Self::fq(CodeName::Fq1p5, 8, 32, 12, 0, CoarseFamily::Q2, 1, 0, 12, 3840),
+			"fq1p75" => Self::fq(CodeName::Fq1p75, 4, 32, 7, 0, CoarseFamily::Q2, 1, 0, 14, 3840),
+			"fq2" => Self::fq(CodeName::Fq2, 4, 32, 8, 0, CoarseFamily::Q3, 1, 0, 16, 5760),
+			"fq2p5" => Self::fq(CodeName::Fq2p5, 4, 32, 10, 0, CoarseFamily::Q3, 1, 0, 20, 5760),
+			"fq3" => Self::fq(CodeName::Fq3, 4, 32, 8, 1, CoarseFamily::Q2, 1, 8, 24, 4864),
+			"fq3p5" => Self::fq(CodeName::Fq3p5, 4, 24, 6, 2, CoarseFamily::Q2, 1, 4, 28, 5376),
+			"fq4" => Self::fq(CodeName::Fq4, 4, 32, 8, 2, CoarseFamily::Q3, 1, 4, 32, 7296),
+			"fq4p5" => Self::fq(CodeName::Fq4p5, 4, 32, 10, 2, CoarseFamily::Q3, 1, 4, 36, 7296),
+			"fq5" => Self::fq(CodeName::Fq5, 4, 32, 8, 3, CoarseFamily::Q3, 4, 7, 40, 29312),
+			"fq5p5" => Self::fq(CodeName::Fq5p5, 4, 24, 6, 4, CoarseFamily::Q3, 3, 4, 44, 24960),
+			"fq6" => Self::fq(CodeName::Fq6, 4, 32, 8, 4, CoarseFamily::Q4, 3, 4, 48, 30720),
 			_ => return None,
 		})
 	}
 
 	const fn sya(name: CodeName, ks: usize, w: usize) -> Self {
-		Self { name, v: 4, l: 32, ks, w, c256: 32347, ks_c: 0, f_bits: 0, is_q2: false, sc: 0, delta: 0 }
+		Self {
+			name,
+			v: 4,
+			l: 32,
+			ks,
+			w,
+			c256: 32347,
+			ks_c: ks,
+			f_bits: 0,
+			family: CoarseFamily::Syav,
+			sc: 0,
+			delta: 0,
+		}
 	}
 
 	#[allow(clippy::too_many_arguments)]
@@ -127,7 +150,19 @@ impl CodeType {
 		name: CodeName, l: usize, ks: usize, w: usize, c256: u32, ks_c: usize, f_bits: usize,
 		is_q2: bool, sc: u32, delta: u32,
 	) -> Self {
-		Self { name, v: 4, l, ks, w, c256, ks_c, f_bits, is_q2, sc, delta }
+		Self {
+			name,
+			v: 4,
+			l,
+			ks,
+			w,
+			c256,
+			ks_c,
+			f_bits,
+			family: if is_q2 { CoarseFamily::Q2 } else { CoarseFamily::Q3 },
+			sc,
+			delta,
+		}
 	}
 
 	pub fn centre(self) -> f32 {
@@ -140,8 +175,26 @@ impl CodeType {
 
 	pub fn row_words(self, d: usize) -> usize {
 		let (nfull, r) = (d / 256, d % 256);
-		nfull * self.w + ((r / self.v) * self.ks).div_ceil(32)
+		if r == 0 {
+			return nfull * self.w;
+		}
+		let (wc, wf) = ring_word_counts(r / self.v, self);
+		nfull * self.w + wc + wf
 	}
+}
+
+/// `(coarse, fine)` word counts for a ring of `ns` steps (`FORMAT.md` §3).
+pub fn ring_word_counts(ns: usize, ct: CodeType) -> (usize, usize) {
+	let wc = (ns * ct.ks_c).div_ceil(32);
+	let wf = match ct.f_bits {
+		0 => 0,
+		1 => ns.div_ceil(8),
+		2 => ns / 4,
+		3 => (3 * ns).div_ceil(8),
+		4 => ns / 2,
+		_ => unreachable!("f_bits {}", ct.f_bits),
+	};
+	(wc, wf)
 }
 
 const SYA_K: [u32; 4] = [0x229C_08B7, 0x1721_C301, 0x1CBE_79B1, 0xEF93_FDED];
@@ -179,6 +232,7 @@ fn extract_window(words: &[u32], b_bits: usize, ks: usize, l: usize, t: usize) -
 #[inline]
 fn extract_fine(wf: &[u32], f_bits: usize, t: usize) -> u32 {
 	match f_bits {
+		1 => (wf[t >> 3] >> (t & 7)) & 0x0101_0101,
 		2 => (wf[t >> 2] >> (2 * (t & 3))) & 0x0303_0303,
 		4 => (wf[t >> 1] >> (4 * (t & 1))) & 0x0F0F_0F0F,
 		3 => {
@@ -200,32 +254,63 @@ fn extract_fine(wf: &[u32], f_bits: usize, t: usize) -> u32 {
 
 pub fn decode_ring_into(words: &[u32], nvals: usize, ct: CodeType, out: &mut [u8]) {
 	debug_assert_eq!(out.len(), nvals);
+	debug_assert_eq!(nvals % ct.v, 0);
 	let ns = nvals / ct.v;
-	if ct.is_split() {
-		let b_c = ns * ct.ks_c;
-		let w_c = b_c.div_ceil(32);
-		let (wc, wf) = words.split_at(w_c);
-		for t in 0..ns {
-			let state = extract_window(wc, b_c, ct.ks_c, ct.l, t);
-			let f = extract_fine(wf, ct.f_bits, t);
-			let a = state.wrapping_mul(FITQ_K0[t & 3]);
-			let mut c = (a & 0x0F0F_0F0F).wrapping_add((a >> 4) & 0x0F0F_0F0F);
-			if !ct.is_q2 {
-				let b = state.wrapping_mul(FITQ_K1[t & 3]);
-				c = c.wrapping_add(b & 0x0F0F_0F0F);
-			}
-			let r = ct.sc.wrapping_mul(c).wrapping_add(ct.delta.wrapping_mul(f));
-			out[4 * t..4 * t + 4].copy_from_slice(&r.to_le_bytes());
-		}
-	} else {
-		let b_bits = ns * ct.ks;
-		for t in 0..ns {
-			let state = extract_window(words, b_bits, ct.ks, ct.l, t);
+	let (w_c, _) = ring_word_counts(ns, ct);
+	let wc = &words[..w_c];
+	let wf = &words[w_c..];
+	let b_bits = ns * ct.ks_c;
+	for t in 0..ns {
+		let state = extract_window(wc, b_bits, ct.ks_c, ct.l, t);
+		let base = t * ct.v;
+		if ct.family == CoarseFamily::Syav {
 			let r1 = state.wrapping_mul(SYA_K[t & 3]);
 			let r = (r1 & 0x8787_8787).wrapping_mul(0x11).wrapping_add(r1);
-			out[4 * t..4 * t + 4].copy_from_slice(&r.to_le_bytes());
+			out[base..base + 4].copy_from_slice(&r.to_le_bytes());
+			continue;
+		}
+		let a = state.wrapping_mul(FITQ_K0[t & 3]);
+		let b = state.wrapping_mul(FITQ_K1[t & 3]);
+		let f = if ct.is_split() { extract_fine(wf, ct.f_bits, t) } else { 0 };
+		for qi in 0..ct.v / 4 {
+			let cw = match ct.family {
+				CoarseFamily::V16Lin => (a >> (2 * qi)) & 0x0303_0303,
+				CoarseFamily::V16Tern => {
+					let s = a.wrapping_sub((a >> 1) & 0x5555_5555);
+					(s >> (2 * qi)) & 0x0303_0303
+				}
+				CoarseFamily::U4 => {
+					if qi == 0 {
+						a & 0x0F0F_0F0F
+					} else {
+						(a >> 4) & 0x0F0F_0F0F
+					}
+				}
+				CoarseFamily::Q2 => {
+					let x = if qi == 0 { a } else { b };
+					x.wrapping_sub(15u32.wrapping_mul((x >> 4) & 0x0F0F_0F0F))
+				}
+				CoarseFamily::Q3 => nibble_sum(a).wrapping_add(b & 0x0F0F_0F0F),
+				CoarseFamily::Q4 => nibble_sum(a).wrapping_add(nibble_sum(b)),
+				CoarseFamily::Syav => unreachable!(),
+			};
+			for e in 0..4 {
+				let cv = (cw >> (8 * e)) & 0xFF;
+				let q = if ct.is_split() {
+					let fv = (f >> (8 * e)) & 0xFF;
+					ct.sc.wrapping_mul(cv).wrapping_add(ct.delta.wrapping_mul(fv))
+				} else {
+					cv
+				};
+				out[base + 4 * qi + e] = q as u8;
+			}
 		}
 	}
+}
+
+#[inline]
+fn nibble_sum(x: u32) -> u32 {
+	x.wrapping_sub(15u32.wrapping_mul((x >> 4) & 0x0F0F_0F0F))
 }
 
 pub fn decode_packed_matrix_q(streams: &[u8], rows: usize, cols: usize, ct: CodeType) -> Vec<u8> {
@@ -237,6 +322,32 @@ pub fn decode_packed_matrix_q(streams: &[u8], rows: usize, cols: usize, ct: Code
 	for tr in 0..nt_r {
 		for tc in 0..nt_c {
 			let off = (tr * nt_c + tc) * ct.w * 4;
+			for (i, w) in words.iter_mut().enumerate() {
+				let b = &streams[off + i * 4..off + i * 4 + 4];
+				*w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+			}
+			decode_ring_into(&words, 256, ct, &mut tile_q);
+			for r in 0..16 {
+				let dst = (tr * 16 + r) * cols + tc * 16;
+				out[dst..dst + 16].copy_from_slice(&tile_q[r * 16..r * 16 + 16]);
+			}
+		}
+	}
+	out
+}
+
+/// `packed` decode for container v2: tiles stored input-major `[K/16, N/16, W]`.
+pub fn decode_packed_matrix_q_input_major(
+	streams: &[u8], rows: usize, cols: usize, ct: CodeType,
+) -> Vec<u8> {
+	let mut out = vec![0u8; rows * cols];
+	let mut tile_q = [0u8; 256];
+	let mut words = vec![0u32; ct.w];
+	let nt_r = rows / 16;
+	let nt_c = cols / 16;
+	for tc in 0..nt_c {
+		for tr in 0..nt_r {
+			let off = (tc * nt_r + tr) * ct.w * 4;
 			for (i, w) in words.iter_mut().enumerate() {
 				let b = &streams[off + i * 4..off + i * 4 + 4];
 				*w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
