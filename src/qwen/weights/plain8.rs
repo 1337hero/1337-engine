@@ -524,6 +524,31 @@ pub(super) fn load_plain8_concat_rows(
 	})
 }
 
+/// DFlash2 drafter linear: one packed projection, optionally row- or column-sliced for TP.
+/// Only packed codes are readable by the drafter's kernels (v1 `t4`/`t6`, v2 `fq4`/`fq5`/`fq6`).
+pub(crate) fn load_drafter_packed(
+	fq: &Fitq, name: &str, row_range: Option<(usize, usize)>, col_range: Option<(usize, usize)>,
+	s: Stream,
+) -> Result<PackedDev, String> {
+	let rec = fq.get(name)?;
+	if !matches!(rec.kind, RecordKind::Packed { .. }) {
+		return Err(format!("{name}: drafter linears must be packed codes, not plain8 or exact"));
+	}
+	let (full_rows, full_cols) = shape2(rec, name)?;
+	let dev = match (row_range, col_range) {
+		(Some((r0, r1)), None) => load_packed_rows(fq, name, &[(r0, r1)], full_cols, true, s)?,
+		(None, Some((c0, c1))) => load_packed_cols(fq, name, c0, c1, s)?,
+		(None, None) => load_packed_rows(fq, name, &[(0, full_rows)], full_cols, true, s)?,
+		(Some(_), Some(_)) => {
+			return Err(format!("{name}: drafter linear takes a row or a column cut, not both"));
+		}
+	};
+	if dev.rot_out != 1 {
+		return Err(format!("{name}: drafter linears need rot_out=1, got {}", dev.rot_out));
+	}
+	Ok(dev)
+}
+
 fn load_packed_rows(
 	fq: &Fitq, name: &str, row_ranges: &[(usize, usize)], cols: usize, load_sign_in: bool, s: Stream,
 ) -> Result<PackedDev, String> {

@@ -1445,6 +1445,30 @@ __global__ void k_fitq_ple_gather_t4(const uint32_t * const * __restrict__ shard
     dst[3] = ((float) ((r >> 24) & 0xFFu) - CENTRE) * mult;
 }
 
+__global__ void k_fitq_ple_gather_int8row(const uint8_t * const * __restrict__ shard_row_data,
+                                         const _Float16 * const * __restrict__ shard_scales,
+                                         const int64_t * __restrict__ row_ids, float * __restrict__ out,
+                                         int shard_base, int n_local_shards, int shard_rows,
+                                         int ple_heads) {
+    const int h = blockIdx.x, b = blockIdx.y, lane = threadIdx.x;
+    const int64_t rid = row_ids[(int64_t) b * ple_heads + h];
+    const int sh = (int) (rid / shard_rows);
+    const int lo = (int) (rid - (int64_t) sh * shard_rows);
+    float * dst = out + (int64_t) b * (ple_heads * 128) + h * 128 + 4 * lane;
+
+    if (sh < shard_base || sh >= shard_base + n_local_shards) {
+        dst[0] = 0.0f; dst[1] = 0.0f; dst[2] = 0.0f; dst[3] = 0.0f;
+        return;
+    }
+    const int lsh = sh - shard_base;
+    const uint8_t * row = shard_row_data[lsh] + (int64_t) lo * 128 + 4 * lane;
+    const float sc = (float) shard_scales[lsh][lo];
+    dst[0] = ((float) row[0] - 128.0f) * sc;
+    dst[1] = ((float) row[1] - 128.0f) * sc;
+    dst[2] = ((float) row[2] - 128.0f) * sc;
+    dst[3] = ((float) row[3] - 128.0f) * sc;
+}
+
 __global__ void k_fitq_ple_gate(const float * __restrict__ key_raw, const float * __restrict__ val,
                                 const float * __restrict__ hidden,
                                 const uint16_t * __restrict__ n_key, const uint16_t * __restrict__ n_qry,
@@ -7033,6 +7057,161 @@ __global__ void k_df2_gu_packed(
     }
 }
 
+/// Container v2 twin of `k_df2_qkv_packed`: per-matrix fq code, FP32 row scales and the
+/// input-major tile layout (`streams[(2*blk) * ntr + tr] * code.w`).
+__global__ void k_df2_qkv_packed_v2(
+    const uint32_t * __restrict__ q_st, const float * __restrict__ q_sr, float q_unit, int q_code,
+    const int8_t * __restrict__ q_xq, const float * __restrict__ q_xd, const float * __restrict__ q_xtot,
+    float * __restrict__ q_out, int q_rows,
+    const uint32_t * __restrict__ k_st, const float * __restrict__ k_sr, float k_unit, int k_code,
+    const int8_t * __restrict__ k_xq, const float * __restrict__ k_xd, const float * __restrict__ k_xtot,
+    float * __restrict__ k_out, int kv_rows,
+    const uint32_t * __restrict__ v_st, const float * __restrict__ v_sr, float v_unit, int v_code,
+    const int8_t * __restrict__ v_xq, const float * __restrict__ v_xd, const float * __restrict__ v_xtot,
+    float * __restrict__ v_out, int xs, int row_base) {
+    constexpr int NW = 8;
+    const int q_tiles = q_rows >> 4;
+    const int kv_tiles = kv_rows >> 4;
+    const int bid = (int) blockIdx.y;
+
+    const uint32_t * streams;
+    const float * s_row;
+    float unit;
+    int code_id;
+    const int8_t * xq;
+    const float * xd;
+    const float * xtot;
+    float * y;
+    int y_stride;
+    int rows;
+    int64_t tr;
+    if (bid < q_tiles) {
+        streams = q_st; s_row = q_sr; unit = q_unit; code_id = q_code;
+        xq = q_xq; xd = q_xd; xtot = q_xtot; y = q_out; y_stride = q_rows; rows = q_rows; tr = bid;
+    } else if (bid < q_tiles + kv_tiles) {
+        streams = k_st; s_row = k_sr; unit = k_unit; code_id = k_code;
+        xq = k_xq; xd = k_xd; xtot = k_xtot; y = k_out; y_stride = kv_rows; rows = kv_rows;
+        tr = bid - q_tiles;
+    } else {
+        streams = v_st; s_row = v_sr; unit = v_unit; code_id = v_code;
+        xq = v_xq; xd = v_xd; xtot = v_xtot; y = v_out; y_stride = kv_rows; rows = kv_rows;
+        tr = bid - q_tiles - kv_tiles;
+    }
+    const FqCode & code = fq_code(code_id);
+    const int ntr = rows >> 4;
+    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int lo = lane & 15, hi = lane >> 4;
+    const int64_t row_off = (int64_t) row_base * rows;
+
+    v8f acc = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int blk = wid; blk < 64; blk += NW) {
+        const v2i a0 = decode_fitq_tile_lane_code(
+            streams + ((int64_t) (2 * blk) * ntr + tr) * code.w, lo, hi, code);
+        const v2i a1 = decode_fitq_tile_lane_code(
+            streams + ((int64_t) (2 * blk + 1) * ntr + tr) * code.w, lo, hi, code);
+        v2i b0 = {0, 0}, b1 = {0, 0};
+        float dx = 0.0f;
+        if (lo < 8) {
+            const int64_t cell = (int64_t) blk * xs + row_base + lo;
+            dx = xd[cell];
+            memcpy(&b0, xq + cell * 32 + hi * 8, 8);
+            memcpy(&b1, xq + cell * 32 + 16 + hi * 8, 8);
+        }
+        v8i c = {0, 0, 0, 0, 0, 0, 0, 0};
+        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0, true, b0, c, false);
+        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1, true, b1, c, false);
+        #pragma unroll
+        for (int e = 0; e < 8; e++) acc[e] += (float) c[e] * dx;
+    }
+    __shared__ float sum[NW][2][8][8];
+    if (lo < 8) {
+        #pragma unroll
+        for (int e = 0; e < 8; e++) sum[wid][hi][lo][e] = acc[e];
+    }
+    __syncthreads();
+    if (wid == 0 && lo < 8) {
+        for (int w = 1; w < NW; w++) {
+            #pragma unroll
+            for (int e = 0; e < 8; e++) acc[e] += sum[w][hi][lo][e];
+        }
+        const float corr = code.centre * xtot[row_base + lo];
+        float sr[8];
+        memcpy(sr, s_row + tr * 16 + hi * 8, 32);
+        float * ydst = y + row_off + (int64_t) lo * y_stride + tr * 16 + hi * 8;
+        #pragma unroll
+        for (int e = 0; e < 8; e++) ydst[e] = (acc[e] - corr) * unit * sr[e];
+    }
+}
+
+/// Container v2 twin of `k_df2_gu_packed`.
+__global__ void k_df2_gu_packed_v2(
+    const uint32_t * __restrict__ g_st, const float * __restrict__ g_sr, float g_unit, int g_code,
+    const int8_t * __restrict__ g_xq, const float * __restrict__ g_xd, const float * __restrict__ g_xtot,
+    float * __restrict__ g_out,
+    const uint32_t * __restrict__ u_st, const float * __restrict__ u_sr, float u_unit, int u_code,
+    const int8_t * __restrict__ u_xq, const float * __restrict__ u_xd, const float * __restrict__ u_xtot,
+    float * __restrict__ u_out, int ff_local, int xs, int row_base) {
+    constexpr int NW = 8;
+    const int ff_tiles = ff_local >> 4;
+    const int bid = (int) blockIdx.y;
+    const bool is_g = bid < ff_tiles;
+
+    const uint32_t * streams = is_g ? g_st : u_st;
+    const float * s_row = is_g ? g_sr : u_sr;
+    const float unit = is_g ? g_unit : u_unit;
+    const int code_id = is_g ? g_code : u_code;
+    const int8_t * xq = is_g ? g_xq : u_xq;
+    const float * xd = is_g ? g_xd : u_xd;
+    const float * xtot = is_g ? g_xtot : u_xtot;
+    float * y = is_g ? g_out : u_out;
+    const int64_t tr = is_g ? bid : (bid - ff_tiles);
+    const int64_t row_off = (int64_t) row_base * ff_local;
+
+    const FqCode & code = fq_code(code_id);
+    const int ntr = ff_tiles;
+    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int lo = lane & 15, hi = lane >> 4;
+
+    v8f acc = {0, 0, 0, 0, 0, 0, 0, 0};
+    for (int blk = wid; blk < 64; blk += NW) {
+        const v2i a0 = decode_fitq_tile_lane_code(
+            streams + ((int64_t) (2 * blk) * ntr + tr) * code.w, lo, hi, code);
+        const v2i a1 = decode_fitq_tile_lane_code(
+            streams + ((int64_t) (2 * blk + 1) * ntr + tr) * code.w, lo, hi, code);
+        v2i b0 = {0, 0}, b1 = {0, 0};
+        float dx = 0.0f;
+        if (lo < 8) {
+            const int64_t cell = (int64_t) blk * xs + row_base + lo;
+            dx = xd[cell];
+            memcpy(&b0, xq + cell * 32 + hi * 8, 8);
+            memcpy(&b1, xq + cell * 32 + 16 + hi * 8, 8);
+        }
+        v8i c = {0, 0, 0, 0, 0, 0, 0, 0};
+        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a0, true, b0, c, false);
+        c = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(false, a1, true, b1, c, false);
+        #pragma unroll
+        for (int e = 0; e < 8; e++) acc[e] += (float) c[e] * dx;
+    }
+    __shared__ float sum[NW][2][8][8];
+    if (lo < 8) {
+        #pragma unroll
+        for (int e = 0; e < 8; e++) sum[wid][hi][lo][e] = acc[e];
+    }
+    __syncthreads();
+    if (wid == 0 && lo < 8) {
+        for (int w = 1; w < NW; w++) {
+            #pragma unroll
+            for (int e = 0; e < 8; e++) acc[e] += sum[w][hi][lo][e];
+        }
+        const float corr = code.centre * xtot[row_base + lo];
+        float sr[8];
+        memcpy(sr, s_row + tr * 16 + hi * 8, 32);
+        float * ydst = y + row_off + (int64_t) lo * ff_local + tr * 16 + hi * 8;
+        #pragma unroll
+        for (int e = 0; e < 8; e++) ydst[e] = (acc[e] - corr) * unit * sr[e];
+    }
+}
+
 __global__ void k_df2_swiglu_quant(const float * __restrict__ mg, const float * __restrict__ mu,
                                    const uint32_t * __restrict__ down_sign_in,
                                    int8_t * __restrict__ xq, float * __restrict__ xd,
@@ -8468,6 +8647,14 @@ void fk_ple_gather_t4(hipStream_t s, const uint32_t * const * shard_streams, con
                        shard_base, n_local_shards, shard_rows, ple_heads, unit);
 }
 
+void fk_ple_gather_int8row(hipStream_t s, const uint8_t * const * shard_row_data,
+                           const void * const * shard_scales, const int64_t * row_ids, float * out,
+                           int shard_base, int n_local_shards, int shard_rows, int ple_heads, int B) {
+    hipLaunchKernelGGL(k_fitq_ple_gather_int8row, dim3((uint32_t) ple_heads, (uint32_t) B), dim3(32), 0, s,
+                       shard_row_data, (const _Float16 * const *) shard_scales, row_ids, out,
+                       shard_base, n_local_shards, shard_rows, ple_heads);
+}
+
 void fk_ple_gate(hipStream_t s, const float * key_raw, const float * val, const float * hidden,
                  const uint16_t * n_key, const uint16_t * n_qry, const uint16_t * n_conv,
                  float * gated_val, float * gv_norm, int H, int B, float eps) {
@@ -8639,6 +8826,35 @@ void fk_df2_gu_packed(hipStream_t s,
                        g_st, (const _Float16 *) g_sr, g_unit, g_xq, g_xd, g_xtot, g_out,
                        u_st, (const _Float16 *) u_sr, u_unit, u_xq, u_xd, u_xtot, u_out, ff_local, xs,
                        row_base);
+}
+
+void fk_df2_qkv_packed_v2(hipStream_t s,
+                          const uint32_t * q_st, const float * q_sr, float q_unit, int q_code,
+                          const int8_t * q_xq, const float * q_xd, const float * q_xtot, float * q_out,
+                          int q_rows,
+                          const uint32_t * k_st, const float * k_sr, float k_unit, int k_code,
+                          const int8_t * k_xq, const float * k_xd, const float * k_xtot, float * k_out,
+                          int kv_rows,
+                          const uint32_t * v_st, const float * v_sr, float v_unit, int v_code,
+                          const int8_t * v_xq, const float * v_xd, const float * v_xtot, float * v_out,
+                          int xs, int row_base) {
+    const uint32_t total_tiles = (uint32_t) ((q_rows + 2 * kv_rows) / 16);
+    hipLaunchKernelGGL(k_df2_qkv_packed_v2, dim3(1, total_tiles), dim3(256), 0, s,
+                       q_st, q_sr, q_unit, q_code, q_xq, q_xd, q_xtot, q_out, q_rows,
+                       k_st, k_sr, k_unit, k_code, k_xq, k_xd, k_xtot, k_out, kv_rows,
+                       v_st, v_sr, v_unit, v_code, v_xq, v_xd, v_xtot, v_out, xs, row_base);
+}
+
+void fk_df2_gu_packed_v2(hipStream_t s,
+                         const uint32_t * g_st, const float * g_sr, float g_unit, int g_code,
+                         const int8_t * g_xq, const float * g_xd, const float * g_xtot, float * g_out,
+                         const uint32_t * u_st, const float * u_sr, float u_unit, int u_code,
+                         const int8_t * u_xq, const float * u_xd, const float * u_xtot, float * u_out,
+                         int ff_local, int xs, int row_base) {
+    const uint32_t total_tiles = (uint32_t) ((2 * ff_local) / 16);
+    hipLaunchKernelGGL(k_df2_gu_packed_v2, dim3(1, total_tiles), dim3(256), 0, s,
+                       g_st, g_sr, g_unit, g_code, g_xq, g_xd, g_xtot, g_out,
+                       u_st, u_sr, u_unit, u_code, u_xq, u_xd, u_xtot, u_out, ff_local, xs, row_base);
 }
 
 void fk_df2_swiglu_quant(hipStream_t s, const float * mg, const float * mu, const uint32_t * down_sign_in,

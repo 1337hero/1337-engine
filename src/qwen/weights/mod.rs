@@ -3,6 +3,7 @@
 pub(super) mod moe;
 pub mod mtp;
 pub(super) mod plain8;
+pub(crate) use plain8::load_drafter_packed;
 #[cfg(test)]
 pub(crate) use plain8::{packed_streams_col_slice_major, packed_streams_row_slice_major};
 pub(super) mod ple;
@@ -125,24 +126,42 @@ pub enum FinalNormWeights {
 	RmsNorm(DevBuf<u16>),
 }
 
+/// Row storage of the n-gram PLE table: `t4` packed rows (container v1) or `int8row` rows (v2).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PleTableKind {
+	PackedT4,
+	Int8Row,
+}
+
+pub enum PleHostRows {
+	PackedT4(Vec<HostMappedBuf<u32>>),
+	Int8Row(Vec<HostMappedBuf<u8>>),
+}
+
+pub enum PleVramRows {
+	PackedT4 { _streams: Vec<DevBuf<u32>> },
+	Int8Row { _rows: Vec<DevBuf<u8>> },
+}
+
 pub struct PleHostTable {
 	pub unit: f32,
-	pub streams: Vec<HostMappedBuf<u32>>,
+	pub rows: PleHostRows,
 	pub scales: Vec<HostMappedBuf<u16>>,
 }
 
 pub enum PleStorage {
-	Vram { _streams: Vec<DevBuf<u32>>, _scales: Vec<DevBuf<u16>> },
+	Vram { _rows: PleVramRows, _scales: Vec<DevBuf<u16>> },
 	HostMapped { _table: Arc<PleHostTable> },
 }
 
 pub struct PleWeights {
+	pub kind: PleTableKind,
 	pub shard_base: usize,
 	pub n_local_shards: usize,
 	pub needs_allreduce: bool,
 	pub unit: f32,
 	pub _storage: PleStorage,
-	pub shard_streams_ptrs: DevBuf<u64>,
+	pub shard_rows_ptrs: DevBuf<u64>,
 	pub shard_scales_ptrs: DevBuf<u64>,
 	pub key_proj: Plain8Dev,
 	pub value_proj: Plain8Dev,
@@ -165,7 +184,7 @@ pub struct GdnWeights {
 }
 
 pub struct QsaIndexerWeights {
-	pub qk_proj: DevBuf<u16>,
+	pub qk_proj: ProjDev,
 	pub q_norm: DevBuf<u16>,
 	pub k_norm: DevBuf<u16>,
 }
@@ -181,7 +200,7 @@ pub struct FullAttnWeights {
 	pub q_norm: DevBuf<u16>,
 	pub k_norm: DevBuf<u16>,
 	pub o_proj: ProjDev,
-	pub indexer: Option<QsaIndexerWeights>,
+	pub indexer: Option<Box<QsaIndexerWeights>>,
 }
 
 pub enum AttnWeights {
@@ -582,11 +601,15 @@ fn load_full_attn(
 	let v_name = format!("{p}v_proj.weight");
 
 	let indexer = match geom.attn {
-		AttnKind::Qsa { .. } => Some(QsaIndexerWeights {
-			qk_proj: upload_bf16(fq, &format!("{p}indexer.index_qk_proj.weight"), s)?,
-			q_norm: upload_bf16(fq, &format!("{p}indexer.q_layernorm.weight"), s)?,
-			k_norm: upload_bf16(fq, &format!("{p}indexer.k_layernorm.weight"), s)?,
-		}),
+		AttnKind::Qsa { .. } => {
+			let qk_name = format!("{p}indexer.index_qk_proj.weight");
+			let qk_rows = shape2(fq.get(&qk_name)?, &qk_name)?.0;
+			Some(Box::new(QsaIndexerWeights {
+				qk_proj: load_proj_rows(fq, &qk_name, &[(0, qk_rows)], geom.hidden, true, s)?,
+				q_norm: upload_bf16(fq, &format!("{p}indexer.q_layernorm.weight"), s)?,
+				k_norm: upload_bf16(fq, &format!("{p}indexer.k_layernorm.weight"), s)?,
+			}))
+		}
 		AttnKind::DenseGqa => None,
 	};
 

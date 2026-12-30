@@ -6,7 +6,9 @@ use crate::hip;
 use crate::qwen::dflash::DF2_TAP_LAYERS;
 use crate::qwen::geom::{AttnKind, FfnKind, GdnGateAct};
 use crate::qwen::is_parity_layer;
-use crate::qwen::weights::{AttnWeights, FfnWeights, FinalNormWeights, ResidualWeights};
+use crate::qwen::weights::{
+	AttnWeights, FfnWeights, FinalNormWeights, PleTableKind, ResidualWeights,
+};
 use crate::sched::SampleTopK;
 
 use super::engine::{
@@ -103,21 +105,38 @@ impl QwenEngine {
 		let r = &self.ranks[rank_idx];
 		hip::set_device(r.dev);
 		let ple = r.w.layers[l].ple.as_ref().expect("PLE weights at ple_layer");
-		// SAFETY: `ple_row_ids` holds `b * ple_cfg.n_heads` row IDs uploaded on `r.s`.
+		// SAFETY: `ple_row_ids` holds `b * ple_cfg.n_heads` row IDs uploaded on `r.s`; the shard
+		// pointer tables hold the same storage the matching gather kernel reads.
 		unsafe {
-			hip::fk_ple_gather_t4(
-				r.s,
-				ple.shard_streams_ptrs.ptr() as *const *const u32,
-				ple.shard_scales_ptrs.ptr() as *const *const u16,
-				r.ple_row_ids.ptr(),
-				r.ple_emb.ptr(),
-				ple.shard_base as i32,
-				ple.n_local_shards as i32,
-				ple_cfg.shard_rows as i32,
-				ple_cfg.n_heads as i32,
-				ple.unit,
-				b as i32,
-			);
+			let rows = ple.shard_rows_ptrs.ptr();
+			let scales = ple.shard_scales_ptrs.ptr() as *const *const u16;
+			match ple.kind {
+				PleTableKind::PackedT4 => hip::fk_ple_gather_t4(
+					r.s,
+					rows as *const *const u32,
+					scales,
+					r.ple_row_ids.ptr(),
+					r.ple_emb.ptr(),
+					ple.shard_base as i32,
+					ple.n_local_shards as i32,
+					ple_cfg.shard_rows as i32,
+					ple_cfg.n_heads as i32,
+					ple.unit,
+					b as i32,
+				),
+				PleTableKind::Int8Row => hip::fk_ple_gather_int8row(
+					r.s,
+					rows as *const *const u8,
+					scales,
+					r.ple_row_ids.ptr(),
+					r.ple_emb.ptr(),
+					ple.shard_base as i32,
+					ple.n_local_shards as i32,
+					ple_cfg.shard_rows as i32,
+					ple_cfg.n_heads as i32,
+					b as i32,
+				),
+			}
 		}
 		ple.needs_allreduce
 	}
@@ -384,18 +403,8 @@ impl QwenEngine {
 					);
 
 					let mut ran_sparse = false;
-					if let (Some(idx), AttnKind::Qsa { idx_hq, idx_dim, .. }) = (&attn.indexer, self.geom.attn) {
-						let idx_qk_out = ((idx_hq + 1) * idx_dim) as i32;
-						hip::fk_bf16_gemm(
-							r.s,
-							idx.qk_proj.ptr(),
-							r.mixed.ptr(),
-							r.idx_qk.ptr(),
-							idx_qk_out,
-							hidden as i32,
-							b as i32,
-							idx_qk_out,
-						);
+					if let (Some(idx), AttnKind::Qsa { .. }) = (&attn.indexer, self.geom.attn) {
+						Self::run_proj(r, &idx.qk_proj, r.mixed.ptr(), r.idx_qk.ptr(), b, true);
 						hip::fk_qsa_idx_qk(
 							r.s,
 							r.idx_qk.ptr(),

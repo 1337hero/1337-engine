@@ -233,6 +233,10 @@ unsafe extern "C" {
 		row_ids: *const i64, out: *mut f32, shard_base: i32, n_local_shards: i32, shard_rows: i32,
 		ple_heads: i32, unit: f32, b: i32,
 	);
+	pub fn fk_ple_gather_int8row(
+		s: Stream, shard_rows: *const *const u8, shard_scales: *const *const u16, row_ids: *const i64,
+		out: *mut f32, shard_base: i32, n_local_shards: i32, shard_rows: i32, ple_heads: i32, b: i32,
+	);
 	pub fn fk_ple_gate(
 		s: Stream, key_raw: *const f32, val: *const f32, hidden: *const f32, n_key: *const u16,
 		n_qry: *const u16, n_conv: *const u16, gated_val: *mut f32, gv_norm: *mut f32, h: i32, b: i32,
@@ -428,6 +432,22 @@ unsafe extern "C" {
 		k_unit: f32, k_xq: *const i8, k_xd: *const f32, k_xtot: *const f32, k_out: *mut f32,
 		kv_rows: i32, v_st: *const u32, v_sr: *const u16, v_unit: f32, v_xq: *const i8, v_xd: *const f32,
 		v_xtot: *const f32, v_out: *mut f32, xs: i32, row_base: i32,
+	);
+	#[allow(clippy::too_many_arguments)]
+	pub fn fk_df2_qkv_packed_v2(
+		s: Stream, q_st: *const u32, q_sr: *const f32, q_unit: f32, q_code: i32, q_xq: *const i8,
+		q_xd: *const f32, q_xtot: *const f32, q_out: *mut f32, q_rows: i32, k_st: *const u32,
+		k_sr: *const f32, k_unit: f32, k_code: i32, k_xq: *const i8, k_xd: *const f32,
+		k_xtot: *const f32, k_out: *mut f32, kv_rows: i32, v_st: *const u32, v_sr: *const f32,
+		v_unit: f32, v_code: i32, v_xq: *const i8, v_xd: *const f32, v_xtot: *const f32, v_out: *mut f32,
+		xs: i32, row_base: i32,
+	);
+	#[allow(clippy::too_many_arguments)]
+	pub fn fk_df2_gu_packed_v2(
+		s: Stream, g_st: *const u32, g_sr: *const f32, g_unit: f32, g_code: i32, g_xq: *const i8,
+		g_xd: *const f32, g_xtot: *const f32, g_out: *mut f32, u_st: *const u32, u_sr: *const f32,
+		u_unit: f32, u_code: i32, u_xq: *const i8, u_xd: *const f32, u_xtot: *const f32, u_out: *mut f32,
+		ff_local: i32, xs: i32, row_base: i32,
 	);
 	#[allow(clippy::too_many_arguments)]
 	pub fn fk_df2_gu_packed(

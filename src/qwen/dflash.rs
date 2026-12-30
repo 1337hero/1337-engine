@@ -6,11 +6,11 @@ use std::time::Instant;
 
 use serde_json::Value;
 
-use crate::fitq::codec::CodeName;
 use crate::fitq::{Fitq, RecordKind};
 use crate::hip::{self, DevBuf, FinegrainedBuf, Stream};
 use crate::qwen::engine::MAX_VERIFY_ROWS;
 use crate::qwen::geom::{QwenGeom, TargetAnchor};
+use crate::qwen::weights::{PackedDev as ContainerPacked, load_drafter_packed};
 use crate::qwen::{EPS, HIDDEN, VOCAB};
 
 pub const DF2_LAYERS: usize = 5;
@@ -28,15 +28,31 @@ pub fn drafter_kv_rows(tp: usize) -> usize {
 	if tp <= 2 { (2 / tp) * 128 } else { 0 }
 }
 
+/// Tile decoder the drafter's linears dispatch on: v1 `t6`, or a v2 `fq` code id.
+#[derive(Clone, Copy)]
+enum PackedCode {
+	LegacyT6,
+	Fq(i32),
+}
+
+/// A drafter linear, dereferencing to the container layout its kernels read.
 struct PackedDev {
-	is_t6: i32,
-	streams: DevBuf<u32>,
-	s_row: DevBuf<u16>,
-	unit: f32,
-	sign_in: DevBuf<u32>,
-	rows: usize,
-	cols: usize,
-	rot_in: usize,
+	dev: ContainerPacked,
+	code: PackedCode,
+}
+
+impl std::ops::Deref for PackedDev {
+	type Target = ContainerPacked;
+
+	fn deref(&self) -> &ContainerPacked {
+		&self.dev
+	}
+}
+
+impl PackedDev {
+	fn sign_ptr(&self) -> *const u32 {
+		self.sign_in.as_ref().map_or(ptr::null(), |b| b.ptr())
+	}
 }
 
 struct Df2Layer {
@@ -151,12 +167,23 @@ pub struct DFlash2Drafter {
 	selector: Df2Selector,
 }
 
-fn bytes_to_u16(raw: &[u8]) -> Vec<u16> {
-	raw.as_chunks::<2>().0.iter().map(|&b| u16::from_le_bytes(b)).collect()
+/// The fused q/k/v and gate/up kernels pick one decode kind per launch, so a drafter's linears
+/// must all come from the same container version.
+fn require_one_container_code(fc: &PackedDev, layers: &[Df2Layer]) -> Result<(), String> {
+	let is_fq = |p: &PackedDev| matches!(p.code, PackedCode::Fq(_));
+	let want = is_fq(fc);
+	for (i, l) in layers.iter().enumerate() {
+		for p in [&l.q_proj, &l.k_proj, &l.v_proj, &l.o_proj, &l.gate_proj, &l.up_proj, &l.down_proj] {
+			if is_fq(p) != want {
+				return Err(format!("drafter layer {i}: linears mix container versions"));
+			}
+		}
+	}
+	Ok(())
 }
 
-fn bytes_to_u32(raw: &[u8]) -> Vec<u32> {
-	raw.as_chunks::<4>().0.iter().map(|&b| u32::from_le_bytes(b)).collect()
+fn bytes_to_u16(raw: &[u8]) -> Vec<u16> {
+	raw.as_chunks::<2>().0.iter().map(|&b| u16::from_le_bytes(b)).collect()
 }
 
 fn load_bf16(fq: &Fitq, name: &str, s: Stream) -> Result<DevBuf<u16>, String> {
@@ -171,74 +198,22 @@ fn load_bf16(fq: &Fitq, name: &str, s: Stream) -> Result<DevBuf<u16>, String> {
 	Ok(DevBuf::from_slice(&bytes_to_u16(&raw), s))
 }
 
+/// Load one drafter linear through the container's packed reader (v1 `t6` or a v2 `fq` code),
+/// slicing rows or columns for this rank's TP shard.
 fn load_packed_slice(
 	fq: &Fitq, name: &str, row_range: Option<(usize, usize)>, col_range: Option<(usize, usize)>,
 	s: Stream,
 ) -> Result<PackedDev, String> {
-	if fq.version != 1 {
-		return Err(format!(
-			"{name}: container v{} drafter linears are not yet wired (plain8/fq4-6 dispatch lands next)",
-			fq.version
-		));
-	}
-	let rec = fq.get(name)?;
-	let RecordKind::Packed { code, rot_in, unit, sign_in, s_row, streams, .. } = &rec.kind else {
-		return Err(format!("{name}: expected packed"));
+	let dev = load_drafter_packed(fq, name, row_range, col_range, s)?;
+	let code = match (dev.fq_id, dev.is_t6) {
+		(Some(id), _) => PackedCode::Fq(id),
+		// The drafter's fused q/k/v and gate/up kernels read `t6` tiles only.
+		(None, true) => PackedCode::LegacyT6,
+		(None, false) => {
+			return Err(format!("{name}: drafter linears need t6 or an fq code, got t4"));
+		}
 	};
-	let is_t6 = match code.name {
-		CodeName::T6 => 1,
-		CodeName::T4 => 0,
-		other => return Err(format!("{name}: unsupported code {other:?}")),
-	};
-	let full_rows = rec.shape[0];
-	let full_cols = rec.shape[1];
-	let (r0, r1) = row_range.unwrap_or((0, full_rows));
-	let (c0, c1) = col_range.unwrap_or((0, full_cols));
-	let rows = r1 - r0;
-	let cols = c1 - c0;
-	if !r0.is_multiple_of(16) || !r1.is_multiple_of(16) {
-		return Err(format!("{name}: row slice [{r0}..{r1}] not 16-aligned"));
-	}
-	if !c0.is_multiple_of(*rot_in) || !c1.is_multiple_of(*rot_in) {
-		return Err(format!("{name}: col slice [{c0}..{c1}] crosses rot_in={rot_in}"));
-	}
-
-	let sin_name = sign_in.as_deref().ok_or_else(|| format!("{name}: missing sign_in"))?;
-	let sin_rec = fq.get(sin_name)?;
-	let RecordKind::Signs { bits, .. } = &sin_rec.kind else {
-		return Err(format!("{sin_name}: expected signs"));
-	};
-
-	let all_st = bytes_to_u32(&fq.read_span(*streams).map_err(|e| format!("{name}: {e}"))?);
-	let all_sr = bytes_to_u16(&fq.read_span(*s_row).map_err(|e| format!("{name}: {e}"))?);
-	let all_sin = bytes_to_u32(&fq.read_span(*bits).map_err(|e| format!("{sin_name}: {e}"))?);
-
-	let w = code.w;
-	let ntc_full = full_cols / 16;
-	let row_words = ntc_full * w;
-	let tr0 = r0 / 16;
-	let tr1 = r1 / 16;
-	let tc0 = c0 / 16;
-	let tc1 = c1 / 16;
-
-	let mut st_sub = Vec::with_capacity((tr1 - tr0) * (tc1 - tc0) * w);
-	for tr in tr0..tr1 {
-		let base = tr * row_words;
-		st_sub.extend_from_slice(&all_st[base + tc0 * w..base + tc1 * w]);
-	}
-	let sr_sub = &all_sr[r0..r1];
-	let sin_sub = &all_sin[c0 / 32..c1 / 32];
-
-	Ok(PackedDev {
-		is_t6,
-		streams: DevBuf::from_slice(&st_sub, s),
-		s_row: DevBuf::from_slice(sr_sub, s),
-		unit: *unit,
-		sign_in: DevBuf::from_slice(sin_sub, s),
-		rows,
-		cols,
-		rot_in: *rot_in,
-	})
+	Ok(PackedDev { dev, code })
 }
 
 /// The target a drafter declares it was converted for (`meta.drafter.target`).
@@ -335,6 +310,8 @@ impl DFlash2Drafter {
 				kr.push(DevBuf::zeroed(n_slots * DF2_WINDOW * kv_rows, s));
 				vr.push(DevBuf::zeroed(n_slots * DF2_WINDOW * kv_rows, s));
 			}
+
+			require_one_container_code(&fc, &layers)?;
 
 			let draft_blks = (ff_local.max(HIDDEN)) / 32;
 			let make_draft_q = || QuantScratch {
@@ -499,6 +476,54 @@ impl DFlash2Drafter {
 		}
 	}
 
+	/// Packed GEMM over `n` rows: v1 `t6` tiles or a v2 `fq` code with FP32 row scales.
+	#[allow(clippy::too_many_arguments)]
+	fn packed_gemm(
+		r: &Df2Rank, w: &PackedDev, xq: *const i8, xd: *const f32, xtot: *const f32, xs: i32, b_off: i32,
+		y: *mut f32, n: i32,
+	) {
+		// SAFETY: `xq`/`xd`/`xtot` hold `xs` rows of `[w.cols]`, `y` holds `n` rows of `[w.rows]`,
+		// and the weight buffers live on `r.dev`; `n <= 16`.
+		unsafe {
+			match w.code {
+				PackedCode::Fq(id) => hip::fk_packed_code(
+					r.s,
+					id,
+					w.streams.ptr(),
+					w.s_row.ptr_f32(),
+					w.unit,
+					xq,
+					xd,
+					xtot,
+					xs,
+					b_off,
+					y,
+					w.rows as i64,
+					w.cols as i32,
+					n,
+					w.rows as i32,
+				),
+				PackedCode::LegacyT6 => hip::fk_packed(
+					r.s,
+					1,
+					w.streams.ptr(),
+					w.s_row.ptr_u16(),
+					w.unit,
+					xq,
+					xd,
+					xtot,
+					xs,
+					b_off,
+					y,
+					w.rows as i64,
+					w.cols as i32,
+					n,
+					w.rows as i32,
+				),
+			}
+		}
+	}
+
 	fn run_packed_ctx(r: &Df2Rank, w: &PackedDev, x: *const f32, y: *mut f32, b: usize) {
 		let xs = DF2_XS as i32;
 		// SAFETY: all context scratch buffers and weights live on `r.dev`.
@@ -506,7 +531,7 @@ impl DFlash2Drafter {
 			hip::fk_had_quant(
 				r.s,
 				x,
-				w.sign_in.ptr(),
+				w.sign_ptr(),
 				w.cols as i32,
 				w.rot_in as i32,
 				b as i32,
@@ -515,28 +540,25 @@ impl DFlash2Drafter {
 				r.ctx_q.xtot.ptr(),
 				xs,
 			);
-			let mut b_off = 0usize;
-			while b_off < b {
-				let n = (b - b_off).min(16);
-				hip::fk_packed(
-					r.s,
-					w.is_t6,
-					w.streams.ptr(),
-					w.s_row.ptr(),
-					w.unit,
+		}
+		let mut b_off = 0usize;
+		while b_off < b {
+			let n = (b - b_off).min(16);
+			// SAFETY: the chunk stays inside the `b`-row quantized scratch and the output bounds.
+			unsafe {
+				Self::packed_gemm(
+					r,
+					w,
 					r.ctx_q.xq.ptr(),
 					r.ctx_q.xd.ptr(),
 					r.ctx_q.xtot.ptr(),
 					xs,
 					b_off as i32,
 					y.add(b_off * w.rows),
-					w.rows as i64,
-					w.cols as i32,
 					n as i32,
-					w.rows as i32,
 				);
-				b_off += n;
 			}
+			b_off += n;
 		}
 	}
 
@@ -659,25 +681,146 @@ impl DFlash2Drafter {
 			let n = (rows - b_off).min(16);
 			// SAFETY: all buffers live on `r.dev` and the chunk stays inside the `rows`-row slice.
 			unsafe {
-				hip::fk_packed(
-					r.s,
-					w.is_t6,
-					w.streams.ptr(),
-					w.s_row.ptr(),
-					w.unit,
-					xq,
-					xd,
-					xtot,
-					xs,
-					b_off as i32,
-					y.add(b_off * w.rows),
-					w.rows as i64,
-					w.cols as i32,
-					n as i32,
-					w.rows as i32,
-				);
+				Self::packed_gemm(r, w, xq, xd, xtot, xs, b_off as i32, y.add(b_off * w.rows), n as i32);
 			}
 			b_off += n;
+		}
+	}
+
+	/// Fused q/k/v projection for one slot; v1 reads `t6` tiles and v2 per-matrix fq codes.
+	#[allow(clippy::too_many_arguments)]
+	fn qkv_packed(
+		r: &Df2Rank, q: &PackedDev, k: &PackedDev, v: &PackedDev, q_rows: i32, kv_rows: i32, xs: i32,
+		row_base: i32,
+	) {
+		// SAFETY: the quantized scratch pads, output buffers and weights all live on `r.dev`;
+		// one drafter folder is one container, so q, k and v agree on the decode kind.
+		unsafe {
+			match (q.code, k.code, v.code) {
+				(PackedCode::Fq(qc), PackedCode::Fq(kc), PackedCode::Fq(vc)) => {
+					hip::fk_df2_qkv_packed_v2(
+						r.s,
+						q.streams.ptr(),
+						q.s_row.ptr_f32(),
+						q.unit,
+						qc,
+						r.q_scratch[0].xq.ptr(),
+						r.q_scratch[0].xd.ptr(),
+						r.q_scratch[0].xtot.ptr(),
+						r.q_buf.ptr(),
+						q_rows,
+						k.streams.ptr(),
+						k.s_row.ptr_f32(),
+						k.unit,
+						kc,
+						r.q_scratch[1].xq.ptr(),
+						r.q_scratch[1].xd.ptr(),
+						r.q_scratch[1].xtot.ptr(),
+						r.bk_buf.ptr(),
+						kv_rows,
+						v.streams.ptr(),
+						v.s_row.ptr_f32(),
+						v.unit,
+						vc,
+						r.q_scratch[2].xq.ptr(),
+						r.q_scratch[2].xd.ptr(),
+						r.q_scratch[2].xtot.ptr(),
+						r.bv_buf.ptr(),
+						xs,
+						row_base,
+					);
+				}
+				(PackedCode::LegacyT6, PackedCode::LegacyT6, PackedCode::LegacyT6) => {
+					hip::fk_df2_qkv_packed(
+						r.s,
+						q.streams.ptr(),
+						q.s_row.ptr_u16(),
+						q.unit,
+						r.q_scratch[0].xq.ptr(),
+						r.q_scratch[0].xd.ptr(),
+						r.q_scratch[0].xtot.ptr(),
+						r.q_buf.ptr(),
+						q_rows,
+						k.streams.ptr(),
+						k.s_row.ptr_u16(),
+						k.unit,
+						r.q_scratch[1].xq.ptr(),
+						r.q_scratch[1].xd.ptr(),
+						r.q_scratch[1].xtot.ptr(),
+						r.bk_buf.ptr(),
+						kv_rows,
+						v.streams.ptr(),
+						v.s_row.ptr_u16(),
+						v.unit,
+						r.q_scratch[2].xq.ptr(),
+						r.q_scratch[2].xd.ptr(),
+						r.q_scratch[2].xtot.ptr(),
+						r.bv_buf.ptr(),
+						xs,
+						row_base,
+					);
+				}
+				_ => unreachable!("drafter linears come from one container"),
+			}
+		}
+	}
+
+	/// Fused gate/up projection for one slot.
+	#[allow(clippy::too_many_arguments)]
+	fn gu_packed(
+		r: &Df2Rank, gate: &PackedDev, up: &PackedDev, ff_local: i32, xs: i32, row_base: i32,
+	) {
+		// SAFETY: as `qkv_packed`.
+		unsafe {
+			match (gate.code, up.code) {
+				(PackedCode::Fq(gc), PackedCode::Fq(uc)) => {
+					hip::fk_df2_gu_packed_v2(
+						r.s,
+						gate.streams.ptr(),
+						gate.s_row.ptr_f32(),
+						gate.unit,
+						gc,
+						r.q_scratch[0].xq.ptr(),
+						r.q_scratch[0].xd.ptr(),
+						r.q_scratch[0].xtot.ptr(),
+						r.mg_buf.ptr(),
+						up.streams.ptr(),
+						up.s_row.ptr_f32(),
+						up.unit,
+						uc,
+						r.q_scratch[1].xq.ptr(),
+						r.q_scratch[1].xd.ptr(),
+						r.q_scratch[1].xtot.ptr(),
+						r.mu_buf.ptr(),
+						ff_local,
+						xs,
+						row_base,
+					);
+				}
+				(PackedCode::LegacyT6, PackedCode::LegacyT6) => {
+					hip::fk_df2_gu_packed(
+						r.s,
+						gate.streams.ptr(),
+						gate.s_row.ptr_u16(),
+						gate.unit,
+						r.q_scratch[0].xq.ptr(),
+						r.q_scratch[0].xd.ptr(),
+						r.q_scratch[0].xtot.ptr(),
+						r.mg_buf.ptr(),
+						up.streams.ptr(),
+						up.s_row.ptr_u16(),
+						up.unit,
+						r.q_scratch[1].xq.ptr(),
+						r.q_scratch[1].xd.ptr(),
+						r.q_scratch[1].xtot.ptr(),
+						r.mu_buf.ptr(),
+						ff_local,
+						xs,
+						row_base,
+					);
+				}
+				_ => unreachable!("drafter linears come from one container"),
+			}
 		}
 	}
 
@@ -728,15 +871,15 @@ impl DFlash2Drafter {
 					r.n_buf.ptr(),
 					r.cf.ptr(),
 					l.attn_conv_base.ptr(),
-					l.q_proj.sign_in.ptr(),
+					l.q_proj.sign_ptr(),
 					r.q_scratch[0].xq.ptr(),
 					r.q_scratch[0].xd.ptr(),
 					r.q_scratch[0].xtot.ptr(),
-					l.k_proj.sign_in.ptr(),
+					l.k_proj.sign_ptr(),
 					r.q_scratch[1].xq.ptr(),
 					r.q_scratch[1].xd.ptr(),
 					r.q_scratch[1].xtot.ptr(),
-					l.v_proj.sign_in.ptr(),
+					l.v_proj.sign_ptr(),
 					r.q_scratch[2].xq.ptr(),
 					r.q_scratch[2].xd.ptr(),
 					r.q_scratch[2].xtot.ptr(),
@@ -744,31 +887,13 @@ impl DFlash2Drafter {
 					n_rows,
 				);
 				for s in 0..n_slots {
-					hip::fk_df2_qkv_packed(
-						r.s,
-						l.q_proj.streams.ptr(),
-						l.q_proj.s_row.ptr(),
-						l.q_proj.unit,
-						r.q_scratch[0].xq.ptr(),
-						r.q_scratch[0].xd.ptr(),
-						r.q_scratch[0].xtot.ptr(),
-						r.q_buf.ptr(),
+					Self::qkv_packed(
+						r,
+						&l.q_proj,
+						&l.k_proj,
+						&l.v_proj,
 						q_rows,
-						l.k_proj.streams.ptr(),
-						l.k_proj.s_row.ptr(),
-						l.k_proj.unit,
-						r.q_scratch[1].xq.ptr(),
-						r.q_scratch[1].xd.ptr(),
-						r.q_scratch[1].xtot.ptr(),
-						r.bk_buf.ptr(),
 						kv_rows,
-						l.v_proj.streams.ptr(),
-						l.v_proj.s_row.ptr(),
-						l.v_proj.unit,
-						r.q_scratch[2].xq.ptr(),
-						r.q_scratch[2].xd.ptr(),
-						r.q_scratch[2].xtot.ptr(),
-						r.bv_buf.ptr(),
 						n_rows,
 						(s * DF2_BLOCK) as i32,
 					);
@@ -796,7 +921,7 @@ impl DFlash2Drafter {
 						r.vr[i].ptr() as *const u16,
 						r.bk_buf.ptr(),
 						r.bv_buf.ptr(),
-						l.o_proj.sign_in.ptr(),
+						l.o_proj.sign_ptr(),
 						r.q_scratch[0].xq.ptr(),
 						r.q_scratch[0].xd.ptr(),
 						r.q_scratch[0].xtot.ptr(),
@@ -864,11 +989,11 @@ impl DFlash2Drafter {
 					r.n_buf.ptr(),
 					r.cf.ptr(),
 					l.mlp_conv_base.ptr(),
-					l.gate_proj.sign_in.ptr(),
+					l.gate_proj.sign_ptr(),
 					r.q_scratch[0].xq.ptr(),
 					r.q_scratch[0].xd.ptr(),
 					r.q_scratch[0].xtot.ptr(),
-					l.up_proj.sign_in.ptr(),
+					l.up_proj.sign_ptr(),
 					r.q_scratch[1].xq.ptr(),
 					r.q_scratch[1].xd.ptr(),
 					r.q_scratch[1].xtot.ptr(),
@@ -880,32 +1005,13 @@ impl DFlash2Drafter {
 					n_rows,
 				);
 				for s in 0..n_slots {
-					hip::fk_df2_gu_packed(
-						r.s,
-						l.gate_proj.streams.ptr(),
-						l.gate_proj.s_row.ptr(),
-						l.gate_proj.unit,
-						r.q_scratch[0].xq.ptr(),
-						r.q_scratch[0].xd.ptr(),
-						r.q_scratch[0].xtot.ptr(),
-						r.mg_buf.ptr(),
-						l.up_proj.streams.ptr(),
-						l.up_proj.s_row.ptr(),
-						l.up_proj.unit,
-						r.q_scratch[1].xq.ptr(),
-						r.q_scratch[1].xd.ptr(),
-						r.q_scratch[1].xtot.ptr(),
-						r.mu_buf.ptr(),
-						ff_local,
-						n_rows,
-						(s * DF2_BLOCK) as i32,
-					);
+					Self::gu_packed(r, &l.gate_proj, &l.up_proj, ff_local, n_rows, (s * DF2_BLOCK) as i32);
 				}
 				hip::fk_df2_swiglu_quant_rows(
 					r.s,
 					r.mg_buf.ptr(),
 					r.mu_buf.ptr(),
-					l.down_proj.sign_in.ptr(),
+					l.down_proj.sign_ptr(),
 					r.q_scratch[0].xq.ptr(),
 					r.q_scratch[0].xd.ptr(),
 					r.q_scratch[0].xtot.ptr(),
