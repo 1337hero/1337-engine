@@ -13,8 +13,9 @@ use crate::sched::{Done, Error, Event};
 use crate::tokenizer::Tokenizer;
 
 use super::internal::{
-	GenRequest, Prompt, Thinking, anthropic_error_body, parse_sampling, parse_stop,
-	reject_unsupported, tools_allowed,
+	GenRequest, Prompt, Thinking, anthropic_error_body, convert_flat_tools, drain_parsed_events,
+	gen_id, parse_max_tokens, parse_sampling, parse_stop, reject_unsupported, tools_allowed,
+	unsupported_image, write_sse_headers,
 };
 use super::parser::{ResponseDelta, ResponseParser};
 use super::toolcall::{ToolCall, ToolSchemas, tool_calls_to_anthropic};
@@ -27,7 +28,8 @@ pub fn parse_request(
 	reject_unsupported(req)?;
 
 	let messages = convert_messages_to_openai(req)?;
-	let tools = if tools_allowed(req)? { convert_tools(req.get("tools")) } else { None };
+	let tools =
+		if tools_allowed(req)? { convert_flat_tools(req.get("tools"), "input_schema") } else { None };
 
 	let kwargs = template_kwargs(req, default_kwargs);
 
@@ -37,7 +39,7 @@ pub fn parse_request(
 	let sampling = parse_sampling(req, defaults)?;
 	let stop = parse_stop(req, "stop_sequences")?;
 
-	let max_tokens = req.get("max_tokens").and_then(Value::as_u64).map_or(4096, |v| v as usize);
+	let max_tokens = parse_max_tokens(req, &["max_tokens"], true, false)?;
 	let stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
 	Ok(GenRequest {
@@ -199,45 +201,12 @@ fn parse_content_blocks(blocks: &[Value]) -> Result<ContentBlocks, Error> {
 				};
 				tool_results.push((id, content));
 			}
-			Some("image") => {
-				return Err(Error::Unsupported {
-					param: "messages",
-					message: "image input is not supported; this model is text-only".into(),
-				});
-			}
+			Some("image") => return Err(unsupported_image("messages")),
 			_ => {}
 		}
 	}
 
 	Ok(ContentBlocks { text: text_parts.join("\n"), tool_calls, tool_results })
-}
-
-/// Anthropic tool definitions in the shape the chat template expects.
-fn convert_tools(tools: Option<&Value>) -> Option<Value> {
-	let arr = tools?.as_array()?;
-	let converted: Vec<Value> = arr
-		.iter()
-		.filter_map(|t| {
-			let name = t.get("name")?.as_str()?;
-			let description = t.get("description").and_then(Value::as_str).unwrap_or("");
-			let schema = t.get("input_schema").cloned().unwrap_or(json!({"type": "object"}));
-			Some(json!({
-							"type": "function",
-							"function": {
-											"name": name,
-											"description": description,
-											"parameters": schema
-							}
-			}))
-		})
-		.collect();
-	if converted.is_empty() { None } else { Some(Value::Array(converted)) }
-}
-
-fn gen_id() -> String {
-	let now =
-		std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-	format!("msg_{:x}", now)
 }
 
 fn usage(d: &Done) -> Value {
@@ -262,32 +231,11 @@ fn stop_reason(d: &Done, has_tool_calls: bool) -> &'static str {
 
 /// Handle non-streaming message.
 pub fn handle_sync(
-	events: impl IntoIterator<Item = Event>, model: &str, mut parser: ResponseParser,
+	events: impl IntoIterator<Item = Event>, model: &str, parser: ResponseParser,
 ) -> Result<Value, Error> {
-	let id = gen_id();
-
-	let mut total = ResponseDelta::default();
-	let mut done_info = None;
-
-	for ev in events {
-		match ev {
-			Event::Text(_) | Event::Special { .. } => {
-				if let Some(delta) = parser.push_event(&ev) {
-					total.extend(delta);
-				}
-			}
-			Event::Logprobs(_) => {}
-			Event::Done(d) => done_info = Some(d),
-			Event::Error(e) => return Err(e),
-		}
-	}
-
-	total.extend(parser.finish());
-	let ResponseDelta { reasoning, content, calls } = total;
-
-	let Some(d) = done_info else {
-		return Err(Error::Stopped);
-	};
+	let (id, _) = gen_id("msg_");
+	let (ResponseDelta { reasoning, content, calls }, _, d) =
+		drain_parsed_events(events, parser, None)?;
 
 	let mut blocks = Vec::new();
 
@@ -455,12 +403,9 @@ pub fn handle_stream(
 	mut conn: TcpStream, events: impl IntoIterator<Item = Event>, model: &str,
 	mut parser: ResponseParser,
 ) -> std::io::Result<()> {
-	let id = gen_id();
+	let (id, _) = gen_id("msg_");
 
-	write!(
-		conn,
-		"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
-	)?;
+	write_sse_headers(&mut conn)?;
 
 	send_sse(
 		&mut conn,
@@ -509,7 +454,8 @@ pub fn count_tokens(
 	req: &Value, template: &ChatTemplate, tok: &Tokenizer, default_kwargs: &Map<String, Value>,
 ) -> Result<Value, Error> {
 	let messages = convert_messages_to_openai(req)?;
-	let tools = if tools_allowed(req)? { convert_tools(req.get("tools")) } else { None };
+	let tools =
+		if tools_allowed(req)? { convert_flat_tools(req.get("tools"), "input_schema") } else { None };
 	let kwargs = template_kwargs(req, default_kwargs);
 
 	let tokens = template.encode(tok, &messages, tools.as_ref(), &kwargs)?;

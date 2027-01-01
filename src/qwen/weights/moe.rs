@@ -1,6 +1,7 @@
 //! MoE shard loading (routed + shared experts).
 
 use crate::fitq::codec::CodeName;
+use crate::fitq::codec::{bf16_bits_to_f32, f16_bits_to_f32, f32_to_f16_rne_bits};
 use crate::fitq::{Fitq, RecordKind};
 use crate::hip::{DevBuf, Stream};
 use crate::qwen::geom::{FfnKind, MoeShardMode, QwenGeom, ShardPlan};
@@ -14,50 +15,6 @@ use super::{
 	SharedExpertWeights, check_2d, expect_len, pack_plain8_tiled, read_exact_bf16, read_s_row,
 	read_signs_u32, read_span_u16, read_span_u32, shape2, slice, upload_bf16,
 };
-
-fn bf16_to_f32(b: u16) -> f32 {
-	f32::from_bits((b as u32) << 16)
-}
-
-fn f32_to_f16_bits(v: f32) -> u16 {
-	let bits = v.to_bits();
-	let sign = ((bits >> 16) & 0x8000) as u16;
-	let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
-	let frac = bits & 0x7fffff;
-	if exp <= 0 {
-		if exp < -10 {
-			return sign;
-		}
-		let mant = (frac | 0x800000) >> (1 - exp);
-		let round = (mant + 0x1000) >> 13;
-		return sign | (round as u16);
-	}
-	if exp >= 31 {
-		return sign | 0x7bff;
-	}
-	let round = frac + 0x1000;
-	if round >= 0x800000 {
-		if exp + 1 >= 31 {
-			return sign | 0x7bff;
-		}
-		return sign | (((exp + 1) as u16) << 10);
-	}
-	sign | ((exp as u16) << 10) | ((round >> 13) as u16)
-}
-
-fn f16_bits_to_f32(h: u16) -> f32 {
-	let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
-	let exp = (h >> 10) & 0x1f;
-	let frac = h & 0x3ff;
-	let v = if exp == 0 {
-		(frac as f32) / 1024.0 * 2f32.powi(-14)
-	} else if exp == 31 {
-		if frac == 0 { f32::INFINITY } else { f32::NAN }
-	} else {
-		(1.0 + (frac as f32) / 1024.0) * 2f32.powi(exp as i32 - 15)
-	};
-	sign * v
-}
 
 fn fwht_inplace(x: &mut [f32]) {
 	let n = x.len();
@@ -91,7 +48,7 @@ fn quantize_bf16_to_plain8(
 	for r in 0..rows {
 		let src = &bf16_rm[r * cols..(r + 1) * cols];
 		for c in 0..cols {
-			let mut v = bf16_to_f32(src[c]);
+			let mut v = bf16_bits_to_f32(src[c]);
 			if let Some(sb) = sign_in
 				&& ((sb[c >> 5] >> (c & 31)) & 1) != 0
 			{
@@ -106,7 +63,7 @@ fn quantize_bf16_to_plain8(
 		}
 		let amax = row_f.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
 		let scale_f = amax / 127.0;
-		let scale_h = f32_to_f16_bits(scale_f);
+		let scale_h = f32_to_f16_rne_bits(scale_f.min(65504.0));
 		s_row[r] = scale_h;
 		let s_eff = f16_bits_to_f32(scale_h);
 		let inv_s = if s_eff > 0.0 { 1.0 / s_eff } else { 0.0 };

@@ -35,6 +35,29 @@ pub struct EncodeSegment {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelFamily {
+	Qwen4,
+	Qwen35,
+}
+
+/// Extract `model_type` from `text_config.model_type` first, falling back to top-level
+/// `model_type`, and classify it into the supported model family.
+pub fn config_model_type(cfg: &Value) -> Result<(ModelFamily, String), String> {
+	let t = cfg.get("text_config").unwrap_or(cfg);
+	let model_type = t
+		.get("model_type")
+		.and_then(Value::as_str)
+		.or_else(|| cfg.get("model_type").and_then(Value::as_str))
+		.ok_or("config.json: missing model_type")?;
+	let family = match model_type {
+		"qwen4_moe" | "qwen4_moe_text" | "qwen4_exp" | "qwen4_exp_text" => ModelFamily::Qwen4,
+		"qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" => ModelFamily::Qwen35,
+		other => return Err(format!("unsupported model_type {other:?}")),
+	};
+	Ok((family, model_type.to_string()))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatProtocol {
 	Qwen4,
 	Qwen38,
@@ -57,10 +80,11 @@ impl ChatTemplate {
 			&fs::read_to_string(&config_path).map_err(|e| format!("read {}: {e}", config_path.display()))?,
 		)
 		.map_err(|e| format!("parse {}: {e}", config_path.display()))?;
-		let model_type = config.get("model_type").and_then(Value::as_str).unwrap_or("");
-		match model_type {
-			"qwen4_moe" | "qwen4_exp" => Ok(Self::qwen4()),
-			"qwen3_5" => {
+		let (family, model_type) =
+			config_model_type(&config).map_err(|e| format!("{e} in {}", config_path.display()))?;
+		match family {
+			ModelFamily::Qwen4 => Ok(Self::qwen4()),
+			ModelFamily::Qwen35 => {
 				let cfg_path = dir.join("tokenizer_config.json");
 				let cfg: Value = serde_json::from_str(
 					&fs::read_to_string(&cfg_path).map_err(|e| format!("read {}: {e}", cfg_path.display()))?,
@@ -69,13 +93,12 @@ impl ChatTemplate {
 				let template = cfg.get("chat_template").and_then(Value::as_str).unwrap_or("");
 				if !template.contains("Reasoning effort is set to xhigh") {
 					return Err(format!(
-						"{}: qwen3_5 model carries a chat template this engine does not implement",
+						"{}: {model_type} model carries a chat template this engine does not implement",
 						dir.display()
 					));
 				}
 				Ok(Self { protocol: ChatProtocol::Qwen38 })
 			}
-			other => Err(format!("unsupported model_type {other:?} in {}", config_path.display())),
 		}
 	}
 
@@ -987,42 +1010,9 @@ mod tests {
 		if !model_dir.join("tiktoken.model").exists() {
 			return;
 		}
-		use crate::tokenizer::TokenKind;
 		let tok = Tokenizer::from_qwen4_dir(&model_dir).expect("load qwen4 tiktoken");
 		assert_eq!(tok.vocab_size(), 248_320);
-		assert_eq!(tok.eos, 248_046);
-		assert_eq!(tok.bos, 248_044);
-		assert_eq!(
-			tok.token_kind(248_044),
-			TokenKind::SilentControl,
-			"<|endoftext|> must be silent control"
-		);
-		assert_eq!(
-			tok.token_kind(248_045),
-			TokenKind::SilentControl,
-			"<|im_start|> must be silent control"
-		);
-		assert_eq!(
-			tok.token_kind(248_046),
-			TokenKind::SilentControl,
-			"<|im_end|> must be silent control"
-		);
-		assert_eq!(
-			tok.token_kind(248_058),
-			TokenKind::Special,
-			"<tool_call> must pass through to parser"
-		);
-		assert_eq!(
-			tok.token_kind(248_059),
-			TokenKind::Special,
-			"</tool_call> must pass through to parser"
-		);
-		assert_eq!(tok.token_kind(248_068), TokenKind::Special, "<think> must pass through to parser");
-		assert_eq!(tok.token_kind(248_069), TokenKind::Special, "</think> must pass through to parser");
-		assert_eq!(tok.special_id("<tool_call>"), Some(248_058));
-		assert_eq!(tok.special_id("</tool_call>"), Some(248_059));
-		assert_eq!(tok.special_id("<think>"), Some(248_068));
-		assert_eq!(tok.special_id("</think>"), Some(248_069));
+		crate::testsupport::assert_qwen_special_tokens(&tok);
 
 		let tmpl = ChatTemplate::qwen4();
 
@@ -1157,61 +1147,7 @@ mod tests {
 	}
 
 	fn synthetic_qwen38_model_dir(tag: &str) -> std::path::PathBuf {
-		let dir = std::env::temp_dir().join(format!("leet-chat-test-{}-{tag}", std::process::id()));
-		let _ = std::fs::remove_dir_all(&dir);
-		std::fs::create_dir_all(&dir).unwrap();
-
-		let mut vocab = serde_json::Map::new();
-		for b in 0..=255u8 {
-			let u = u32::from(b);
-			let ch =
-				if (0x21..=0x7E).contains(&u) || (0xA1..=0xAC).contains(&u) || (0xAE..=0xFF).contains(&u) {
-					char::from_u32(u).unwrap()
-				} else if b <= 0x20 {
-					char::from_u32(0x100 + u).unwrap()
-				} else if b == 0xAD {
-					'\u{143}'
-				} else {
-					char::from_u32(0x121 + (u - 0x7F)).unwrap()
-				};
-			vocab.insert(ch.to_string(), Value::from(u64::from(b)));
-		}
-		let tok_json = json!({
-						"normalizer": {"type": "NFC"},
-						"added_tokens": [
-										{"id": 300, "content": "<|endoftext|>", "special": true},
-										{"id": 301, "content": "<|im_start|>", "special": true},
-										{"id": 302, "content": "<|im_end|>", "special": true},
-										{"id": 303, "content": "<tool_call>", "special": false},
-										{"id": 304, "content": "</tool_call>", "special": false},
-										{"id": 305, "content": "<tool_response>", "special": false},
-										{"id": 306, "content": "</tool_response>", "special": false},
-										{"id": 307, "content": "<think>", "special": false},
-										{"id": 308, "content": "</think>", "special": false},
-						],
-						"model": {
-										"type": "BPE",
-										"vocab": Value::Object(vocab),
-										"merges": []
-						}
-		});
-		std::fs::write(dir.join("tokenizer.json"), serde_json::to_string(&tok_json).unwrap()).unwrap();
-		std::fs::write(
-			dir.join("config.json"),
-			serde_json::to_string(&json!({"model_type": "qwen3_5"})).unwrap(),
-		)
-		.unwrap();
-		std::fs::write(
-			dir.join("tokenizer_config.json"),
-			serde_json::to_string(&json!({
-							"eos_token": "<|im_end|>",
-							"pad_token": "<|endoftext|>",
-							"chat_template": "Reasoning effort is set to xhigh."
-			}))
-			.unwrap(),
-		)
-		.unwrap();
-		dir
+		crate::testsupport::write_synthetic_qwen38_dir(&format!("chat-{tag}"))
 	}
 
 	#[test]

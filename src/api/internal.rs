@@ -1,10 +1,14 @@
 //! Internal request type that all API adapters translate to.
 
-use crate::sampler::{SampleParams, TokenLogprob};
-use crate::sched::Error;
-use crate::tokenizer::Tokenizer;
-use serde_json::{Map, Value};
+use std::io::Write;
+use std::net::TcpStream;
 
+use crate::sampler::{SampleParams, TokenLogprob};
+use crate::sched::{Done, Error, Event};
+use crate::tokenizer::Tokenizer;
+use serde_json::{Map, Value, json};
+
+use super::parser::{ResponseDelta, ResponseParser};
 use super::toolcall::ToolSchemas;
 
 pub fn parse_token_id(value: &Value, tok: &Tokenizer) -> Result<u32, String> {
@@ -65,24 +69,6 @@ pub struct GenRequest {
 	pub tools: ToolSchemas,
 	/// Report each generated token's log-probability with this many alternatives.
 	pub logprobs: Option<usize>,
-}
-
-impl Default for GenRequest {
-	fn default() -> Self {
-		Self {
-			prompt: Prompt::Text(String::new()),
-			max_tokens: usize::MAX,
-			sampling: SampleParams { temperature: 1.0, top_k: 40, top_p: 0.95, min_p: 0.0, seed: 0 },
-			stop: Vec::new(),
-			thinking: Thinking::Enabled,
-			stream: false,
-			stream_include_usage: false,
-			echo: false,
-			return_tokens: false,
-			tools: ToolSchemas::default(),
-			logprobs: None,
-		}
-	}
 }
 
 fn invalid(param: &'static str, message: String) -> Error {
@@ -217,12 +203,185 @@ pub fn tools_allowed(req: &Value) -> Result<bool, Error> {
 	}
 }
 
+pub fn unsupported_image(param: &'static str) -> Error {
+	unsupported(param, "image input is not supported; this model is text-only".into())
+}
+
+pub fn reject_multiple_n(req: &Value) -> Result<(), Error> {
+	if let Some(n) = req.get("n").and_then(Value::as_u64)
+		&& n > 1
+	{
+		return Err(unsupported(
+			"n",
+			"n > 1 is not supported; this model serves one completion per request".into(),
+		));
+	}
+	Ok(())
+}
+
+/// Parse a raw completion prompt: either a string, an array of strings, or an array of token IDs.
+pub fn parse_prompt(req: &Value, tok: &Tokenizer) -> Result<Prompt, Error> {
+	match req.get("prompt") {
+		Some(Value::String(s)) => Ok(Prompt::Text(s.clone())),
+		Some(Value::Array(arr)) => {
+			if arr.iter().all(Value::is_number) {
+				let ids = arr.iter().map(|value| parse_token_id(value, tok)).collect::<Result<Vec<_>, _>>()?;
+				Ok(Prompt::Ids(ids))
+			} else {
+				let text = arr
+					.iter()
+					.map(|value| {
+						value.as_str().ok_or_else(|| {
+							invalid("prompt", "prompt must contain only strings or only token IDs".into())
+						})
+					})
+					.collect::<Result<Vec<_>, _>>()?
+					.join("");
+				Ok(Prompt::Text(text))
+			}
+		}
+		_ => Err(invalid("prompt", "missing or invalid prompt".into())),
+	}
+}
+
+/// Parse a generation token limit from the first present non-null key in `keys`.
+/// Returns `usize::MAX` when omitted (or `-1` if `allow_neg_one`) unless `required` is set.
+pub fn parse_max_tokens(
+	req: &Value, keys: &[&'static str], required: bool, allow_neg_one: bool,
+) -> Result<usize, Error> {
+	for &key in keys {
+		match req.get(key) {
+			None | Some(Value::Null) => continue,
+			Some(v) if allow_neg_one && v.as_i64() == Some(-1) => return Ok(usize::MAX),
+			Some(v) => {
+				return v
+					.as_u64()
+					.and_then(|n| usize::try_from(n).ok())
+					.ok_or_else(|| invalid(key, format!("{key} must be a nonnegative integer, got {v}")));
+			}
+		}
+	}
+	if required {
+		let key = keys[0];
+		Err(invalid(key, format!("missing {key}")))
+	} else {
+		Ok(usize::MAX)
+	}
+}
+
 pub fn merge_kwargs(base: &Map<String, Value>, extra: Option<&Value>) -> Map<String, Value> {
 	let mut m = base.clone();
 	if let Some(Value::Object(e)) = extra {
 		m.extend(e.clone());
 	}
 	m
+}
+
+pub fn merge_kwargs_with_effort(
+	base: &Map<String, Value>, extra: Option<&Value>, effort: Option<&Value>,
+) -> Map<String, Value> {
+	let mut m = merge_kwargs(base, extra);
+	let explicit =
+		extra.and_then(Value::as_object).is_some_and(|o| o.contains_key("reasoning_effort"));
+	if !explicit && let Some(e) = effort.filter(|v| !v.is_null()) {
+		m.insert("reasoning_effort".into(), e.clone());
+	}
+	m
+}
+
+/// Flat function tool definitions (Anthropic `input_schema` or Responses `parameters`) in the
+/// OpenAI shape the chat template expects.
+pub fn convert_flat_tools(tools: Option<&Value>, schema_key: &str) -> Option<Value> {
+	let arr = tools?.as_array()?;
+	let converted: Vec<Value> = arr
+		.iter()
+		.filter_map(|t| {
+			let name = t.get("name")?.as_str()?;
+			let description = t.get("description").and_then(Value::as_str).unwrap_or("");
+			let parameters = t.get(schema_key).cloned().unwrap_or(json!({"type": "object"}));
+			Some(json!({
+				"type": "function",
+				"function": {
+					"name": name,
+					"description": description,
+					"parameters": parameters
+				}
+			}))
+		})
+		.collect();
+	if converted.is_empty() { None } else { Some(Value::Array(converted)) }
+}
+
+pub fn gen_id(prefix: &str) -> (String, u64) {
+	let now =
+		std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+	(format!("{prefix}{now:x}"), (now / 1_000_000_000) as u64)
+}
+
+pub fn openai_usage(d: &Done) -> Value {
+	json!({
+		"prompt_tokens": d.prompt_tokens,
+		"completion_tokens": d.completion_tokens,
+		"total_tokens": d.prompt_tokens + d.completion_tokens,
+		"prompt_tokens_details": {"cached_tokens": d.cached_tokens},
+	})
+}
+
+pub fn timings(d: &Done) -> Value {
+	let prompt_n = d.prompt_tokens.saturating_sub(d.cached_tokens);
+	json!({
+		"prompt_n": prompt_n,
+		"prompt_ms": d.prefill_s * 1e3,
+		"prompt_per_second": if d.prefill_s > 0.0 { prompt_n as f64 / d.prefill_s } else { 0.0 },
+		"predicted_n": d.completion_tokens,
+		"predicted_ms": d.decode_s * 1e3,
+		"predicted_per_second": if d.decode_s > 0.0 {
+			d.completion_tokens.saturating_sub(1) as f64 / d.decode_s
+		} else {
+			0.0
+		},
+		"draft_n": d.drafted,
+		"draft_n_accepted": d.accepted,
+	})
+}
+
+pub fn write_sse_headers(conn: &mut TcpStream) -> std::io::Result<()> {
+	write!(
+		conn,
+		"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+	)
+}
+
+/// Drain a job's events through `parser`, optionally formatting per-token logprobs.
+pub fn drain_parsed_events(
+	events: impl IntoIterator<Item = Event>, mut parser: ResponseParser, logprobs: Option<&Tokenizer>,
+) -> Result<(ResponseDelta, Vec<Value>, Done), Error> {
+	let mut total = ResponseDelta::default();
+	let mut scored = Vec::new();
+	let mut done_info = None;
+
+	for ev in events {
+		match ev {
+			Event::Text(_) | Event::Special { .. } => {
+				if let Some(delta) = parser.push_event(&ev) {
+					total.extend(delta);
+				}
+			}
+			Event::Logprobs(l) => {
+				if let Some(tok) = logprobs {
+					scored.extend(l.iter().map(|lp| logprob_json(lp, tok)));
+				}
+			}
+			Event::Done(d) => done_info = Some(d),
+			Event::Error(e) => return Err(e),
+		}
+	}
+
+	total.extend(parser.finish());
+	let Some(d) = done_info else {
+		return Err(Error::Stopped);
+	};
+	Ok((total, scored, d))
 }
 
 pub fn openai_error_body(err: &Error) -> Value {

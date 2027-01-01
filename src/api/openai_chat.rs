@@ -9,12 +9,14 @@ use serde_json::{Map, Value, json};
 
 use crate::chat::ChatTemplate;
 use crate::sampler::SampleParams;
-use crate::sched::{Done, Error, Event};
+use crate::sched::{Error, Event};
 use crate::tokenizer::Tokenizer;
 
 use super::internal::{
-	GenRequest, Prompt, Thinking, logprob_json, merge_kwargs, openai_error_body, parse_sampling,
-	parse_stop, parse_top_logprobs, reject_unsupported, tools_allowed,
+	GenRequest, Prompt, Thinking, drain_parsed_events, gen_id, logprob_json, merge_kwargs_with_effort,
+	openai_error_body, openai_usage, parse_max_tokens, parse_sampling, parse_stop, parse_top_logprobs,
+	reject_multiple_n, reject_unsupported, timings, tools_allowed, unsupported_image,
+	write_sse_headers,
 };
 use super::parser::{ResponseDelta, ResponseParser};
 use super::toolcall::{ToolSchemas, tool_calls_to_openai};
@@ -24,40 +26,36 @@ pub fn parse_request(
 	req: &Value, template: &ChatTemplate, tok: &Tokenizer, default_kwargs: &Map<String, Value>,
 	defaults: &SampleParams,
 ) -> Result<GenRequest, Error> {
-	if let Some(n) = req.get("n").and_then(Value::as_u64)
-		&& n > 1
-	{
-		return Err(Error::Unsupported {
-			param: "n",
-			message: "n > 1 is not supported; this model serves one completion per request".into(),
-		});
-	}
-
+	reject_multiple_n(req)?;
 	reject_unsupported(req)?;
 
 	let messages = req
 		.get("messages")
 		.ok_or_else(|| Error::Invalid { param: Some("messages"), message: "missing messages".into() })?;
+	if let Some(arr) = messages.as_array()
+		&& arr.iter().any(|msg| {
+			msg.get("content").and_then(Value::as_array).is_some_and(|parts| {
+				parts.iter().any(|p| p.get("type").and_then(Value::as_str) == Some("image_url"))
+			})
+		})
+	{
+		return Err(unsupported_image("messages"));
+	}
 
 	let tools = if tools_allowed(req)? { req.get("tools") } else { None };
 
-	let mut kwargs = merge_kwargs(default_kwargs, req.get("chat_template_kwargs"));
-	if !kwargs.contains_key("reasoning_effort")
-		&& let Some(effort) = req.get("reasoning_effort")
-	{
-		kwargs.insert("reasoning_effort".into(), effort.clone());
-	}
+	let kwargs = merge_kwargs_with_effort(
+		default_kwargs,
+		req.get("chat_template_kwargs"),
+		req.get("reasoning_effort"),
+	);
 
 	let prompt = Prompt::Ids(template.encode(tok, messages, tools, &kwargs)?);
 	let thinking = template.thinking_enabled(&kwargs);
 
 	let sampling = parse_sampling(req, defaults)?;
 	let stop = parse_stop(req, "stop")?;
-	let max_tokens = req
-		.get("max_completion_tokens")
-		.or(req.get("max_tokens"))
-		.and_then(Value::as_u64)
-		.map_or(usize::MAX, |v| v as usize);
+	let max_tokens = parse_max_tokens(req, &["max_completion_tokens", "max_tokens"], false, false)?;
 	let stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
 	let include_usage =
 		req.pointer("/stream_options/include_usage").and_then(Value::as_bool).unwrap_or(false);
@@ -94,73 +92,15 @@ pub fn parse_request(
 	})
 }
 
-/// Generate response ID and timestamp for chat completion.
-fn gen_ids() -> (String, u64) {
-	let now =
-		std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-	let id = format!("chatcmpl-{:x}", now);
-	let created = (now / 1_000_000_000) as u64;
-	(id, created)
-}
-
-/// Build usage object from Done.
-fn usage(d: &Done) -> Value {
-	json!({
-					"prompt_tokens": d.prompt_tokens,
-					"completion_tokens": d.completion_tokens,
-					"total_tokens": d.prompt_tokens + d.completion_tokens,
-					"prompt_tokens_details": {"cached_tokens": d.cached_tokens},
-	})
-}
-
-/// Build timings object from Done.
-fn timings(d: &Done) -> Value {
-	json!({
-					"prompt_n": d.prompt_tokens - d.cached_tokens,
-					"prompt_ms": d.prefill_s * 1e3,
-					"predicted_n": d.completion_tokens,
-					"predicted_ms": d.decode_s * 1e3,
-					"predicted_per_second": if d.decode_s > 0.0 { d.completion_tokens.saturating_sub(1) as f64 / d.decode_s } else { 0.0 },
-					"draft_n": d.drafted,
-					"draft_n_accepted": d.accepted,
-	})
-}
-
 /// Handle non-streaming chat completion. `logprobs` holds the tokenizer when the request asked
 /// for log-probabilities; they cover every generated token, reasoning and tool calls included.
 pub fn handle_sync(
-	events: impl IntoIterator<Item = Event>, model: &str, mut parser: ResponseParser,
+	events: impl IntoIterator<Item = Event>, model: &str, parser: ResponseParser,
 	logprobs: Option<&Tokenizer>,
 ) -> Result<Value, Error> {
-	let (id, created) = gen_ids();
-
-	let mut total = ResponseDelta::default();
-	let mut scored: Vec<Value> = Vec::new();
-	let mut done_info = None;
-
-	for ev in events {
-		match ev {
-			Event::Text(_) | Event::Special { .. } => {
-				if let Some(delta) = parser.push_event(&ev) {
-					total.extend(delta);
-				}
-			}
-			Event::Logprobs(l) => {
-				if let Some(tok) = logprobs {
-					scored.extend(l.iter().map(|lp| logprob_json(lp, tok)));
-				}
-			}
-			Event::Done(d) => done_info = Some(d),
-			Event::Error(e) => return Err(e),
-		}
-	}
-
-	total.extend(parser.finish());
-	let ResponseDelta { reasoning, content, calls } = total;
-
-	let Some(d) = done_info else {
-		return Err(Error::Stopped);
-	};
+	let (id, created) = gen_id("chatcmpl-");
+	let (ResponseDelta { reasoning, content, calls }, scored, d) =
+		drain_parsed_events(events, parser, logprobs)?;
 
 	let mut msg = json!({"role": "assistant"});
 
@@ -196,7 +136,7 @@ pub fn handle_sync(
 									},
 									"finish_reason": finish_reason
 					}],
-					"usage": usage(&d),
+					"usage": openai_usage(&d),
 					"timings": timings(&d),
 	}))
 }
@@ -207,12 +147,9 @@ pub fn handle_stream(
 	mut conn: TcpStream, events: impl IntoIterator<Item = Event>, model: &str,
 	mut parser: ResponseParser, include_usage: bool, logprobs: Option<&Tokenizer>,
 ) -> std::io::Result<()> {
-	let (id, created) = gen_ids();
+	let (id, created) = gen_id("chatcmpl-");
 
-	write!(
-		conn,
-		"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
-	)?;
+	write_sse_headers(&mut conn)?;
 
 	let chunk = |delta: Value, finish: Value, scored: &mut Vec<Value>| -> Value {
 		let mut choice = json!({"index": 0, "delta": delta, "finish_reason": finish});
@@ -317,7 +254,7 @@ pub fn handle_stream(
 										"created": created,
 										"model": model,
 										"choices": [],
-										"usage": usage(&d)
+										"usage": openai_usage(&d)
 						}),
 					)?;
 				}

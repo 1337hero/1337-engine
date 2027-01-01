@@ -394,10 +394,41 @@ pub struct Config {
 	pub chunk: usize,
 }
 
+/// Live per-slot status published by [`Driver`] for `/slots`.
+pub struct SlotStates {
+	processing: Vec<AtomicBool>,
+	ctx: usize,
+}
+
+impl SlotStates {
+	pub fn new(n_slots: usize, ctx: usize) -> Self {
+		Self { processing: (0..n_slots).map(|_| AtomicBool::new(false)).collect(), ctx }
+	}
+
+	pub fn len(&self) -> usize {
+		self.processing.len()
+	}
+
+	pub fn ctx(&self) -> usize {
+		self.ctx
+	}
+
+	pub fn is_processing(&self, slot: usize) -> bool {
+		self.processing.get(slot).is_some_and(|f| f.load(Ordering::Relaxed))
+	}
+
+	fn set_processing(&self, slot: usize, active: bool) {
+		if let Some(f) = self.processing.get(slot) {
+			f.store(active, Ordering::Relaxed);
+		}
+	}
+}
+
 pub struct Driver<E: ServeBackend> {
 	eng: E,
 	tok: Tokenizer,
 	slots: Vec<Slot>,
+	slot_states: Arc<SlotStates>,
 	/// Snapshots of finished slots, least recently used first to go.
 	snaps: Vec<Snapshot>,
 	snap_clock: u64,
@@ -409,16 +440,22 @@ pub struct Driver<E: ServeBackend> {
 impl<E: ServeBackend> Driver<E> {
 	pub fn new(eng: E, tok: Tokenizer, n_slots: usize, cfg: Config) -> Self {
 		let stop_ids = vec![tok.eos, tok.bos];
+		let slot_states = Arc::new(SlotStates::new(n_slots, cfg.ctx));
 		Self {
 			eng,
 			tok,
 			slots: (0..n_slots).map(|_| Slot::default()).collect(),
+			slot_states,
 			snaps: Vec::new(),
 			snap_clock: 0,
 			cfg,
 			stop_ids,
 			prefill_turn: false,
 		}
+	}
+
+	pub fn slot_states(&self) -> Arc<SlotStates> {
+		Arc::clone(&self.slot_states)
 	}
 
 	pub fn run(mut self, rx: Receiver<Queued>) {
@@ -453,8 +490,9 @@ impl<E: ServeBackend> Driver<E> {
 	/// The device failed mid-step: every active job gets the fault, and the driver stops.
 	/// Later requests find the job channel disconnected and get 503.
 	fn fail_stop(&mut self, err: Error) {
-		for slot in &mut self.slots {
+		for (i, slot) in self.slots.iter_mut().enumerate() {
 			if let Some(a) = slot.active.take() {
+				self.slot_states.set_processing(i, false);
 				let _ = a.job.tx.send(Event::Error(err.clone()));
 			}
 		}
@@ -613,6 +651,7 @@ impl<E: ServeBackend> Driver<E> {
 		let Queued { job, cancel, place } = queued;
 		drop(place);
 		let rng = Rng::new(job.sampling.seed);
+		self.slot_states.set_processing(i, true);
 		self.slots[i].active = Some(Active {
 			job,
 			cancel,
@@ -867,6 +906,7 @@ impl<E: ServeBackend> Driver<E> {
 		let Some(mut a) = self.slots[i].active.take() else {
 			return;
 		};
+		self.slot_states.set_processing(i, false);
 		if reason != "abort" {
 			flush_all_utf8(&mut a.pending, &mut a.text);
 			if !a.held_logprobs.is_empty() {

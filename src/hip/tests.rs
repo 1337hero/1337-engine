@@ -336,13 +336,9 @@ fn p2p_allreduce_timeout_sets_error_flag() {
 	unsafe { stream_destroy(s) };
 }
 
-fn f32_to_bf16(v: f32) -> u16 {
-	(v.to_bits() >> 16) as u16
-}
-
-fn bf16_to_f32(u: u16) -> f32 {
-	f32::from_bits((u as u32) << 16)
-}
+use crate::fitq::codec::{
+	bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits, f32_to_f16_rne_bits,
+};
 
 #[test]
 #[ignore = "requires ROCm GPU"]
@@ -359,7 +355,7 @@ fn unpinned_kernels_match_cpu_reference() {
 		let b = 2usize;
 		let eps = 1e-6f32;
 		let hx: Vec<f32> = (0..b * h).map(|i| test_pattern(0, 1, i)).collect();
-		let hw: Vec<u16> = (0..h).map(|i| f32_to_bf16(test_pattern(1, 2, i) * 0.5)).collect();
+		let hw: Vec<u16> = (0..h).map(|i| f32_to_bf16_bits(test_pattern(1, 2, i) * 0.5)).collect();
 		let dx = DevBuf::from_slice(&hx, s);
 		let dw = DevBuf::from_slice(&hw, s);
 		let dout = DevBuf::<f32>::new(b * h);
@@ -376,7 +372,7 @@ fn unpinned_kernels_match_cpu_reference() {
 				let ms = slice.iter().map(|v| v * v).sum::<f32>() / h as f32;
 				let rs = 1.0f32 / (ms + eps).sqrt();
 				for i in 0..h {
-					let exp = slice[i] * rs * (bias + bf16_to_f32(hw[i]));
+					let exp = slice[i] * rs * (bias + bf16_bits_to_f32(hw[i]));
 					assert!(
 						(got[row * h + i] - exp).abs() < 1e-4,
 						"rmsnorm zc={zc} row={row} i={i}: got {} exp {exp}",
@@ -461,8 +457,9 @@ fn unpinned_kernels_match_cpu_reference() {
 		let hf = 2560usize;
 		let hc_dim = 4 * hf;
 		let h_in: Vec<f32> = (0..hc_dim).map(|i| test_pattern(1, 5, i)).collect();
-		let h_nw: Vec<u16> = (0..hc_dim).map(|i| f32_to_bf16(0.1 * test_pattern(0, 2, i))).collect();
-		let h_wi: Vec<u16> = (0..4 * hc_dim).map(|i| f32_to_bf16(0.05 * test_pattern(2, 4, i))).collect();
+		let h_nw: Vec<u16> = (0..hc_dim).map(|i| f32_to_bf16_bits(0.1 * test_pattern(0, 2, i))).collect();
+		let h_wi: Vec<u16> =
+			(0..4 * hc_dim).map(|i| f32_to_bf16_bits(0.05 * test_pattern(2, 4, i))).collect();
 		let dh = DevBuf::from_slice(&h_in, s);
 		let dnw = DevBuf::from_slice(&h_nw, s);
 		let dwi = DevBuf::from_slice(&h_wi, s);
@@ -505,13 +502,13 @@ fn unpinned_kernels_match_cpu_reference() {
 			let ms = h_in[off..off + hf].iter().map(|v| v * v).sum::<f32>() / hf as f32;
 			let rs = 1.0 / (ms + eps).sqrt();
 			for i in 0..hf {
-				ref_normed[off + i] = h_in[off + i] * rs * (1.0 + bf16_to_f32(h_nw[off + i]));
+				ref_normed[off + i] = h_in[off + i] * rs * (1.0 + bf16_bits_to_f32(h_nw[off + i]));
 				assert!((got_normed[off + i] - ref_normed[off + i]).abs() < 1e-4);
 			}
 		}
 		for st in 0..4 {
 			let exp_inj: f32 =
-				(0..hc_dim).map(|g| ref_normed[g] * 0.25 * bf16_to_f32(h_wi[st * hc_dim + g])).sum();
+				(0..hc_dim).map(|g| ref_normed[g] * 0.25 * bf16_bits_to_f32(h_wi[st * hc_dim + g])).sum();
 			assert!((got_inj[st] - exp_inj).abs() < 2e-3);
 		}
 
@@ -524,9 +521,9 @@ fn unpinned_kernels_match_cpu_reference() {
 		let qkv_h: Vec<f32> = (0..conv_dim).map(|i| 0.1 * test_pattern(0, 9, i)).collect();
 		let z_h: Vec<f32> = (0..z_stride).map(|i| test_pattern(1, 9, i)).collect();
 		let ab_h: Vec<f32> = (0..ab_stride).map(|i| 0.2 * test_pattern(2, 9, i)).collect();
-		let alog_h = vec![f32_to_bf16(-1.0); hv];
-		let dtb_h = vec![f32_to_bf16(0.0); hv];
-		let gnw_h = vec![f32_to_bf16(1.0); 128];
+		let alog_h = vec![f32_to_bf16_bits(-1.0); hv];
+		let dtb_h = vec![f32_to_bf16_bits(0.0); hv];
+		let gnw_h = vec![f32_to_bf16_bits(1.0); 128];
 		let dqkv = DevBuf::from_slice(&qkv_h, s);
 		let dz = DevBuf::from_slice(&z_h, s);
 		let dab = DevBuf::from_slice(&ab_h, s);
@@ -959,32 +956,58 @@ fn gpu_plain8_tiled_f32_matches_m64_f32_exact() {
 	unsafe { stream_destroy(s) };
 }
 
-fn f16_to_f32(h: u16) -> f32 {
-	let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
-	let exp = (h >> 10) & 0x1f;
-	let frac = h & 0x3ff;
-	let v = if exp == 0 {
-		(frac as f32) / 1024.0 * 2f32.powi(-14)
-	} else if exp == 31 {
-		if frac == 0 { f32::INFINITY } else { f32::NAN }
-	} else {
-		(1.0 + (frac as f32) / 1024.0) * 2f32.powi(exp as i32 - 15)
-	};
-	sign * v
-}
-
-fn f32_to_f16(v: f32) -> u16 {
-	let bits = v.to_bits();
-	let sign = ((bits >> 16) & 0x8000) as u16;
-	let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
-	let frac = bits & 0x7fffff;
-	if exp <= 0 {
-		return sign;
+/// Run `b` sequential `B=1` steps through `fk_gdn_step` as the ground-truth reference for
+/// chunked / WY GDN tests.
+///
+/// # Safety
+/// All device buffers must be allocated on the current device and remain live until `sync(s)`.
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_gdn_sequential(
+	s: Stream, d_state: &DevBuf<u16>, d_qkv: &DevBuf<f32>, d_z: &DevBuf<f32>, d_a: &DevBuf<f32>,
+	d_b: &DevBuf<f32>, d_alog: &DevBuf<u16>, d_dtb: &DevBuf<u16>, d_nw: &DevBuf<u16>,
+	d_out: &DevBuf<f32>, hk: usize, hv: usize, b: usize, eps: f32, gate_is_silu: i32,
+) {
+	let conv_dim = (2 * hk + hv) * 128;
+	let z_stride = hv * 128;
+	let ab_stride = 2 * hv;
+	// SAFETY: caller guarantees device buffers are sized for `b` steps on the current device.
+	unsafe {
+		for t in 0..b {
+			fk_gdn_step(
+				s,
+				d_state.ptr(),
+				std::ptr::null_mut(),
+				std::ptr::null_mut(),
+				std::ptr::null_mut(),
+				d_qkv.ptr().add(t * conv_dim),
+				d_z.ptr().add(t * z_stride),
+				d_a.ptr().add(t * ab_stride),
+				d_b.ptr().add(t * ab_stride),
+				d_alog.ptr(),
+				d_dtb.ptr(),
+				d_nw.ptr(),
+				d_out.ptr().add(t * hv * 128),
+				hk as i32,
+				hv as i32,
+				z_stride as i32,
+				ab_stride as i32,
+				1,
+				eps,
+				1,
+				gate_is_silu,
+				std::ptr::null(),
+				std::ptr::null_mut(),
+				std::ptr::null_mut(),
+				std::ptr::null_mut(),
+				0,
+				std::ptr::null_mut(),
+				P2P_DEFAULT_SPIN,
+				std::ptr::null_mut(),
+				std::ptr::null(),
+				0,
+			);
+		}
 	}
-	if exp >= 31 {
-		return sign | 0x7c00;
-	}
-	sign | ((exp as u16) << 10) | ((frac >> 13) as u16)
 }
 
 #[test]
@@ -1013,7 +1036,7 @@ fn gpu_gdn_chunked_matches_sequential_exact() {
 			let dt_bias = vec![0x3f00u16; hv]; // 0.5 in bf16
 			let norm_w = vec![0x3f80u16; 128]; // 1.0 in bf16
 
-			let state0_h: Vec<u16> = state0.iter().map(|&v| f32_to_f16(v)).collect();
+			let state0_h: Vec<u16> = state0.iter().map(|&v| f32_to_f16_rne_bits(v)).collect();
 			let d_s_seq = DevBuf::from_slice(&state0_h, s);
 			let d_s_chk = DevBuf::from_slice(&state0_h, s);
 			let d_qkv = DevBuf::from_slice(&qkv, s);
@@ -1028,42 +1051,23 @@ fn gpu_gdn_chunked_matches_sequential_exact() {
 
 			// SAFETY: all device buffers live on device 0 until `sync(s)` below.
 			unsafe {
-				// Ground truth: B sequential B=1 steps through k_fitq_gdn_step.
-				for t in 0..b {
-					fk_gdn_step(
-						s,
-						d_s_seq.ptr(),
-						std::ptr::null_mut(),
-						std::ptr::null_mut(),
-						std::ptr::null_mut(),
-						d_qkv.ptr().add(t * conv_dim),
-						d_z.ptr().add(t * z_stride),
-						d_a.ptr().add(t * ab_stride),
-						d_b.ptr().add(t * ab_stride),
-						d_alog.ptr(),
-						d_dtb.ptr(),
-						d_nw.ptr(),
-						d_o_seq.ptr().add(t * hv * 128),
-						hk as i32,
-						hv as i32,
-						z_stride as i32,
-						ab_stride as i32,
-						1,
-						eps,
-						1,
-						gate_is_silu,
-						std::ptr::null(),
-						std::ptr::null_mut(),
-						std::ptr::null_mut(),
-						std::ptr::null_mut(),
-						0,
-						std::ptr::null_mut(),
-						P2P_DEFAULT_SPIN,
-						std::ptr::null_mut(),
-						std::ptr::null(),
-						0,
-					);
-				}
+				run_gdn_sequential(
+					s,
+					&d_s_seq,
+					&d_qkv,
+					&d_z,
+					&d_a,
+					&d_b,
+					&d_alog,
+					&d_dtb,
+					&d_nw,
+					&d_o_seq,
+					hk,
+					hv,
+					b,
+					eps,
+					gate_is_silu,
+				);
 				// Candidate: single chunked parallel call (B >= 16).
 				fk_gdn_step(
 					s,
@@ -1112,8 +1116,8 @@ fn gpu_gdn_chunked_matches_sequential_exact() {
 				d_s_chk.download(&mut s_chk_h, s);
 			}
 			sync(s);
-			let s_seq: Vec<f32> = s_seq_h.iter().map(|&h| f16_to_f32(h)).collect();
-			let s_chk: Vec<f32> = s_chk_h.iter().map(|&h| f16_to_f32(h)).collect();
+			let s_seq: Vec<f32> = s_seq_h.iter().map(|&h| f16_bits_to_f32(h)).collect();
+			let s_chk: Vec<f32> = s_chk_h.iter().map(|&h| f16_bits_to_f32(h)).collect();
 
 			let max_o = o_seq.iter().zip(&o_chk).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
 			let max_s = s_seq.iter().zip(&s_chk).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
@@ -1299,7 +1303,7 @@ fn gpu_gdn_wy_wmma_matches_sequential() {
 			let dt_bias = vec![0x3f00u16; hv];
 			let norm_w = vec![0x3f80u16; 128];
 
-			let state0_h: Vec<u16> = state0.iter().map(|&v| f32_to_f16(v)).collect();
+			let state0_h: Vec<u16> = state0.iter().map(|&v| f32_to_f16_rne_bits(v)).collect();
 			let d_s_seq = DevBuf::from_slice(&state0_h, s);
 			let d_s_wy = DevBuf::from_slice(&state0_h, s);
 			let d_qkv = DevBuf::from_slice(&qkv, s);
@@ -1318,42 +1322,25 @@ fn gpu_gdn_wy_wmma_matches_sequential() {
 			let d_wy_qk = DevBuf::<u16>::new(n_chunks * hv * 64 * 64);
 			let d_wy_ge = DevBuf::<f32>::new(n_chunks * hv);
 
+			// SAFETY: all device buffers live on device 0 until `sync(s)` below.
 			unsafe {
-				for t in 0..b {
-					fk_gdn_step(
-						s,
-						d_s_seq.ptr(),
-						std::ptr::null_mut(),
-						std::ptr::null_mut(),
-						std::ptr::null_mut(),
-						d_qkv.ptr().add(t * conv_dim),
-						d_z.ptr().add(t * z_stride),
-						d_a.ptr().add(t * ab_stride),
-						d_b.ptr().add(t * ab_stride),
-						d_alog.ptr(),
-						d_dtb.ptr(),
-						d_nw.ptr(),
-						d_o_seq.ptr().add(t * hv * 128),
-						hk as i32,
-						hv as i32,
-						z_stride as i32,
-						ab_stride as i32,
-						1,
-						eps,
-						1,
-						gate_is_silu,
-						std::ptr::null(),
-						std::ptr::null_mut(),
-						std::ptr::null_mut(),
-						std::ptr::null_mut(),
-						0,
-						std::ptr::null_mut(),
-						P2P_DEFAULT_SPIN,
-						std::ptr::null_mut(),
-						std::ptr::null(),
-						0,
-					);
-				}
+				run_gdn_sequential(
+					s,
+					&d_s_seq,
+					&d_qkv,
+					&d_z,
+					&d_a,
+					&d_b,
+					&d_alog,
+					&d_dtb,
+					&d_nw,
+					&d_o_seq,
+					hk,
+					hv,
+					b,
+					eps,
+					gate_is_silu,
+				);
 				fk_gdn_wy_prefill(
 					s,
 					d_s_wy.ptr(),
@@ -1392,8 +1379,8 @@ fn gpu_gdn_wy_wmma_matches_sequential() {
 				d_s_wy.download(&mut s_wy_h, s);
 			}
 			sync(s);
-			let s_seq: Vec<f32> = s_seq_h.iter().map(|&h| f16_to_f32(h)).collect();
-			let s_wy: Vec<f32> = s_wy_h.iter().map(|&h| f16_to_f32(h)).collect();
+			let s_seq: Vec<f32> = s_seq_h.iter().map(|&h| f16_bits_to_f32(h)).collect();
+			let s_wy: Vec<f32> = s_wy_h.iter().map(|&h| f16_bits_to_f32(h)).collect();
 
 			let cos = |a: &[f32], b: &[f32]| -> f64 {
 				let mut dot = 0.0f64;
@@ -1437,24 +1424,11 @@ fn gpu_qsa_attn_matches_scalar() {
 			(0..b * hq * 256).map(|i| (((i.wrapping_mul(19) % 200) as f32) - 100.0) * 0.015).collect();
 		let qg_in: Vec<f32> =
 			(0..b * hq * 512).map(|i| (((i.wrapping_mul(29) % 200) as f32) - 100.0) * 0.01).collect();
-		let f32_to_f16 = |v: f32| -> u16 {
-			let bits = v.to_bits();
-			let sign = ((bits >> 16) & 0x8000) as u16;
-			let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
-			let mant = (bits >> 13) & 0x03ff;
-			if exp <= 0 {
-				sign
-			} else if exp >= 31 {
-				sign | 0x7c00
-			} else {
-				sign | ((exp as u16) << 10) | (mant as u16)
-			}
-		};
 		let kc: Vec<u16> = (0..kv_len * hkv * 256)
-			.map(|i| f32_to_f16((((i.wrapping_mul(37) % 200) as f32) - 100.0) * 0.015))
+			.map(|i| f32_to_f16_rne_bits((((i.wrapping_mul(37) % 200) as f32) - 100.0) * 0.015))
 			.collect();
 		let vc: Vec<u16> = (0..kv_len * hkv * 256)
-			.map(|i| f32_to_f16((((i.wrapping_mul(43) % 200) as f32) - 100.0) * 0.015))
+			.map(|i| f32_to_f16_rne_bits((((i.wrapping_mul(43) % 200) as f32) - 100.0) * 0.015))
 			.collect();
 
 		let d_q = DevBuf::from_slice(&q_in, s);

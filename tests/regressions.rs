@@ -791,61 +791,7 @@ fn completion_and_native_logprobs_serialize() {
 }
 
 fn write_synthetic_qwen38_dir(tag: &str) -> std::path::PathBuf {
-	let dir = std::env::temp_dir().join(format!("leet-reg-qwen38-{}-{tag}", std::process::id()));
-	let _ = std::fs::remove_dir_all(&dir);
-	std::fs::create_dir_all(&dir).unwrap();
-
-	let mut vocab = serde_json::Map::new();
-	for b in 0..=255u8 {
-		let u = u32::from(b);
-		let ch = if (0x21..=0x7E).contains(&u) || (0xA1..=0xAC).contains(&u) || (0xAE..=0xFF).contains(&u)
-		{
-			char::from_u32(u).unwrap()
-		} else if b <= 0x20 {
-			char::from_u32(0x100 + u).unwrap()
-		} else if b == 0xAD {
-			'\u{143}'
-		} else {
-			char::from_u32(0x121 + (u - 0x7F)).unwrap()
-		};
-		vocab.insert(ch.to_string(), serde_json::Value::from(u64::from(b)));
-	}
-	let tok_json = serde_json::json!({
-					"normalizer": {"type": "NFC"},
-					"added_tokens": [
-									{"id": 300, "content": "<|endoftext|>", "special": true},
-									{"id": 301, "content": "<|im_start|>", "special": true},
-									{"id": 302, "content": "<|im_end|>", "special": true},
-									{"id": 303, "content": "<tool_call>", "special": false},
-									{"id": 304, "content": "</tool_call>", "special": false},
-									{"id": 305, "content": "<tool_response>", "special": false},
-									{"id": 306, "content": "</tool_response>", "special": false},
-									{"id": 307, "content": "<think>", "special": false},
-									{"id": 308, "content": "</think>", "special": false},
-					],
-					"model": {
-									"type": "BPE",
-									"vocab": serde_json::Value::Object(vocab),
-									"merges": []
-					}
-	});
-	std::fs::write(dir.join("tokenizer.json"), serde_json::to_string(&tok_json).unwrap()).unwrap();
-	std::fs::write(
-		dir.join("config.json"),
-		serde_json::to_string(&serde_json::json!({"model_type": "qwen3_5"})).unwrap(),
-	)
-	.unwrap();
-	std::fs::write(
-		dir.join("tokenizer_config.json"),
-		serde_json::to_string(&serde_json::json!({
-						"eos_token": "<|im_end|>",
-						"pad_token": "<|endoftext|>",
-						"chat_template": "Reasoning effort is set to xhigh."
-		}))
-		.unwrap(),
-	)
-	.unwrap();
-	dir
+	testsupport::write_synthetic_qwen38_dir(&format!("reg-{tag}"))
 }
 
 #[test]
@@ -2228,6 +2174,10 @@ impl TestServer {
 		let dir = write_synthetic_qwen38_dir(tag);
 		let tokenizer = || tokenizer::Tokenizer::from_model_dir(&dir).unwrap();
 		let (jobs, rx) = sched::job_queue(queue);
+		let eng = PacedEngine { fed: Default::default(), steps: Default::default() };
+		let (fed, steps) = (eng.fed.clone(), eng.steps.clone());
+		let config = sched::Config { draft_n: 0, ctx: 100_000, chunk: 16 };
+		let driver = sched::Driver::new(eng, tokenizer(), 1, config);
 		let shared = server::Shared {
 			model: "test".into(),
 			tok: tokenizer(),
@@ -2235,13 +2185,8 @@ impl TestServer {
 			default_kwargs: Default::default(),
 			defaults: defaults(),
 			jobs,
-			n_slots: 1,
-			ctx_size: 100_000,
+			slot_states: driver.slot_states(),
 		};
-		let eng = PacedEngine { fed: Default::default(), steps: Default::default() };
-		let (fed, steps) = (eng.fed.clone(), eng.steps.clone());
-		let config = sched::Config { draft_n: 0, ctx: 100_000, chunk: 16 };
-		let driver = sched::Driver::new(eng, tokenizer(), 1, config);
 		let _ = std::fs::remove_dir_all(&dir);
 		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
 		let addr = listener.local_addr().unwrap();
@@ -2401,7 +2346,8 @@ fn options_the_engine_cannot_honour_are_refused() {
 		api::openai_responses::parse_request(&req, &template, &tok, &Default::default(), &defaults())
 	};
 	let anthropic = |extra: &Value| {
-		let req = with(messages.clone(), extra);
+		let mut req = with(messages.clone(), extra);
+		req["max_tokens"] = json!(16);
 		api::anthropic::parse_request(&req, &template, &tok, &Default::default(), &defaults())
 	};
 	let native = |extra: &Value| {
@@ -2742,4 +2688,183 @@ fn driver_to_response_parser_end_to_end_preserves_special_boundaries() {
 	)
 	.unwrap();
 	assert_eq!(args, json!({"content": pasted}));
+}
+
+#[test]
+fn unified_model_type_whitelist_accepts_text_and_moe_variants() {
+	let dir = write_synthetic_qwen38_dir("model-types");
+	for (cfg, want_proto) in [
+		(serde_json::json!({"model_type": "qwen3_5_moe"}), chat::ChatProtocol::Qwen38),
+		(
+			serde_json::json!({"text_config": {"model_type": "qwen3_5_moe_text"}}),
+			chat::ChatProtocol::Qwen38,
+		),
+		(serde_json::json!({"text_config": {"model_type": "qwen4_moe_text"}}), chat::ChatProtocol::Qwen4),
+		(serde_json::json!({"text_config": {"model_type": "qwen4_exp_text"}}), chat::ChatProtocol::Qwen4),
+	] {
+		std::fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+		assert_eq!(chat::ChatTemplate::from_model_dir(&dir).unwrap().protocol(), want_proto, "{cfg}");
+		assert!(tokenizer::Tokenizer::from_model_dir(&dir).is_ok(), "{cfg}");
+	}
+	std::fs::write(dir.join("config.json"), r#"{"model_type": "llama"}"#).unwrap();
+	assert!(chat::ChatTemplate::from_model_dir(&dir).is_err());
+	assert!(tokenizer::Tokenizer::from_model_dir(&dir).is_err());
+	let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn adapters_agree_on_max_tokens_prompt_arrays_images_effort_and_usage() {
+	use serde_json::json;
+	let tok = byte_tok();
+	let template = chat::ChatTemplate::qwen4();
+
+	// max_tokens: optional endpoints default to usize::MAX; Anthropic requires max_tokens.
+	assert_eq!(
+		api::openai_chat::parse_request(
+			&json!({"messages": [{"role": "user", "content": "hi"}]}),
+			&template,
+			&tok,
+			&Default::default(),
+			&defaults(),
+		)
+		.unwrap()
+		.max_tokens,
+		usize::MAX
+	);
+	assert_eq!(
+		api::openai_completions::parse_request(&json!({"prompt": "hi"}), &tok, &defaults())
+			.unwrap()
+			.max_tokens,
+		usize::MAX
+	);
+	assert_eq!(
+		api::openai_responses::parse_request(
+			&json!({"input": "hi"}),
+			&template,
+			&tok,
+			&Default::default(),
+			&defaults(),
+		)
+		.unwrap()
+		.max_tokens,
+		usize::MAX
+	);
+	assert_eq!(
+		api::llama_native::parse_completion_request(&json!({"prompt": "hi"}), &tok, &defaults())
+			.unwrap()
+			.max_tokens,
+		usize::MAX
+	);
+	assert!(
+		api::anthropic::parse_request(
+			&json!({"messages": [{"role": "user", "content": "hi"}]}),
+			&template,
+			&tok,
+			&Default::default(),
+			&defaults(),
+		)
+		.is_err(),
+		"Anthropic Messages API requires max_tokens"
+	);
+
+	// Prompt token arrays: both raw completion adapters reject mixed string/number arrays.
+	let mixed = json!({"prompt": ["A", 65]});
+	assert!(api::openai_completions::parse_request(&mixed, &tok, &defaults()).is_err());
+	assert!(api::llama_native::parse_completion_request(&mixed, &tok, &defaults()).is_err());
+
+	// Image rejection lives inside adapters (not duplicated in server.rs).
+	assert_eq!(
+		api::openai_chat::parse_request(
+			&json!({"messages": [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]}),
+			&template,
+			&tok,
+			&Default::default(),
+			&defaults(),
+		)
+		.unwrap_err()
+		.status(),
+		400
+	);
+	assert_eq!(
+		api::openai_responses::parse_request(
+			&json!({"input": [{"type": "message", "role": "user", "content": [{"type": "input_image"}]}]}),
+			&template,
+			&tok,
+			&Default::default(),
+			&defaults(),
+		)
+		.unwrap_err()
+		.status(),
+		400
+	);
+	assert_eq!(
+		api::anthropic::parse_request(
+			&json!({"max_tokens": 16, "messages": [{"role": "user", "content": [{"type": "image"}]}]}),
+			&template,
+			&tok,
+			&Default::default(),
+			&defaults(),
+		)
+		.unwrap_err()
+		.status(),
+		400
+	);
+
+	// Responses honors reasoning.effort just like Chat honors reasoning_effort.
+	let resp_off = api::openai_responses::parse_request(
+		&json!({"input": "hi", "reasoning": {"effort": "off"}}),
+		&template,
+		&tok,
+		&Default::default(),
+		&defaults(),
+	)
+	.unwrap();
+	let chat_off = api::openai_chat::parse_request(
+		&json!({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "off"}),
+		&template,
+		&tok,
+		&Default::default(),
+		&defaults(),
+	)
+	.unwrap();
+	assert_eq!(resp_off.prompt, chat_off.prompt);
+
+	// Completions usage includes prompt_tokens_details like Chat.
+	let mut d = done();
+	d.prompt_tokens = 20;
+	d.cached_tokens = 7;
+	let cmpl = api::openai_completions::handle_sync(
+		[sched::Event::Text("ok".into()), sched::Event::Done(d)],
+		"test",
+		"",
+		None,
+	)
+	.unwrap();
+	assert_eq!(cmpl["usage"]["prompt_tokens_details"]["cached_tokens"], 7);
+}
+
+#[test]
+fn slots_endpoint_reports_live_processing_state() {
+	use serde_json::json;
+	let srv = TestServer::start("slots", 4);
+	let get_slots = || -> serde_json::Value {
+		let wire = response(srv.send("GET /slots HTTP/1.1\r\n\r\n"));
+		let body = wire.split_once("\r\n\r\n").expect("http body").1;
+		serde_json::from_str(body).unwrap()
+	};
+
+	let idle = get_slots();
+	assert_eq!(idle[0]["is_processing"], false);
+	assert_eq!(idle[0]["n_ctx"], 100_000);
+
+	let active =
+		srv.post("/v1/chat/completions", &json!({"messages": [{"role": "user", "content": "x"}]}));
+	srv.wait_past(10);
+	let busy = get_slots();
+	assert_eq!(busy[0]["is_processing"], true);
+
+	drop(active);
+	srv.wait_idle();
+	let after = get_slots();
+	assert_eq!(after[0]["is_processing"], false);
 }

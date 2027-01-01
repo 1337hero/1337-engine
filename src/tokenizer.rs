@@ -344,11 +344,31 @@ impl Tokenizer {
 
 	/// Load whichever tokenizer the model directory carries: Qwen4's `tiktoken.model`,
 	/// or a HuggingFace `tokenizer.json` (GPT-2 byte-level BPE + added tokens).
+	/// When `config.json` is present, its `model_type` selects the preferred format.
 	pub fn from_model_dir(dir: &Path) -> Result<Self, String> {
-		if dir.join("tiktoken.model").exists() {
+		let has_tiktoken = dir.join("tiktoken.model").exists();
+		let has_hf = dir.join("tokenizer.json").exists();
+		let config_path = dir.join("config.json");
+		if config_path.exists() {
+			let cfg: Value = serde_json::from_str(
+				&fs::read_to_string(&config_path)
+					.map_err(|e| format!("read {}: {e}", config_path.display()))?,
+			)
+			.map_err(|e| format!("parse {}: {e}", config_path.display()))?;
+			let (family, _) = crate::chat::config_model_type(&cfg)
+				.map_err(|e| format!("{e} in {}", config_path.display()))?;
+			return match family {
+				crate::chat::ModelFamily::Qwen4 if has_tiktoken => Self::from_qwen4_dir(dir),
+				crate::chat::ModelFamily::Qwen35 if has_hf => Self::from_tokenizer_json_dir(dir),
+				_ if has_tiktoken => Self::from_qwen4_dir(dir),
+				_ if has_hf => Self::from_tokenizer_json_dir(dir),
+				_ => Err(format!("{} has neither tiktoken.model nor tokenizer.json", dir.display())),
+			};
+		}
+		if has_tiktoken {
 			return Self::from_qwen4_dir(dir);
 		}
-		if dir.join("tokenizer.json").exists() {
+		if has_hf {
 			return Self::from_tokenizer_json_dir(dir);
 		}
 		Err(format!("{} has neither tiktoken.model nor tokenizer.json", dir.display()))
@@ -997,41 +1017,9 @@ mod tests {
 		assert!(dir.join("tokenizer.json").exists(), "missing local Signal-3.8-27B tokenizer.json");
 		let tok = Tokenizer::from_model_dir(&dir).expect("load qwen3.8 tokenizer");
 		assert_eq!(tok.vocab_size(), 248_077);
-		assert_eq!(tok.eos, 248_046);
-		assert_eq!(tok.bos, 248_044);
 		assert_eq!(tok.eos_id(), 248_046);
 		assert_eq!(tok.im_end_id(), Some(248_046));
-		assert_eq!(
-			tok.token_kind(248_044),
-			TokenKind::SilentControl,
-			"<|endoftext|> must be silent control"
-		);
-		assert_eq!(
-			tok.token_kind(248_045),
-			TokenKind::SilentControl,
-			"<|im_start|> must be silent control"
-		);
-		assert_eq!(
-			tok.token_kind(248_046),
-			TokenKind::SilentControl,
-			"<|im_end|> must be silent control"
-		);
-		assert_eq!(
-			tok.token_kind(248_058),
-			TokenKind::Special,
-			"<tool_call> must pass through to parser"
-		);
-		assert_eq!(
-			tok.token_kind(248_059),
-			TokenKind::Special,
-			"</tool_call> must pass through to parser"
-		);
-		assert_eq!(tok.token_kind(248_068), TokenKind::Special, "<think> must pass through to parser");
-		assert_eq!(tok.token_kind(248_069), TokenKind::Special, "</think> must pass through to parser");
-		assert_eq!(tok.special_id("<tool_call>"), Some(248_058));
-		assert_eq!(tok.special_id("</tool_call>"), Some(248_059));
-		assert_eq!(tok.special_id("<think>"), Some(248_068));
-		assert_eq!(tok.special_id("</think>"), Some(248_069));
+		crate::testsupport::assert_qwen_special_tokens(&tok);
 
 		assert_eq!(tok.encode("___init___", false), vec![5785, 2251, 5785]);
 		assert_eq!(tok.encode("俱乐部", false), vec![98112, 96404, 95938]);

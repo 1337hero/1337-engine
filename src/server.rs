@@ -14,7 +14,7 @@ use crate::api::internal::GenRequest;
 use crate::api::parser::ResponseParser;
 use crate::chat::ChatTemplate;
 use crate::sampler::SampleParams;
-use crate::sched::{CancelFlag, Error, Event, Job, JobSender};
+use crate::sched::{CancelFlag, Error, Event, Job, JobSender, SlotStates};
 use crate::tokenizer::Tokenizer;
 
 /// Room for a full context of text plus JSON escaping and tool schemas.
@@ -32,10 +32,8 @@ pub struct Shared {
 	pub default_kwargs: Map<String, Value>,
 	pub defaults: SampleParams,
 	pub jobs: JobSender,
-	/// Number of slots (for /props, /slots).
-	pub n_slots: usize,
-	/// Context size (for /props).
-	pub ctx_size: usize,
+	/// Live per-slot state and context size from the driver (for `/props`, `/slots`).
+	pub slot_states: Arc<SlotStates>,
 }
 
 pub fn serve(listener: TcpListener, shared: Arc<Shared>) {
@@ -264,10 +262,10 @@ fn handle(mut conn: TcpStream, sh: &Shared) -> std::io::Result<()> {
 		("GET", "/props") => respond_cors(
 			&mut conn,
 			200,
-			&api::llama_native::props(&sh.model, &sh.defaults, sh.n_slots, sh.ctx_size),
+			&api::llama_native::props(&sh.model, &sh.defaults, sh.slot_states.len(), sh.slot_states.ctx()),
 		),
 
-		("GET", "/slots") => respond_cors(&mut conn, 200, &api::llama_native::slots(sh.n_slots)),
+		("GET", "/slots") => respond_cors(&mut conn, 200, &api::llama_native::slots(&sh.slot_states)),
 
 		("POST", p) if p.starts_with("/v1/images") => respond_cors(
 			&mut conn,
@@ -318,16 +316,6 @@ fn handle_chat_completions(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std
 			return respond_error(&mut conn, format!("invalid JSON: {e}").into());
 		}
 	};
-
-	if has_image_content(&req, "messages") {
-		return respond_error(
-			&mut conn,
-			Error::Unsupported {
-				param: "messages",
-				message: "image input is not supported; this model is text-only".into(),
-			},
-		);
-	}
 
 	let gen_req = match api::openai_chat::parse_request(
 		&req,
@@ -402,16 +390,6 @@ fn handle_responses(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std::io::R
 		}
 	};
 
-	if has_image_in_responses_input(&req) {
-		return respond_error(
-			&mut conn,
-			Error::Unsupported {
-				param: "input",
-				message: "image input is not supported; this model is text-only".into(),
-			},
-		);
-	}
-
 	let gen_req = match api::openai_responses::parse_request(
 		&req,
 		&sh.template,
@@ -446,16 +424,6 @@ fn handle_anthropic_messages(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> s
 			return respond_anthropic_error(&mut conn, format!("invalid JSON: {e}").into());
 		}
 	};
-
-	if has_anthropic_image_content(&req) {
-		return respond_anthropic_error(
-			&mut conn,
-			Error::Unsupported {
-				param: "messages",
-				message: "image input is not supported; this model is text-only".into(),
-			},
-		);
-	}
 
 	let gen_req = match api::anthropic::parse_request(
 		&req,
@@ -539,52 +507,4 @@ fn handle_llama_completion(mut conn: TcpStream, sh: &Shared, body: &[u8]) -> std
 			Err(e) => respond_error(&mut conn, e),
 		}
 	}
-}
-
-fn has_image_content(req: &Value, key: &str) -> bool {
-	if let Some(Value::Array(msgs)) = req.get(key) {
-		for msg in msgs {
-			if let Some(Value::Array(content)) = msg.get("content") {
-				for part in content {
-					if part.get("type").and_then(Value::as_str) == Some("image_url") {
-						return true;
-					}
-				}
-			}
-		}
-	}
-	false
-}
-
-fn has_image_in_responses_input(req: &Value) -> bool {
-	if let Some(Value::Array(items)) = req.get("input") {
-		for item in items {
-			if item.get("type").and_then(Value::as_str) == Some("input_image") {
-				return true;
-			}
-			if let Some(Value::Array(content)) = item.get("content") {
-				for part in content {
-					if part.get("type").and_then(Value::as_str) == Some("input_image") {
-						return true;
-					}
-				}
-			}
-		}
-	}
-	false
-}
-
-fn has_anthropic_image_content(req: &Value) -> bool {
-	if let Some(Value::Array(msgs)) = req.get("messages") {
-		for msg in msgs {
-			if let Some(Value::Array(content)) = msg.get("content") {
-				for block in content {
-					if block.get("type").and_then(Value::as_str) == Some("image") {
-						return true;
-					}
-				}
-			}
-		}
-	}
-	false
 }

@@ -4,8 +4,9 @@
 //! `top_k=8`). Every timing replays a captured HIP graph over a weight ring
 //! larger than 3x the 64 MiB Infinity Cache so launches stream from GDDR6.
 
-use crate::fitq::codec::{self, CodeType};
+use crate::fitq::codec::{self, CodeType, bf16_bits_to_f32, f32_to_f16_rne_bits};
 use crate::hip;
+use crate::oracle::math::{sigmoid_f64, silu_f64};
 use std::process::ExitCode;
 
 const HIDDEN: usize = 2048;
@@ -225,33 +226,6 @@ fn fill_u8(len: usize, seed: u64) -> Vec<u8> {
 	out
 }
 
-fn f32_to_f16(v: f32) -> u16 {
-	let x = v.to_bits();
-	let sign = ((x >> 16) & 0x8000) as u16;
-	let exp = ((x >> 23) & 0xff) as i32 - 127 + 15;
-	let mant = x & 0x007f_ffff;
-	if exp <= 0 {
-		return sign;
-	}
-	if exp >= 31 {
-		return sign | 0x7c00;
-	}
-	let mut m = mant >> 13;
-	let rem = mant & 0x1fff;
-	if rem > 0x1000 || (rem == 0x1000 && (m & 1) == 1) {
-		m += 1;
-	}
-	let mut e = exp;
-	if m == 0x400 {
-		m = 0;
-		e += 1;
-	}
-	if e >= 31 {
-		return sign | 0x7c00;
-	}
-	sign | ((e as u16) << 10) | (m as u16)
-}
-
 fn make_activations(cols: usize, n_tokens: usize, seed: u64) -> (Vec<i8>, Vec<f32>, Vec<f32>) {
 	let nb = cols / 32;
 	let mut rng = Rng::new(seed);
@@ -308,10 +282,6 @@ fn fwht(v: &mut [f64]) {
 		}
 		m *= 2;
 	}
-}
-
-fn bf16_to_f32(bits: u16) -> f32 {
-	f32::from_bits((bits as u32) << 16)
 }
 
 fn sign_bit(signs: &[u32], i: usize) -> bool {
@@ -674,7 +644,7 @@ fn verify_plain8_sdot4(s: hip::Stream, batch: usize) -> Result<(f64, f64), Strin
 	let nb = k / 32;
 	let mut rng = Rng::new(0x50_38_53_44);
 	let u8_w = fill_u8(m * k, 0x5048_5344);
-	let srow_bits: Vec<u16> = (0..m).map(|_| f32_to_f16(0.001 + 0.01 * rng.unit())).collect();
+	let srow_bits: Vec<u16> = (0..m).map(|_| f32_to_f16_rne_bits(0.001 + 0.01 * rng.unit())).collect();
 	let srow_f32: Vec<f32> = srow_bits.iter().map(|&b| codec::f16_bits_to_f32(b)).collect();
 	let (xq, xd) = make_act_xs(k, batch, batch, 0x5D07);
 
@@ -732,7 +702,8 @@ fn verify_hc_up_combine(s: hip::Stream, batch: usize) -> Result<(f64, f64), Stri
 	let nb = rank / 32;
 	let mut rng = Rng::new(0x48_43_55_50);
 	let u8_w = fill_u8(hc_dim * rank, 0x4843_5550);
-	let srow_bits: Vec<u16> = (0..hc_dim).map(|_| f32_to_f16(0.001 + 0.01 * rng.unit())).collect();
+	let srow_bits: Vec<u16> =
+		(0..hc_dim).map(|_| f32_to_f16_rne_bits(0.001 + 0.01 * rng.unit())).collect();
 	let srow_f32: Vec<f32> = srow_bits.iter().map(|&b| codec::f16_bits_to_f32(b)).collect();
 	let signs: Vec<u32> = (0..hc_dim / 32).map(|_| rng.next() as u32).collect();
 	let (xq, xd) = make_act_xs(rank, batch, batch, 0x55_50);
@@ -881,13 +852,13 @@ fn verify_hc_norm_quant_inject(s: hip::Stream, batch: usize) -> Result<(f64, f64
 		}
 		let mut nv = vec![0f64; hc_dim];
 		for i in 0..hc_dim {
-			nv[i] = x[b * hc_dim + i] as f64 * rs[i / h] * (1.0 + bf16_to_f32(hc_norm_w[i]) as f64);
+			nv[i] = x[b * hc_dim + i] as f64 * rs[i / h] * (1.0 + bf16_bits_to_f32(hc_norm_w[i]) as f64);
 		}
 		let mut inj_ref = [0f64; 4];
 		for (t, ir) in inj_ref.iter_mut().enumerate() {
 			let mut acc = 0f64;
 			for i in 0..hc_dim {
-				acc += nv[i] * 0.25 * bf16_to_f32(w_inject[t * hc_dim + i]) as f64;
+				acc += nv[i] * 0.25 * bf16_bits_to_f32(w_inject[t * hc_dim + i]) as f64;
 			}
 			*ir = acc;
 		}
@@ -943,20 +914,12 @@ fn verify_bf16_gemm(s: hip::Stream, batch: usize) -> Result<(f64, f64), String> 
 		for r in 0..m {
 			let mut acc = 0f64;
 			for kk in 0..k {
-				acc += bf16_to_f32(w[r * k + kk]) as f64 * x[b * k + kk] as f64;
+				acc += bf16_bits_to_f32(w[r * k + kk]) as f64 * x[b * k + kk] as f64;
 			}
 			reference[b * m + r] = acc;
 		}
 	}
 	Ok(snr_db(&y, &reference))
-}
-
-fn sigmoid(x: f64) -> f64 {
-	1.0 / (1.0 + (-x).exp())
-}
-
-fn silu(x: f64) -> f64 {
-	x / (1.0 + (-x).exp())
 }
 
 fn verify_shared_gate_up(s: hip::Stream, batch: usize) -> Result<(f64, f64), String> {
@@ -1007,19 +970,19 @@ fn verify_shared_gate_up(s: hip::Stream, batch: usize) -> Result<(f64, f64), Str
 	for b in 0..batch {
 		let mut g = 0f64;
 		for kk in 0..k {
-			g += bf16_to_f32(w_gsc[kk]) as f64 * x[b * k + kk] as f64;
+			g += bf16_bits_to_f32(w_gsc[kk]) as f64 * x[b * k + kk] as f64;
 		}
 		gpu.push(gsc[b]);
-		reference.push(sigmoid(g));
+		reference.push(sigmoid_f64(g));
 		for r in 0..sh {
 			let mut gate = 0f64;
 			let mut up = 0f64;
 			for kk in 0..k {
 				let xv = x[b * k + kk] as f64;
-				gate += bf16_to_f32(w_gate[r * k + kk]) as f64 * xv;
-				up += bf16_to_f32(w_up[r * k + kk]) as f64 * xv;
+				gate += bf16_bits_to_f32(w_gate[r * k + kk]) as f64 * xv;
+				up += bf16_bits_to_f32(w_up[r * k + kk]) as f64 * xv;
 			}
-			reference[b * sh + r] = silu(gate) * up;
+			reference[b * sh + r] = silu_f64(gate) * up;
 		}
 	}
 	Ok(snr_db(&gpu, &reference))
@@ -1063,7 +1026,7 @@ fn verify_shared_down_add(s: hip::Stream, batch: usize) -> Result<(f64, f64), St
 		for r in 0..m {
 			let mut acc = 0f64;
 			for kk in 0..k {
-				acc += bf16_to_f32(w[r * k + kk]) as f64 * act[b * k + kk] as f64;
+				acc += bf16_bits_to_f32(w[r * k + kk]) as f64 * act[b * k + kk] as f64;
 			}
 			reference[b * m + r] = own[b * m + r] as f64 + gsc[b] as f64 * acc;
 		}
@@ -1081,7 +1044,7 @@ fn verify_plain8(s: hip::Stream, n: usize, fault: Fault) -> Result<(f64, f64), S
 	let mut srow_bits = vec![0u16; rows];
 	let mut srow_f32 = vec![0f32; rows];
 	for r in 0..rows {
-		let bits = f32_to_f16(0.001 + 0.01 * rng.unit());
+		let bits = f32_to_f16_rne_bits(0.001 + 0.01 * rng.unit());
 		srow_bits[r] = bits;
 		srow_f32[r] = codec::f16_bits_to_f32(bits);
 	}
@@ -1212,7 +1175,7 @@ fn verify_moe_case(
 		let raw: Vec<u8> = streams[word_off[e] as usize..].iter().flat_map(|w| w.to_le_bytes()).collect();
 		decoded.push(codec::decode_packed_matrix_q(&raw, rows, cols, ct));
 		for r in 0..rows {
-			let bits = f32_to_f16(0.001 + 0.01 * rng.unit());
+			let bits = f32_to_f16_rne_bits(0.001 + 0.01 * rng.unit());
 			srow_bits[e * rows + r] = bits;
 			srow_f32[e * rows + r] = codec::f16_bits_to_f32(bits);
 		}
@@ -1390,7 +1353,7 @@ fn bench_plain8(s: hip::Stream, iters: usize, trials: usize) -> Result<(f64, f64
 	let mut rng = Rng::new(0x0005_1075);
 	let mut srow_bits = vec![0u16; rows];
 	for bits in &mut srow_bits {
-		*bits = f32_to_f16(0.001 + 0.01 * rng.unit());
+		*bits = f32_to_f16_rne_bits(0.001 + 0.01 * rng.unit());
 	}
 	let d_srow = hip::DevBuf::from_slice(&srow_bits, s);
 	let (xq, xd, _) = make_activations(cols, 16, 0xAC7);
@@ -1551,7 +1514,7 @@ fn moe_setup(
 
 	let mut srow_bits = vec![0u16; N_EXPERTS * rows];
 	for bits in &mut srow_bits {
-		*bits = f32_to_f16(0.001 + 0.01 * rng.unit());
+		*bits = f32_to_f16_rne_bits(0.001 + 0.01 * rng.unit());
 	}
 	let (xq, xd, xtot) = make_activations(cols, n_pairs, seed ^ 0xA110);
 	let n_groups_arr = [routing.n_groups as i32];
@@ -1702,7 +1665,8 @@ fn bench_hc_up_combine(
 	let hc_dim = HC_DIM;
 	let mut rng = Rng::new(0x48_43_55_50 ^ batch as u64);
 	let u8_w = fill_u8(hc_dim * rank, 0x4843_5550);
-	let srow_bits: Vec<u16> = (0..hc_dim).map(|_| f32_to_f16(0.001 + 0.01 * rng.unit())).collect();
+	let srow_bits: Vec<u16> =
+		(0..hc_dim).map(|_| f32_to_f16_rne_bits(0.001 + 0.01 * rng.unit())).collect();
 	let signs: Vec<u32> = (0..hc_dim / 32).map(|_| rng.next() as u32).collect();
 	let (xq, xd) = make_act_xs(rank, batch, batch, 0x55_50);
 	let normed: Vec<f32> = (0..batch * hc_dim).map(|_| rng.unit() - 0.5).collect();
@@ -1745,7 +1709,7 @@ fn bench_plain8_sdot4(
 	let k = HC_DIM;
 	let mut rng = Rng::new(0x53_44_4F_54 ^ batch as u64);
 	let u8_w = fill_u8(m * k, 0x5344_4F54);
-	let srow_bits: Vec<u16> = (0..m).map(|_| f32_to_f16(0.001 + 0.01 * rng.unit())).collect();
+	let srow_bits: Vec<u16> = (0..m).map(|_| f32_to_f16_rne_bits(0.001 + 0.01 * rng.unit())).collect();
 	let (xq, xd) = make_act_xs(k, batch, batch, 0x5D07);
 
 	let d_w = hip::DevBuf::from_slice(&u8_w, s);

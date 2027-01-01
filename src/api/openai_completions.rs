@@ -8,12 +8,13 @@ use std::net::TcpStream;
 use serde_json::{Value, json};
 
 use crate::sampler::SampleParams;
-use crate::sched::{Done, Error, Event};
+use crate::sched::{Error, Event};
 use crate::tokenizer::Tokenizer;
 
 use super::internal::{
-	GenRequest, Prompt, Thinking, finite_logprob, openai_error_body, parse_sampling, parse_stop,
-	parse_top_logprobs, reject_unsupported,
+	GenRequest, Thinking, finite_logprob, gen_id, openai_error_body, openai_usage, parse_max_tokens,
+	parse_prompt, parse_sampling, parse_stop, parse_top_logprobs, reject_multiple_n,
+	reject_unsupported, write_sse_headers,
 };
 use super::toolcall::ToolSchemas;
 use crate::sampler::TokenLogprob;
@@ -22,52 +23,13 @@ use crate::sampler::TokenLogprob;
 pub fn parse_request(
 	req: &Value, tok: &Tokenizer, defaults: &SampleParams,
 ) -> Result<GenRequest, Error> {
-	if let Some(n) = req.get("n").and_then(Value::as_u64)
-		&& n > 1
-	{
-		return Err(Error::Unsupported {
-			param: "n",
-			message: "n > 1 is not supported; this model serves one completion per request".into(),
-		});
-	}
-
+	reject_multiple_n(req)?;
 	reject_unsupported(req)?;
 
-	let prompt = match req.get("prompt") {
-		Some(Value::String(s)) => Prompt::Text(s.clone()),
-		Some(Value::Array(arr)) => {
-			let all_numbers = arr.iter().all(Value::is_number);
-			if all_numbers {
-				let ids = arr
-					.iter()
-					.map(|value| super::internal::parse_token_id(value, tok))
-					.collect::<Result<Vec<_>, _>>()?;
-				Prompt::Ids(ids)
-			} else {
-				let text = arr
-					.iter()
-					.map(|value| {
-						value.as_str().ok_or_else(|| Error::Invalid {
-							param: Some("prompt"),
-							message: "prompt must contain only strings or only token IDs".into(),
-						})
-					})
-					.collect::<Result<Vec<_>, _>>()?
-					.join("");
-				Prompt::Text(text)
-			}
-		}
-		_ => {
-			return Err(Error::Invalid {
-				param: Some("prompt"),
-				message: "missing or invalid prompt".into(),
-			});
-		}
-	};
-
+	let prompt = parse_prompt(req, tok)?;
 	let sampling = parse_sampling(req, defaults)?;
 	let stop = parse_stop(req, "stop")?;
-	let max_tokens = req.get("max_tokens").and_then(Value::as_u64).map_or(16, |v| v as usize); // Default 16 for completions
+	let max_tokens = parse_max_tokens(req, &["max_tokens"], false, false)?;
 	let stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
 	let echo = req.get("echo").and_then(Value::as_bool).unwrap_or(false);
 	let logprobs = parse_top_logprobs(req, "logprobs")?;
@@ -84,22 +46,6 @@ pub fn parse_request(
 		return_tokens: false,
 		tools: ToolSchemas::default(),
 		logprobs,
-	})
-}
-
-fn gen_ids() -> (String, u64) {
-	let now =
-		std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-	let id = format!("cmpl-{:x}", now);
-	let created = (now / 1_000_000_000) as u64;
-	(id, created)
-}
-
-fn usage(d: &Done) -> Value {
-	json!({
-					"prompt_tokens": d.prompt_tokens,
-					"completion_tokens": d.completion_tokens,
-					"total_tokens": d.prompt_tokens + d.completion_tokens
 	})
 }
 
@@ -142,7 +88,7 @@ pub fn handle_sync(
 	echo_prefix: &str, // The prompt text to echo if echo=true
 	logprobs: Option<&Tokenizer>,
 ) -> Result<Value, Error> {
-	let (id, created) = gen_ids();
+	let (id, created) = gen_id("cmpl-");
 	let mut text = String::new();
 
 	if !echo_prefix.is_empty() {
@@ -179,7 +125,7 @@ pub fn handle_sync(
 													LegacyLogprobs { tok, offset }.take(&scored)
 									})
 					}],
-					"usage": usage(&d)
+					"usage": openai_usage(&d)
 	}))
 }
 
@@ -189,12 +135,9 @@ pub fn handle_stream(
 	mut conn: TcpStream, events: impl IntoIterator<Item = Event>, model: &str, echo_prefix: &str,
 	logprobs: Option<&Tokenizer>,
 ) -> std::io::Result<()> {
-	let (id, created) = gen_ids();
+	let (id, created) = gen_id("cmpl-");
 
-	write!(
-		conn,
-		"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
-	)?;
+	write_sse_headers(&mut conn)?;
 
 	let mut legacy = logprobs.map(|tok| LegacyLogprobs { tok, offset: echo_prefix.chars().count() });
 	let mut scored: Vec<TokenLogprob> = Vec::new();

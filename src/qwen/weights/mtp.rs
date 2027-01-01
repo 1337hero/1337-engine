@@ -19,6 +19,12 @@ use super::{
 /// Tensor whose presence marks a checkpoint that carries the built-in MTP block.
 pub const MTP_PROBE: &str = "mtp.fc.weight";
 
+/// A FITQ 2.0 Qwen4-MoE MTP block projects embedding and hidden with two separate
+/// `fc_*` tensors into a full MoE layer (Hyper-Connections, QSA indexer, 256 routed
+/// experts). This build loads only the dense GQA block above, so that layout is
+/// recognised and left unloaded instead of failing the target checkpoint.
+const MTP_MOE_FC: [&str; 2] = ["mtp.fc_embedding.weight", "mtp.fc_hidden.weight"];
+
 const MTP_ROOT: &str = "mtp.";
 const MTP_LAYER: &str = "mtp.layers.0.";
 
@@ -224,6 +230,9 @@ fn expect_proj(fq: &Fitq, name: &str, want_rows: usize, want_cols: usize) -> Res
 /// `mtp.*` tensors are present, so checkpoints without an MTP block keep loading unchanged.
 pub fn validate(fq: &Fitq, geom: &QwenGeom) -> Result<Option<()>, String> {
 	if !fq.tensors.contains_key(MTP_PROBE) {
+		if MTP_MOE_FC.iter().all(|k| fq.tensors.contains_key(*k)) {
+			return Ok(None);
+		}
 		if let Some(other) = fq.tensors.keys().find(|k| k.starts_with(MTP_ROOT)) {
 			return Err(format!(
 				"checkpoint has mtp tensor {other:?} but not {MTP_PROBE:?}: incomplete built-in mtp block"
@@ -391,14 +400,29 @@ mod tests {
 		}
 	}
 
-	fn build_mtp_header(
-		declared: &TargetAnchor, omit: Option<&str>, override_shape: Option<(&str, [usize; 2])>,
-	) -> (Value, Vec<u8>) {
-		let mut b = HeaderBuilder::new();
-		b.signs("MTP.in.fc", 2 * HIDDEN, 2048);
-		b.signs("MTP.in.layers.0.self_attn.q_proj", HIDDEN, 1024);
+	trait MtpFixtureSink {
+		fn signs(&mut self, name: &str, n: usize, block: usize);
+		fn exact(&mut self, name: &str, shape: &[usize]);
+		fn packed(&mut self, name: &str, rows: usize, cols: usize, rot_in: usize, sign_in: &str);
+	}
+
+	impl MtpFixtureSink for HeaderBuilder {
+		fn signs(&mut self, name: &str, n: usize, block: usize) {
+			HeaderBuilder::signs(self, name, n, block);
+		}
+		fn exact(&mut self, name: &str, shape: &[usize]) {
+			HeaderBuilder::exact(self, name, shape);
+		}
+		fn packed(&mut self, name: &str, rows: usize, cols: usize, rot_in: usize, sign_in: &str) {
+			HeaderBuilder::packed(self, name, rows, cols, rot_in, sign_in);
+		}
+	}
+
+	fn populate_mtp_tensors(b: &mut impl MtpFixtureSink, fc_block: usize, attn_block: usize) {
+		b.signs("MTP.in.fc", 2 * HIDDEN, fc_block);
+		b.signs("MTP.in.layers.0.self_attn.q_proj", HIDDEN, attn_block);
 		b.signs("MTP.in.layers.0.self_attn.o_proj", HEADS * HEAD_DIM, 128);
-		b.signs("MTP.in.layers.0.mlp.gate_proj", HIDDEN, 1024);
+		b.signs("MTP.in.layers.0.mlp.gate_proj", HIDDEN, attn_block);
 		b.signs("MTP.in.layers.0.mlp.down_proj", INTER, 128);
 
 		b.exact("mtp.pre_fc_norm_embedding.weight", &[HIDDEN]);
@@ -453,6 +477,13 @@ mod tests {
 			128,
 			"MTP.in.layers.0.mlp.down_proj",
 		);
+	}
+
+	fn build_mtp_header(
+		declared: &TargetAnchor, omit: Option<&str>, override_shape: Option<(&str, [usize; 2])>,
+	) -> (Value, Vec<u8>) {
+		let mut b = HeaderBuilder::new();
+		populate_mtp_tensors(&mut b, 2048, 1024);
 
 		if let Some(name) = omit {
 			b.tensors.remove(name).expect("fixture tensor to omit exists");
@@ -507,6 +538,18 @@ mod tests {
 	fn skips_checkpoints_without_mtp_tensors() {
 		let header = json!({"format": "FITQ", "version": 1, "meta": {}, "tensors": {}});
 		let (fq, path) = open_fixture(&header, &[]);
+		assert!(validate(&fq, &tiny_geom(None)).unwrap().is_none());
+		remove(&path);
+	}
+
+	#[test]
+	fn skips_the_v2_moe_layout_mtp_block() {
+		let mut b = HeaderBuilder::new();
+		b.exact("mtp.fc_embedding.weight", &[HIDDEN, HIDDEN]);
+		b.exact("mtp.fc_hidden.weight", &[HIDDEN, HIDDEN]);
+		b.exact("mtp.layers.0.mlp.gate.weight", &[4, HIDDEN]);
+		let header = json!({"format": "FITQ", "version": 1, "meta": {}, "tensors": b.tensors});
+		let (fq, path) = open_fixture(&header, &b.payload);
 		assert!(validate(&fq, &tiny_geom(None)).unwrap().is_none());
 		remove(&path);
 	}
@@ -607,7 +650,7 @@ mod tests {
 			override_rot_in: Option<(&'a str, usize)>,
 			fq4_w: usize,
 		}
-		impl V2Builder<'_> {
+		impl MtpFixtureSink for V2Builder<'_> {
 			fn exact(&mut self, name: &str, shape: &[usize]) {
 				let elems: usize = shape.iter().product();
 				self.tensors.insert(
@@ -669,64 +712,7 @@ mod tests {
 			fq4_w: CodeType::from_str_v2("fq4").expect("fq4 code").w,
 		};
 
-		b.signs("MTP.in.fc", 2 * HIDDEN, 256);
-		b.signs("MTP.in.layers.0.self_attn.q_proj", HIDDEN, 128);
-		b.signs("MTP.in.layers.0.self_attn.o_proj", HEADS * HEAD_DIM, 128);
-		b.signs("MTP.in.layers.0.mlp.gate_proj", HIDDEN, 128);
-		b.signs("MTP.in.layers.0.mlp.down_proj", INTER, 128);
-
-		b.exact("mtp.pre_fc_norm_embedding.weight", &[HIDDEN]);
-		b.exact("mtp.pre_fc_norm_hidden.weight", &[HIDDEN]);
-		b.exact("mtp.layers.0.input_layernorm.weight", &[HIDDEN]);
-		b.exact("mtp.layers.0.post_attention_layernorm.weight", &[HIDDEN]);
-		b.exact("mtp.layers.0.self_attn.q_norm.weight", &[HEAD_DIM]);
-		b.exact("mtp.layers.0.self_attn.k_norm.weight", &[HEAD_DIM]);
-		b.exact("mtp.norm.weight", &[HIDDEN]);
-
-		b.packed(MTP_PROBE, HIDDEN, 2 * HIDDEN, 256, "MTP.in.fc");
-		b.packed(
-			"mtp.layers.0.self_attn.q_proj.weight",
-			HEADS * 2 * HEAD_DIM,
-			HIDDEN,
-			128,
-			"MTP.in.layers.0.self_attn.q_proj",
-		);
-		b.packed(
-			"mtp.layers.0.self_attn.k_proj.weight",
-			KV_HEADS * HEAD_DIM,
-			HIDDEN,
-			128,
-			"MTP.in.layers.0.self_attn.q_proj",
-		);
-		b.packed(
-			"mtp.layers.0.self_attn.v_proj.weight",
-			KV_HEADS * HEAD_DIM,
-			HIDDEN,
-			128,
-			"MTP.in.layers.0.self_attn.q_proj",
-		);
-		b.packed(
-			"mtp.layers.0.self_attn.o_proj.weight",
-			HIDDEN,
-			HEADS * HEAD_DIM,
-			128,
-			"MTP.in.layers.0.self_attn.o_proj",
-		);
-		b.packed(
-			"mtp.layers.0.mlp.gate_proj.weight",
-			INTER,
-			HIDDEN,
-			128,
-			"MTP.in.layers.0.mlp.gate_proj",
-		);
-		b.packed("mtp.layers.0.mlp.up_proj.weight", INTER, HIDDEN, 128, "MTP.in.layers.0.mlp.gate_proj");
-		b.packed(
-			"mtp.layers.0.mlp.down_proj.weight",
-			HIDDEN,
-			INTER,
-			128,
-			"MTP.in.layers.0.mlp.down_proj",
-		);
+		populate_mtp_tensors(&mut b, 256, 128);
 
 		if let Some(name) = omit {
 			b.tensors.remove(name).expect("fixture tensor to omit exists");

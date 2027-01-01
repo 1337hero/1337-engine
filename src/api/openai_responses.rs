@@ -13,8 +13,9 @@ use crate::sched::{Done, Error, Event};
 use crate::tokenizer::Tokenizer;
 
 use super::internal::{
-	GenRequest, Prompt, Thinking, merge_kwargs, openai_error_body, parse_sampling, parse_stop,
-	reject_unsupported, tools_allowed,
+	GenRequest, Prompt, Thinking, convert_flat_tools, drain_parsed_events, gen_id,
+	merge_kwargs_with_effort, openai_error_body, parse_max_tokens, parse_sampling, parse_stop,
+	reject_unsupported, tools_allowed, unsupported_image, write_sse_headers,
 };
 use super::parser::{ResponseDelta, ResponseParser};
 use super::toolcall::{ToolCall, ToolSchemas};
@@ -40,9 +41,11 @@ pub fn parse_request(
 	reject_unsupported(req)?;
 
 	let messages = convert_input_to_messages(req)?;
-	let tools = if tools_allowed(req)? { convert_tools(req.get("tools")) } else { None };
+	let tools =
+		if tools_allowed(req)? { convert_flat_tools(req.get("tools"), "parameters") } else { None };
 
-	let kwargs = merge_kwargs(default_kwargs, req.get("chat_template_kwargs"));
+	let effort = req.pointer("/reasoning/effort").or_else(|| req.get("reasoning_effort"));
+	let kwargs = merge_kwargs_with_effort(default_kwargs, req.get("chat_template_kwargs"), effort);
 
 	let prompt = Prompt::Ids(template.encode(tok, &messages, tools.as_ref(), &kwargs)?);
 	let thinking = template.thinking_enabled(&kwargs);
@@ -51,8 +54,7 @@ pub fn parse_request(
 
 	let stop = parse_stop(req, "stop_sequences")?;
 
-	let max_tokens =
-		req.get("max_output_tokens").and_then(Value::as_u64).map_or(usize::MAX, |v| v as usize);
+	let max_tokens = parse_max_tokens(req, &["max_output_tokens"], false, false)?;
 	let stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
 
 	Ok(GenRequest {
@@ -112,12 +114,7 @@ fn convert_input_to_messages(req: &Value) -> Result<Value, Error> {
 										"content": output
 						}));
 					}
-					Some("input_image") => {
-						return Err(Error::Unsupported {
-							param: "input",
-							message: "image input is not supported; this model is text-only".into(),
-						});
-					}
+					Some("input_image") => return Err(unsupported_image("input")),
 					_ => {}
 				}
 			}
@@ -147,12 +144,7 @@ fn convert_message_content(item: &Value) -> Result<Value, Error> {
 								text_parts.push(t.to_string());
 							}
 						}
-						Some("input_image") => {
-							return Err(Error::Unsupported {
-								param: "input",
-								message: "image input is not supported; this model is text-only".into(),
-							});
-						}
+						Some("input_image") => return Err(unsupported_image("input")),
 						_ => {}
 					}
 				}
@@ -162,34 +154,6 @@ fn convert_message_content(item: &Value) -> Result<Value, Error> {
 		}
 	}
 	Ok(Value::String(String::new()))
-}
-
-/// Flat Responses-API function tools in the shape the chat template expects.
-fn convert_tools(tools: Option<&Value>) -> Option<Value> {
-	let arr = tools?.as_array()?;
-	let converted: Vec<Value> = arr
-		.iter()
-		.filter_map(|t| {
-			let name = t.get("name")?.as_str()?;
-			let description = t.get("description").and_then(Value::as_str).unwrap_or("");
-			let parameters = t.get("parameters").cloned().unwrap_or(json!({"type": "object"}));
-			Some(json!({
-							"type": "function",
-							"function": {
-											"name": name,
-											"description": description,
-											"parameters": parameters
-							}
-			}))
-		})
-		.collect();
-	if converted.is_empty() { None } else { Some(Value::Array(converted)) }
-}
-
-fn gen_id() -> String {
-	let now =
-		std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-	format!("resp_{:x}", now)
 }
 
 fn usage(d: &Done) -> Value {
@@ -224,16 +188,14 @@ fn output_items(reasoning: &str, content: &str, calls: &[ToolCall]) -> Vec<Value
 	output
 }
 
-fn response_object(id: &str, model: &str, status: &str, output: Vec<Value>, usage: Value) -> Value {
+fn response_object(
+	id: &str, created: u64, model: &str, status: &str, output: Vec<Value>, usage: Value,
+) -> Value {
 	json!({
-					"id": id, "object": "response", "created_at": created_at(), "status": status, "model": model,
+					"id": id, "object": "response", "created_at": created, "status": status, "model": model,
 					"output": output, "usage": usage,
 					"parallel_tool_calls": true, "tool_choice": "auto", "tools": [],
 	})
-}
-
-fn created_at() -> u64 {
-	std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 fn error_event_data(err: &Error) -> Value {
@@ -247,29 +209,19 @@ fn error_event_data(err: &Error) -> Value {
 
 /// Handle non-streaming response.
 pub fn handle_sync(
-	events: impl IntoIterator<Item = Event>, model: &str, mut parser: ResponseParser,
+	events: impl IntoIterator<Item = Event>, model: &str, parser: ResponseParser,
 ) -> Result<Value, Error> {
-	let id = gen_id();
-	let mut total = ResponseDelta::default();
-	let mut done_info = None;
-	for ev in events {
-		match ev {
-			Event::Text(_) | Event::Special { .. } => {
-				if let Some(delta) = parser.push_event(&ev) {
-					total.extend(delta);
-				}
-			}
-			Event::Logprobs(_) => {}
-			Event::Done(d) => done_info = Some(d),
-			Event::Error(e) => return Err(e),
-		}
-	}
-	total.extend(parser.finish());
-	let ResponseDelta { reasoning, content, calls } = total;
-	let Some(d) = done_info else {
-		return Err(Error::Stopped);
-	};
-	Ok(response_object(&id, model, "completed", output_items(&reasoning, &content, &calls), usage(&d)))
+	let (id, created) = gen_id("resp_");
+	let (ResponseDelta { reasoning, content, calls }, _, d) =
+		drain_parsed_events(events, parser, None)?;
+	Ok(response_object(
+		&id,
+		created,
+		model,
+		"completed",
+		output_items(&reasoning, &content, &calls),
+		usage(&d),
+	))
 }
 
 /// Handle streaming response with semantic events. Text streams as it arrives; reasoning and
@@ -279,11 +231,8 @@ pub fn handle_stream(
 	mut conn: TcpStream, events: impl IntoIterator<Item = Event>, model: &str,
 	mut parser: ResponseParser,
 ) -> std::io::Result<()> {
-	let id = gen_id();
-	write!(
-		conn,
-		"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
-	)?;
+	let (id, created) = gen_id("resp_");
+	write_sse_headers(&mut conn)?;
 
 	let mut seq = 0u64;
 	let mut send = |conn: &mut TcpStream, event: &str, mut data: Value| -> std::io::Result<()> {
@@ -294,7 +243,7 @@ pub fn handle_stream(
 		conn.flush()
 	};
 
-	let skeleton = response_object(&id, model, "in_progress", Vec::new(), Value::Null);
+	let skeleton = response_object(&id, created, model, "in_progress", Vec::new(), Value::Null);
 	send(&mut conn, "response.created", json!({"response": skeleton}))?;
 	send(&mut conn, "response.in_progress", json!({"response": skeleton}))?;
 
@@ -429,7 +378,7 @@ pub fn handle_stream(
 	send(
 		&mut conn,
 		"response.completed",
-		json!({"response": response_object(&id, model, "completed", output, usage(&d))}),
+		json!({"response": response_object(&id, created, model, "completed", output, usage(&d))}),
 	)?;
 	Ok(())
 }

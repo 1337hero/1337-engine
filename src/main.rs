@@ -1011,29 +1011,34 @@ fn bench_cmd(dir: &Path, args: &[String]) -> ExitCode {
 	ExitCode::SUCCESS
 }
 
+fn encode_parity_prompt(dir: &Path) -> Result<(tokenizer::Tokenizer, Vec<u32>), String> {
+	let tok = tokenizer::Tokenizer::from_model_dir(dir).map_err(|e| format!("tokenizer: {e}"))?;
+	let tmpl = chat::ChatTemplate::from_model_dir(dir).map_err(|e| format!("chat: {e}"))?;
+	let msgs = serde_json::json!([{"role": "user", "content": "What is the capital of France? Answer in one word."}]);
+	let mut kw = serde_json::Map::new();
+	kw.insert("enable_thinking".into(), serde_json::Value::Bool(false));
+	let ids = tmpl.encode(&tok, &msgs, None, &kw).map_err(|e| format!("render: {e}"))?;
+	Ok((tok, ids))
+}
+
+fn write_f32_file(dir: &Path, name: &str, data: &[f32]) -> Result<(), String> {
+	let bytes: Vec<u8> = data.iter().flat_map(|f| f.to_le_bytes()).collect();
+	std::fs::write(dir.join(format!("{name}.f32")), bytes)
+		.map_err(|e| format!("{}/{name}.f32: {e}", dir.display()))
+}
+
 fn dump_oracle_cmd(dir: &Path, args: &[String]) -> ExitCode {
 	let Some(out_dir) = args.first() else {
 		eprintln!("usage: dump-oracle <model-dir> <out-dir>");
 		return ExitCode::FAILURE;
 	};
-	let tok = match tokenizer::Tokenizer::from_model_dir(dir) {
-		Ok(t) => t,
+	let (tok, ids) = match encode_parity_prompt(dir) {
+		Ok(v) => v,
 		Err(e) => {
-			eprintln!("tokenizer: {e}");
+			eprintln!("{e}");
 			return ExitCode::FAILURE;
 		}
 	};
-	let tmpl = match chat::ChatTemplate::from_model_dir(dir) {
-		Ok(t) => t,
-		Err(e) => {
-			eprintln!("chat: {e}");
-			return ExitCode::FAILURE;
-		}
-	};
-	let msgs = serde_json::json!([{"role": "user", "content": "What is the capital of France? Answer in one word."}]);
-	let mut kw = serde_json::Map::new();
-	kw.insert("enable_thinking".into(), serde_json::Value::Bool(false));
-	let ids = tmpl.encode(&tok, &msgs, None, &kw).expect("dump prompt encodes");
 	let mut eng = match load_engine(dir, 4096, args) {
 		Ok(e) => e,
 		Err(e) => {
@@ -1050,17 +1055,22 @@ fn dump_oracle_cmd(dir: &Path, args: &[String]) -> ExitCode {
 		}
 	};
 	let out_p = Path::new(out_dir);
-	std::fs::create_dir_all(out_p).unwrap_or_else(|e| panic!("mkdir {}: {e}", out_p.display()));
+	if let Err(e) = std::fs::create_dir_all(out_p) {
+		eprintln!("{out_dir}: {e}");
+		return ExitCode::FAILURE;
+	}
 	for (name, vec) in &dumps {
-		let bytes: Vec<u8> = vec.iter().flat_map(|f| f.to_le_bytes()).collect();
-		std::fs::write(out_p.join(format!("{name}.f32")), bytes)
-			.unwrap_or_else(|e| panic!("write {name}.f32: {e}"));
+		if let Err(e) = write_f32_file(out_p, name, vec) {
+			eprintln!("{e}");
+			return ExitCode::FAILURE;
+		}
 	}
 	let vocab = eng.geom().vocab;
 	let last_logits = &logits[(ids.len() - 1) * vocab..];
-	let lbytes: Vec<u8> = last_logits.iter().flat_map(|f| f.to_le_bytes()).collect();
-	std::fs::write(out_p.join("logits_last.f32"), lbytes)
-		.unwrap_or_else(|e| panic!("write logits_last.f32: {e}"));
+	if let Err(e) = write_f32_file(out_p, "logits_last", last_logits) {
+		eprintln!("{e}");
+		return ExitCode::FAILURE;
+	}
 
 	let mut total_nll = 0.0f64;
 	for t in 0..ids.len() - 1 {
@@ -1088,27 +1098,10 @@ fn parity_cmd(dir: &Path, args: &[String]) -> ExitCode {
 		eprintln!("usage: parity <model-dir> <out-dir>");
 		return ExitCode::FAILURE;
 	};
-	let tok = match tokenizer::Tokenizer::from_model_dir(dir) {
-		Ok(t) => t,
-		Err(e) => {
-			eprintln!("tokenizer: {e}");
-			return ExitCode::FAILURE;
-		}
-	};
-	let tmpl = match chat::ChatTemplate::from_model_dir(dir) {
-		Ok(t) => t,
-		Err(e) => {
-			eprintln!("chat: {e}");
-			return ExitCode::FAILURE;
-		}
-	};
-	let msgs = serde_json::json!([{"role": "user", "content": "What is the capital of France? Answer in one word."}]);
-	let mut kw = serde_json::Map::new();
-	kw.insert("enable_thinking".into(), serde_json::Value::Bool(false));
-	let ids = match tmpl.encode(&tok, &msgs, None, &kw) {
+	let (tok, ids) = match encode_parity_prompt(dir) {
 		Ok(v) => v,
 		Err(e) => {
-			eprintln!("render: {e}");
+			eprintln!("{e}");
 			return ExitCode::FAILURE;
 		}
 	};
@@ -1124,18 +1117,13 @@ fn parity_cmd(dir: &Path, args: &[String]) -> ExitCode {
 		eprintln!("{out_dir}: {e}");
 		return ExitCode::FAILURE;
 	}
-	let write = |name: &str, data: &[f32]| -> Result<(), String> {
-		let bytes: Vec<u8> = data.iter().flat_map(|f| f.to_le_bytes()).collect();
-		std::fs::write(out_p.join(format!("{name}.f32")), bytes)
-			.map_err(|e| format!("{out_dir}/{name}.f32: {e}"))
-	};
 	for (name, data) in &out.checkpoints {
-		if let Err(e) = write(name, data) {
+		if let Err(e) = write_f32_file(out_p, name, data) {
 			eprintln!("{e}");
 			return ExitCode::FAILURE;
 		}
 	}
-	if let Err(e) = write("logits_last", &out.logits) {
+	if let Err(e) = write_f32_file(out_p, "logits_last", &out.logits) {
 		eprintln!("{e}");
 		return ExitCode::FAILURE;
 	}
@@ -1198,6 +1186,12 @@ fn serve_cmd(dir: &Path, args: &[String]) -> ExitCode {
 	let default_alias = dir.file_name().and_then(|s| s.to_str()).unwrap_or("qwen");
 	let model_type = eng.geom().model_type.clone();
 	let tp = eng.tp();
+	let driver = sched::Driver::new(
+		eng,
+		tok_driver,
+		slots,
+		sched::Config { draft_n: effective_draft, ctx, chunk: 512 },
+	);
 	let shared = Arc::new(server::Shared {
 		model: opt(args, "--alias").unwrap_or(default_alias).to_string(),
 		tok: tok_http,
@@ -1205,8 +1199,7 @@ fn serve_cmd(dir: &Path, args: &[String]) -> ExitCode {
 		default_kwargs: think_kwargs(args),
 		defaults,
 		jobs,
-		n_slots: slots,
-		ctx_size: ctx,
+		slot_states: driver.slot_states(),
 	});
 	let listener = match std::net::TcpListener::bind((host, port as u16)) {
 		Ok(l) => l,
@@ -1219,13 +1212,7 @@ fn serve_cmd(dir: &Path, args: &[String]) -> ExitCode {
 		"listening on http://{host}:{port} ({model_type} fitq tp={tp}, ctx {ctx}, slots {slots}, draft {effective_draft})"
 	);
 	std::thread::spawn(move || server::serve(listener, shared));
-	sched::Driver::new(
-		eng,
-		tok_driver,
-		slots,
-		sched::Config { draft_n: effective_draft, ctx, chunk: 512 },
-	)
-	.run(rx);
+	driver.run(rx);
 	ExitCode::SUCCESS
 }
 

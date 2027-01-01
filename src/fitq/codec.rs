@@ -8,6 +8,42 @@ pub(crate) fn bf16_bits_to_f32(bits: u16) -> f32 {
 	f32::from_bits((bits as u32) << 16)
 }
 
+pub(crate) fn f32_to_bf16_bits(v: f32) -> u16 {
+	(v.to_bits() >> 16) as u16
+}
+
+fn round_shift(v: u32, shift: u32) -> u32 {
+	let q = v >> shift;
+	let rem = v & ((1 << shift) - 1);
+	let half = 1 << (shift - 1);
+	if rem > half || (rem == half && q & 1 == 1) { q + 1 } else { q }
+}
+
+/// Convert IEEE 754 binary32 to binary16 using round-to-nearest-even.
+pub(crate) fn f32_to_f16_rne_bits(x: f32) -> u16 {
+	let b = x.to_bits();
+	let sign = ((b >> 16) & 0x8000) as u16;
+	let exp = ((b >> 23) & 0xff) as i32;
+	let man = b & 0x7f_ffff;
+	if exp == 0xff {
+		let nan = if man != 0 { 0x200 } else { 0 };
+		return sign | 0x7c00 | nan;
+	}
+	let e = exp - 127 + 15;
+	if e >= 0x1f {
+		return sign | 0x7c00;
+	}
+	if e <= 0 {
+		if e < -10 {
+			return sign;
+		}
+		let full = man | 0x80_0000;
+		return sign | round_shift(full, (14 - e) as u32) as u16;
+	}
+	let bits = ((e as u32) << 10) + round_shift(man, 13);
+	sign | bits.min(0x7c00) as u16
+}
+
 pub(crate) fn f16_bits_to_f32(bits: u16) -> f32 {
 	let sign = ((bits & 0x8000) as u32) << 16;
 	let exp = ((bits >> 10) & 0x1f) as u32;
@@ -662,6 +698,14 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
 	let mut h = Sha256::new();
 	h.update(data);
 	h.finish()
+}
+
+pub(crate) fn is_hex64(s: &str) -> bool {
+	s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn is_lower_hex64(s: &str) -> bool {
+	s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 #[cfg(test)]

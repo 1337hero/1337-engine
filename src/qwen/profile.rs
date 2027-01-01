@@ -363,117 +363,28 @@ impl QwenEngine {
 		let qkvz_rows = qkvz.rows as i32;
 		let ab_stride = (2 * gdn.hv_local) as i32;
 		let gu_rows = (2 * moe.inter_local) as i32;
-		let inter_local = moe.inter_local as i32;
 
 		let mut out = vec![
 			measure!("hc_norm_quant_inject", {
+				// SAFETY: rank 0 scratch and layer-0 HC weights live on `r.dev` for `b = 1`.
 				unsafe {
-					hip::fk_hc_norm_quant_inject(
-						r.s,
-						r.h4.ptr(),
-						hc.hc_norm.ptr(),
-						hc.w_inject.ptr(),
-						down_sin,
-						r.hc_normed.ptr(),
-						r.hc_inj.ptr(),
-						r.xq.ptr(),
-						r.xd.ptr(),
-						r.xtot.ptr(),
-						xs,
-						hidden,
-						hc.w_down.rot_in as i32,
-						1,
-						eps,
-					);
+					Self::launch_hc_norm_quant_inject(r, hc, down_sin, r.xtot.ptr(), xs, hidden, 1, eps);
 				}
 			}),
 			measure!("hc_w_down sdot4", {
-				unsafe {
-					if hc.w_down.s_row.is_f32() {
-						hip::fk_plain8_sdot4_f32(
-							r.s,
-							hc.w_down.u8_w.ptr(),
-							hc.w_down.s_row.ptr_f32(),
-							r.xq.ptr(),
-							r.xd.ptr(),
-							xs,
-							r.hc_lora.ptr(),
-							hc_rank,
-							hc_dim,
-							1,
-							hc_rank,
-						);
-					} else {
-						hip::fk_plain8_sdot4(
-							r.s,
-							hc.w_down.u8_w.ptr(),
-							hc.w_down.s_row.ptr_u16(),
-							r.xq.ptr(),
-							r.xd.ptr(),
-							xs,
-							r.hc_lora.ptr(),
-							hc_rank,
-							hc_dim,
-							1,
-							hc_rank,
-						);
-					}
-				}
+				// SAFETY: rank 0 scratch and layer-0 HC weights live on `r.dev` for `b = 1`.
+				unsafe { Self::launch_hc_w_down_sdot4(r, hc, xs, hc_rank, hc_dim, 1) }
 			}),
 			measure!("hc_lora_act_quant", {
-				unsafe {
-					hip::fk_hc_lora_act_quant(
-						r.s,
-						r.hc_lora.ptr(),
-						down_sout,
-						up_sin,
-						r.xq.ptr(),
-						r.xd.ptr(),
-						r.xtot.ptr(),
-						xs,
-						hc_rank,
-						hc.w_down.rot_out as i32,
-						hc.w_up.rot_in as i32,
-						1,
-					);
-				}
+				// SAFETY: rank 0 scratch and layer-0 HC weights live on `r.dev` for `b = 1`.
+				unsafe { Self::launch_hc_lora_act_quant(r, hc, down_sout, up_sin, xs, hc_rank, 1) }
 			}),
 			measure!("hc_up_combine", {
-				unsafe {
-					if hc.w_up.s_row.is_f32() {
-						hip::fk_hc_up_combine_f32(
-							r.s,
-							hc.w_up.u8_w.ptr(),
-							hc.w_up.s_row.ptr_f32(),
-							up_sout,
-							r.xq.ptr(),
-							r.xd.ptr(),
-							xs,
-							r.hc_normed.ptr(),
-							r.mixed.ptr(),
-							hidden,
-							hc_rank,
-							1,
-						);
-					} else {
-						hip::fk_hc_up_combine(
-							r.s,
-							hc.w_up.u8_w.ptr(),
-							hc.w_up.s_row.ptr_u16(),
-							up_sout,
-							r.xq.ptr(),
-							r.xd.ptr(),
-							xs,
-							r.hc_normed.ptr(),
-							r.mixed.ptr(),
-							hidden,
-							hc_rank,
-							1,
-						);
-					}
-				}
+				// SAFETY: rank 0 scratch and layer-0 HC weights live on `r.dev` for `b = 1`.
+				unsafe { Self::launch_hc_up_combine(r, hc, up_sout, xs, hidden, hc_rank, 1) }
 			}),
 			measure!("gdn had_quant", {
+				// SAFETY: rank 0 scratch and layer-0 GDN weights live on `r.dev` for `b = 1`.
 				unsafe {
 					hip::fk_had_quant(
 						r.s,
@@ -490,46 +401,31 @@ impl QwenEngine {
 				}
 			}),
 			measure!("gdn tiled qkvz", {
+				// SAFETY: rank 0 scratch and layer-0 GDN `qkvz` weights live on `r.dev` for `b = 1`.
 				unsafe {
-					if qkvz.s_row.is_f32() {
-						hip::fk_plain8_tiled_f32(
-							r.s,
-							qkvz.u8_w.ptr(),
-							qkvz.s_row.ptr_f32(),
-							r.xq.ptr(),
-							r.xd.ptr(),
-							xs,
-							0,
-							r.qkv_in.ptr(),
-							qkvz_rows as i64,
-							hidden,
-							1,
-							qkvz_rows,
-						);
-					} else {
-						hip::fk_plain8_tiled(
-							r.s,
-							qkvz.u8_w.ptr(),
-							qkvz.s_row.ptr_u16(),
-							r.xq.ptr(),
-							r.xd.ptr(),
-							xs,
-							0,
-							r.qkv_in.ptr(),
-							qkvz_rows as i64,
-							hidden,
-							1,
-							qkvz_rows,
-						);
-					}
+					qkvz.s_row.plain8_tiled(
+						r.s,
+						qkvz.u8_w.ptr(),
+						r.xq.ptr(),
+						r.xd.ptr(),
+						xs,
+						0,
+						r.qkv_in.ptr(),
+						qkvz_rows as i64,
+						hidden,
+						1,
+						qkvz_rows,
+					);
 				}
 			}),
 			measure!("gdn had_out128", {
+				// SAFETY: rank 0 `qkv_in` and `qkvz_sout` live on `r.dev` for `b = 1`.
 				unsafe {
 					hip::fk_had_out128(r.s, r.qkv_in.ptr(), qkvz_sout, qkvz_rows, 1, qkvz_rows);
 				}
 			}),
 			measure!("gdn step", {
+				// SAFETY: rank 0 GDN states and scratch buffers live on `r.dev` for `b = 1`.
 				unsafe {
 					hip::fk_gdn_step(
 						r.s,
@@ -567,160 +463,38 @@ impl QwenEngine {
 				}
 			}),
 			measure!("moe router bf16", {
-				unsafe {
-					hip::fk_bf16_gemm(
-						r.s,
-						moe.router.ptr(),
-						r.mixed.ptr(),
-						r.router_logits.ptr(),
-						n_experts as i32,
-						hidden,
-						1,
-						n_experts as i32,
-					);
-				}
+				// SAFETY: rank 0 scratch and layer-0 MoE router live on `r.dev` for `b = 1`.
+				unsafe { Self::launch_moe_router(r, moe, hidden, n_experts as i32, 1) }
 			}),
 			measure!("moe route", {
-				unsafe {
-					hip::fk_moe_route(
-						r.s,
-						r.router_logits.ptr(),
-						r.moe_tok_idx.ptr(),
-						r.moe_exp_ids.ptr(),
-						r.moe_weights.ptr(),
-						1,
-						n_experts as i32,
-						top_k as i32,
-						moe.expert_offset as i32,
-						(moe.expert_offset + moe.n_local_experts) as i32,
-					);
-				}
+				// SAFETY: rank 0 routing buffers live on `r.dev` for `b = 1`.
+				unsafe { Self::launch_moe_route(r, moe, n_experts as i32, top_k as i32, 1) }
 			}),
 			measure!("moe gate_up", {
-				unsafe {
-					hip::fk_moe_pairs(
-						r.s,
-						moe.gu_streams.ptr(),
-						moe.gu_word_off.ptr(),
-						moe.gu_is_t6.ptr(),
-						moe.gu_srow.ptr(),
-						moe.gu_units.ptr(),
-						gu_rows,
-						hidden,
-						top_k as i32,
-						r.moe_tok_idx.ptr(),
-						r.moe_exp_ids.ptr(),
-						r.xq.ptr(),
-						r.xd.ptr(),
-						r.xtot.ptr(),
-						xs,
-						r.moe_gu_y.ptr(),
-					);
-				}
+				// SAFETY: rank 0 scratch and layer-0 MoE weights live on `r.dev` for `b = 1`.
+				unsafe { Self::launch_moe_pairs_gu(r, moe, gu_rows, hidden, top_k as i32, xs) }
 			}),
 			measure!("moe swiglu_had_quant", {
-				unsafe {
-					hip::fk_moe_swiglu_had_quant(
-						r.s,
-						r.moe_gu_y.ptr(),
-						moe.gu_out_signs.ptr(),
-						moe.down_in_signs.ptr(),
-						r.moe_exp_ids.ptr(),
-						r.xq.ptr(),
-						r.xd.ptr(),
-						r.xtot.ptr(),
-						xs,
-						top_k as i32,
-						inter_local,
-						moe.down_rot_in as i32,
-					);
-				}
+				// SAFETY: rank 0 scratch and layer-0 MoE signs live on `r.dev` for `b = 1`.
+				unsafe { Self::launch_moe_swiglu_had_quant(r, moe, top_k as i32, xs) }
 			}),
 			measure!("moe down", {
-				unsafe {
-					hip::fk_moe_pairs(
-						r.s,
-						moe.down_streams.ptr(),
-						moe.down_word_off.ptr(),
-						moe.down_is_t6.ptr(),
-						moe.down_srow.ptr(),
-						moe.down_units.ptr(),
-						hidden,
-						inter_local,
-						top_k as i32,
-						r.moe_pair_idx.ptr(),
-						r.moe_exp_ids.ptr(),
-						r.xq.ptr(),
-						r.xd.ptr(),
-						r.xtot.ptr(),
-						xs,
-						r.moe_dn_y.ptr(),
-					);
-				}
+				// SAFETY: rank 0 scratch and layer-0 MoE weights live on `r.dev` for `b = 1`.
+				unsafe { Self::launch_moe_pairs_down(r, moe, hidden, top_k as i32, xs) }
 			}),
 			measure!("moe down_unrot_reduce", {
-				unsafe {
-					hip::fk_moe_down_unrot_reduce(
-						r.s,
-						r.moe_dn_y.ptr(),
-						moe.down_out_signs.ptr(),
-						r.moe_exp_ids.ptr(),
-						r.moe_weights.ptr(),
-						r.own_out.ptr(),
-						hidden,
-						top_k as i32,
-						1,
-					);
-				}
+				// SAFETY: rank 0 scratch and layer-0 MoE signs live on `r.dev` for `b = 1`.
+				unsafe { Self::launch_moe_down_unrot_reduce(r, moe, hidden, top_k as i32, 1) }
 			}),
 		];
 		if let Some(sh) = &moe.shared {
-			let sh_local = sh.inter_local as i32;
 			out.push(measure!("shared gate_up_swiglu p8", {
-				unsafe {
-					hip::fk_shared_gate_up_swiglu_plain8(
-						r.s,
-						sh.gate_u8.ptr(),
-						sh.gate_srow.ptr(),
-						sh.up_u8.ptr(),
-						sh.up_srow.ptr(),
-						sh.gate_proj.ptr(),
-						r.mixed.ptr(),
-						r.xq.ptr(),
-						r.xd.ptr(),
-						xs,
-						r.sh_act.ptr(),
-						r.sh_gsc.ptr(),
-						sh_local,
-						hidden,
-						1,
-					);
-				}
+				// SAFETY: rank 0 scratch and layer-0 shared expert weights live on `r.dev` for `b = 1`.
+				unsafe { Self::launch_shared_gate_up_p8(r, sh, hidden, xs, 1) }
 			}));
 			out.push(measure!("shared down_add p8", {
-				unsafe {
-					hip::fk_shared_down_add_plain8(
-						r.s,
-						sh.down_u8.ptr(),
-						sh.down_srow.ptr(),
-						r.sh_act.ptr(),
-						r.sh_gsc.ptr(),
-						r.own_out.ptr(),
-						hidden,
-						sh_local,
-						1,
-						i32::from(sh.down_rot_in_128),
-						1,
-						0,
-						std::ptr::null_mut(),
-						std::ptr::null_mut(),
-						std::ptr::null_mut(),
-						std::ptr::null_mut(),
-						std::ptr::null_mut(),
-						std::ptr::null_mut(),
-						std::ptr::null_mut(),
-					);
-				}
+				// SAFETY: rank 0 scratch and layer-0 shared expert weights live on `r.dev` for `b = 1`.
+				unsafe { Self::launch_shared_down_add_p8(r, sh, hidden, 1, 1, 0) }
 			}));
 		}
 		hip::event_destroy(e0);

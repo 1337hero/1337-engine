@@ -733,16 +733,7 @@ impl QwenEngine {
 					n_experts == 256 && top_k <= 16 && b > 1 && n_pairs as usize <= r.moe_pair_grp.len();
 				// SAFETY: all MoE weight, routing, and scratch buffers live on `r.dev`.
 				unsafe {
-					hip::fk_bf16_gemm(
-						r.s,
-						moe.router.ptr(),
-						r.mixed.ptr(),
-						r.router_logits.ptr(),
-						n_experts as i32,
-						hidden as i32,
-						b as i32,
-						n_experts as i32,
-					);
+					Self::launch_moe_router(r, moe, hidden as i32, n_experts as i32, b as i32);
 					if merged_route {
 						hip::fk_moe_route_group(
 							r.s,
@@ -763,18 +754,7 @@ impl QwenEngine {
 							moe.n_local_experts as i32,
 						);
 					} else {
-						hip::fk_moe_route(
-							r.s,
-							r.router_logits.ptr(),
-							r.moe_tok_idx.ptr(),
-							r.moe_exp_ids.ptr(),
-							r.moe_weights.ptr(),
-							b as i32,
-							n_experts as i32,
-							top_k as i32,
-							moe.expert_offset as i32,
-							(moe.expert_offset + moe.n_local_experts) as i32,
-						);
+						Self::launch_moe_route(r, moe, n_experts as i32, top_k as i32, b as i32);
 					}
 					if !q_done {
 						hip::fk_had_quant(
@@ -792,85 +772,12 @@ impl QwenEngine {
 					}
 					if b == 1 {
 						if let Some(sh) = &moe.shared {
-							hip::fk_shared_gate_up_swiglu_plain8(
-								r.s,
-								sh.gate_u8.ptr(),
-								sh.gate_srow.ptr(),
-								sh.up_u8.ptr(),
-								sh.up_srow.ptr(),
-								sh.gate_proj.ptr(),
-								r.mixed.ptr(),
-								r.xq.ptr(),
-								r.xd.ptr(),
-								xs,
-								r.sh_act.ptr(),
-								r.sh_gsc.ptr(),
-								sh.inter_local as i32,
-								hidden as i32,
-								b as i32,
-							);
+							Self::launch_shared_gate_up_p8(r, sh, hidden as i32, xs, b as i32);
 						}
-						hip::fk_moe_pairs(
-							r.s,
-							moe.gu_streams.ptr(),
-							moe.gu_word_off.ptr(),
-							moe.gu_is_t6.ptr(),
-							moe.gu_srow.ptr(),
-							moe.gu_units.ptr(),
-							gu_rows,
-							hidden as i32,
-							n_pairs,
-							r.moe_tok_idx.ptr(),
-							r.moe_exp_ids.ptr(),
-							r.xq.ptr(),
-							r.xd.ptr(),
-							r.xtot.ptr(),
-							xs,
-							r.moe_gu_y.ptr(),
-						);
-						hip::fk_moe_swiglu_had_quant(
-							r.s,
-							r.moe_gu_y.ptr(),
-							moe.gu_out_signs.ptr(),
-							moe.down_in_signs.ptr(),
-							r.moe_exp_ids.ptr(),
-							r.xq.ptr(),
-							r.xd.ptr(),
-							r.xtot.ptr(),
-							xs,
-							n_pairs,
-							moe.inter_local as i32,
-							moe.down_rot_in as i32,
-						);
-						hip::fk_moe_pairs(
-							r.s,
-							moe.down_streams.ptr(),
-							moe.down_word_off.ptr(),
-							moe.down_is_t6.ptr(),
-							moe.down_srow.ptr(),
-							moe.down_units.ptr(),
-							hidden as i32,
-							moe.inter_local as i32,
-							n_pairs,
-							r.moe_pair_idx.ptr(),
-							r.moe_exp_ids.ptr(),
-							r.xq.ptr(),
-							r.xd.ptr(),
-							r.xtot.ptr(),
-							xs,
-							r.moe_dn_y.ptr(),
-						);
-						hip::fk_moe_down_unrot_reduce(
-							r.s,
-							r.moe_dn_y.ptr(),
-							moe.down_out_signs.ptr(),
-							r.moe_exp_ids.ptr(),
-							r.moe_weights.ptr(),
-							r.own_out.ptr(),
-							hidden as i32,
-							top_k as i32,
-							b as i32,
-						);
+						Self::launch_moe_pairs_gu(r, moe, gu_rows, hidden as i32, n_pairs, xs);
+						Self::launch_moe_swiglu_had_quant(r, moe, n_pairs, xs);
+						Self::launch_moe_pairs_down(r, moe, hidden as i32, n_pairs, xs);
+						Self::launch_moe_down_unrot_reduce(r, moe, hidden as i32, top_k as i32, b as i32);
 					} else {
 						let max_g = n_pairs.min(moe.n_local_experts as i32 + (n_pairs / 16));
 						if !merged_route {
@@ -950,29 +857,8 @@ impl QwenEngine {
 					}
 
 					if let Some(sh) = &moe.shared {
-						let sh_local = sh.inter_local as i32;
 						let push_tp = if push_bf16 { self.ranks.len() as i32 } else { 1 };
-						hip::fk_shared_down_add_plain8(
-							r.s,
-							sh.down_u8.ptr(),
-							sh.down_srow.ptr(),
-							r.sh_act.ptr(),
-							r.sh_gsc.ptr(),
-							r.own_out.ptr(),
-							hidden as i32,
-							sh_local,
-							b as i32,
-							i32::from(sh.down_rot_in_128),
-							push_tp,
-							rank_idx as i32,
-							r.p2p.bf16_push_seq.ptr(),
-							r.p2p.bf16_arrival.ptr(),
-							r.p2p.bf16_row_hash.ptr(),
-							r.p2p.peer_bf16_scratch[0],
-							r.p2p.peer_bf16_flags[0],
-							r.p2p.peer_bf16_scratch[1],
-							r.p2p.peer_bf16_flags[1],
-						);
+						Self::launch_shared_down_add_p8(r, sh, hidden as i32, b as i32, push_tp, rank_idx as i32);
 					} else if push_bf16 {
 						self.push_residual_bf16_rank(rank_idx, b, std::ptr::null(), false);
 					}

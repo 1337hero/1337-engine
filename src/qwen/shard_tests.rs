@@ -18,70 +18,9 @@
 use super::geom::{
 	FfnKind, MoeShardMode, PlePlacement, QwenGeom, ShardPlan, block_range, group_range,
 };
+use super::geom_tests::{flash_cfg, qwen4_cfg, qwen35_cfg};
 use crate::fitq::{Fitq, RecordKind};
-use serde_json::Value;
 use std::collections::BTreeMap;
-
-fn cfg_qwen4() -> Value {
-	serde_json::json!({
-		"model_type": "qwen4_moe",
-		"text_config": {
-			"model_type": "qwen4_moe_text",
-			"hidden_size": 2048, "num_hidden_layers": 40, "vocab_size": 248320,
-			"hc_lowrank": 256,
-			"linear_num_key_heads": 16, "linear_num_value_heads": 32,
-			"linear_value_head_dim": 128, "linear_conv_kernel_dim": 4,
-			"output_gate_type": "sigmoid",
-			"num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256,
-			"indexer_n_heads": 4, "indexer_head_dim": 128, "indexer_budget": 2048,
-			"indexer_compress_ratio": 4,
-			"num_experts": 256, "num_experts_per_tok": 8,
-			"moe_intermediate_size": 512, "shared_expert_intermediate_size": 512,
-			"ple_layer_ids": [2], "ple_embed_dim": 2048, "heads_per_ngram": 8,
-			"ngram_size": 3, "split_ngram_parts": 128,
-			"full_attention_interval": 4, "partial_rotary_factor": 0.25,
-			"rope_parameters": {"rope_theta": 10000000.0}
-		}
-	})
-}
-
-fn cfg_qwen35() -> Value {
-	serde_json::json!({
-		"model_type": "qwen3_5",
-		"text_config": {
-			"model_type": "qwen3_5_text",
-			"hidden_size": 5120, "num_hidden_layers": 64, "vocab_size": 248320,
-			"linear_num_key_heads": 16, "linear_num_value_heads": 48,
-			"linear_value_head_dim": 128, "linear_conv_kernel_dim": 4,
-			"num_attention_heads": 24, "num_key_value_heads": 4, "head_dim": 256,
-			"intermediate_size": 17408,
-			"full_attention_interval": 4,
-			"rope_parameters": {"rope_theta": 10000000.0, "partial_rotary_factor": 0.25}
-		}
-	})
-}
-
-/// Qwen3.8-Flash-Next: MoE-512 with a 16-head GDN and PLE, no checkpoint on disk yet.
-/// Keep in sync with `geom_tests::flash_cfg`.
-fn cfg_flash_next() -> Value {
-	serde_json::json!({
-		"text_config": {
-			"model_type": "qwen4_exp_text",
-			"hidden_size": 2560, "num_hidden_layers": 48, "vocab_size": 262144,
-			"hc_lowrank": 320,
-			"linear_num_key_heads": 16, "linear_num_value_heads": 48,
-			"linear_value_head_dim": 128, "linear_conv_kernel_dim": 4,
-			"output_gate_type": "sigmoid",
-			"num_attention_heads": 24, "num_key_value_heads": 2, "head_dim": 256,
-			"indexer_n_heads": 4, "indexer_head_dim": 128, "indexer_budget": 2048,
-			"indexer_compress_ratio": 4,
-			"num_experts": 512, "num_experts_per_tok": 10,
-			"moe_intermediate_size": 640, "shared_expert_intermediate_size": 640,
-			"full_attention_interval": 4, "partial_rotary_factor": 0.25,
-			"rope_parameters": {"rope_theta": 10000000.0}
-		}
-	})
-}
 
 fn plans(geom: &QwenGeom, tp: usize) -> Option<Vec<ShardPlan>> {
 	ShardPlan::new(geom, tp, 0).ok()?;
@@ -102,7 +41,7 @@ fn assert_tiles(what: &str, total: usize, ranges: &[(usize, usize)]) {
 #[test]
 fn tp_plans_reassemble_every_sharded_axis() {
 	for (family, cfg) in
-		[("qwen4", cfg_qwen4()), ("qwen35", cfg_qwen35()), ("flash-next", cfg_flash_next())]
+		[("qwen4", qwen4_cfg()), ("qwen35", qwen35_cfg()), ("flash-next", flash_cfg())]
 	{
 		for placement in [PlePlacement::Vram, PlePlacement::HostMapped] {
 			let geom = QwenGeom::from_config(&cfg, placement).unwrap();
@@ -653,7 +592,7 @@ fn checkpoints_expert_record_sets_partition_across_ranks() {
 
 #[test]
 fn flash_next_tp3_plan_is_valid_without_a_checkpoint() {
-	let geom = QwenGeom::from_config(&cfg_flash_next(), PlePlacement::Vram).unwrap();
+	let geom = QwenGeom::from_config(&flash_cfg(), PlePlacement::Vram).unwrap();
 	let ps = plans(&geom, 3).unwrap();
 	let FfnKind::Moe { n_experts, .. } = geom.ffn else { panic!("flash must be MoE") };
 	assert_eq!(

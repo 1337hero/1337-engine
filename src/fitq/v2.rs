@@ -76,7 +76,7 @@ pub(super) fn open_v2(folder: &Path) -> Result<Fitq, String> {
 			.get("sha256")
 			.and_then(Value::as_str)
 			.ok_or_else(|| format!("meta.shards[{i}]: missing sha256"))?;
-		if !is_hex64(sha) {
+		if !codec::is_lower_hex64(sha) {
 			return Err(format!("meta.shards[{i}]: sha256 is not 64 lowercase hex digits"));
 		}
 		let path = folder.join(file_name);
@@ -185,12 +185,12 @@ fn verify_integrity(
 	let stored_weights = meta
 		.get("weights_sha256")
 		.and_then(Value::as_str)
-		.filter(|s| is_hex64(s))
+		.filter(|s| codec::is_lower_hex64(s))
 		.ok_or("meta.weights_sha256: missing or not 64 lowercase hex digits")?;
 	let stored_sig = meta
 		.get("signature")
 		.and_then(Value::as_str)
-		.filter(|s| is_hex64(s))
+		.filter(|s| codec::is_lower_hex64(s))
 		.ok_or("meta.signature: missing or not 64 lowercase hex digits")?;
 
 	let tensors = obj.get("tensors").and_then(Value::as_object).ok_or("missing tensors object")?;
@@ -241,17 +241,34 @@ fn verify_integrity(
 	Ok(())
 }
 
-/// Byte span of the hex digits inside the `"signature"` string value in the manifest.
+/// Byte span of the hex digits inside `meta.signature` in the manifest text.
+///
+/// Other `"signature"` keys can sit earlier in the file (a nested
+/// `meta.hout.signature` object in the 3.50 bpw pack), so the span is the one
+/// string value that holds 64 lowercase hex digits.
 fn signature_value_span(text: &str) -> Result<(usize, usize), String> {
-	let key = text.find("\"signature\"").ok_or("meta.signature: not found in manifest text")?;
-	let colon = text[key..].find(':').map(|i| key + i).ok_or("meta.signature: missing ':'")?;
-	let open = text[colon..].find('"').map(|i| colon + i).ok_or("meta.signature: missing value")?;
-	let close =
-		text[open + 1..].find('"').map(|i| open + 1 + i).ok_or("meta.signature: unterminated value")?;
-	if close - open != 65 {
-		return Err("meta.signature: value is not 64 hex digits".to_string());
+	let key_len = "\"signature\"".len();
+	let mut found: Option<(usize, usize)> = None;
+	let mut from = 0usize;
+	while let Some(rel) = text[from..].find("\"signature\"") {
+		let key = from + rel;
+		from = key + key_len;
+		let Some(colon) = text[from..].find(':').map(|i| from + i) else { continue };
+		let after = text[colon + 1..].trim_start();
+		if !after.starts_with('"') {
+			continue;
+		}
+		let open = text.len() - after.len();
+		let Some(close_rel) = after[1..].find('"').map(|i| open + 1 + i) else { continue };
+		if !codec::is_lower_hex64(&text[open + 1..close_rel]) {
+			continue;
+		}
+		if found.is_some() {
+			return Err("meta.signature: more than one 64-hex signature string".to_string());
+		}
+		found = Some((open + 1, close_rel));
 	}
-	Ok((open + 1, close))
+	found.ok_or_else(|| "meta.signature: value is not 64 hex digits".to_string())
 }
 
 fn canonical_json(v: &Value) -> Result<String, String> {
@@ -380,10 +397,6 @@ fn parse_safetensors_header(file: &File, file_len: u64) -> Result<ShardHeader, S
 	Ok(ShardHeader { data_offset, entries })
 }
 
-fn is_hex64(s: &str) -> bool {
-	s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 fn part_span(
 	headers: &[ShardHeader], shard: usize, parts: &serde_json::Map<String, Value>, logical: &str,
 	expected_name: &str, dtype: &str, shape: &[usize],
@@ -427,48 +440,21 @@ fn dtype_itemsize(dtype: &str) -> Option<usize> {
 }
 
 fn parse_record_v2(name: &str, v: &Value, headers: &[ShardHeader]) -> Result<TensorRec, String> {
-	let o = v.as_object().ok_or_else(|| format!("tensor {name:?}: not an object"))?;
-	let kind =
-		o.get("kind").and_then(Value::as_str).ok_or_else(|| format!("tensor {name:?}: missing kind"))?;
-	let layer = o
-		.get("layer")
-		.and_then(Value::as_i64)
-		.ok_or_else(|| format!("tensor {name:?}: missing layer"))?;
-	let role = o
-		.get("role")
-		.and_then(Value::as_str)
-		.ok_or_else(|| format!("tensor {name:?}: missing role"))?
-		.to_string();
-	let shape: Vec<usize> = o
-		.get("shape")
-		.and_then(Value::as_array)
-		.filter(|a| !a.is_empty())
-		.ok_or_else(|| format!("tensor {name:?}: missing shape"))?
-		.iter()
-		.map(|x| x.as_u64().map(|n| n as usize))
-		.collect::<Option<_>>()
-		.ok_or_else(|| format!("tensor {name:?}: bad shape"))?;
+	let super::RecordMeta { obj: o, kind, layer, role, shape, parts } =
+		super::parse_record_meta(name, v)?;
+	if shape.is_empty() {
+		return Err(format!("tensor {name:?}: missing shape"));
+	}
 	let shard = o
 		.get("shard")
 		.and_then(Value::as_u64)
 		.filter(|s| *s < headers.len() as u64)
 		.map(|s| s as usize)
 		.ok_or_else(|| format!("tensor {name:?}: shard index out of range"))?;
-	let parts = o
-		.get("parts")
-		.and_then(Value::as_object)
-		.ok_or_else(|| format!("tensor {name:?}: missing parts"))?;
-
-	if !matches!(kind, "packed" | "plain8" | "int8row" | "packedrow" | "exact" | "signs") {
-		return Err(format!("tensor {name:?}: unsupported kind {kind:?}"));
-	}
 
 	let kind_rec = match kind {
 		"packed" => {
-			let code_s = o
-				.get("code")
-				.and_then(Value::as_str)
-				.ok_or_else(|| format!("tensor {name:?}: missing code"))?;
+			let code_s = super::req_str(name, o, "code")?;
 			let code = CodeType::from_str_v2(code_s)
 				.ok_or_else(|| format!("tensor {name:?}: illegal code {code_s:?} in container v2"))?;
 			let unit = parse_unit(name, o)?;
@@ -562,10 +548,7 @@ fn parse_record_v2(name: &str, v: &Value, headers: &[ShardHeader]) -> Result<Ten
 			}
 		}
 		"packedrow" => {
-			let code_s = o
-				.get("code")
-				.and_then(Value::as_str)
-				.ok_or_else(|| format!("tensor {name:?}: missing code"))?;
+			let code_s = super::req_str(name, o, "code")?;
 			let code = CodeType::from_str_v2(code_s)
 				.ok_or_else(|| format!("tensor {name:?}: illegal code {code_s:?} in container v2"))?;
 			let unit = parse_unit(name, o)?;
@@ -594,10 +577,7 @@ fn parse_record_v2(name: &str, v: &Value, headers: &[ShardHeader]) -> Result<Ten
 			}
 		}
 		"exact" => {
-			let dtype = o
-				.get("dtype")
-				.and_then(Value::as_str)
-				.ok_or_else(|| format!("tensor {name:?}: missing dtype"))?;
+			let dtype = super::req_str(name, o, "dtype")?;
 			if dtype_itemsize(dtype).is_none() {
 				return Err(format!("tensor {name:?}: unknown exact dtype {dtype:?}"));
 			}
@@ -633,7 +613,7 @@ fn parse_record_v2(name: &str, v: &Value, headers: &[ShardHeader]) -> Result<Ten
 				)?,
 			}
 		}
-		_ => unreachable!(),
+		other => return Err(format!("tensor {name:?}: unsupported kind {other:?}")),
 	};
 
 	Ok(TensorRec { name: name.to_string(), layer, role, shape, kind: kind_rec })
@@ -944,6 +924,52 @@ pub(crate) mod tests {
 				}
 			}
 		}
+	}
+
+	#[test]
+	fn signature_span_ignores_a_nested_signature_object() {
+		let sig = "a".repeat(64);
+		let text = format!(
+			"{{\"meta\":{{\"hout\":{{\"signature\":{{\"builder\":\"fitq.budget.fisher_hout\"}}}}}},\"signature\":\"{sig}\"}}}}"
+		);
+		let (start, end) = signature_value_span(&text).unwrap();
+		assert_eq!(&text[start..end], sig);
+
+		let two = format!("{text}\"signature\":\"{sig}\"");
+		assert!(signature_value_span(&two).unwrap_err().contains("more than one"));
+	}
+
+	#[test]
+	fn opens_manifest_with_a_nested_signature_before_meta_signature() {
+		let dir = tmp("nested_sig");
+		let mut parts = BTreeMap::new();
+		let raw = vec![0u8; 256];
+		parts.insert("n".to_string(), ("BF16".to_string(), vec![4, 32], raw));
+		let mut tensors = serde_json::Map::new();
+		tensors.insert(
+			"n".to_string(),
+			serde_json::json!({
+				"kind": "exact", "layer": -1, "role": "norm", "shape": [4, 32],
+				"dtype": "BF16", "shard": 0, "parts": {"data": "n"}
+			}),
+		);
+		write_valid_v2_folder(&dir, &serde_json::Map::new(), tensors, &parts);
+
+		let path = dir.join(MANIFEST);
+		let text = std::fs::read_to_string(&path).unwrap();
+		let (start, end) = signature_value_span(&text).unwrap();
+		let key = text[..start].rfind("\"signature\"").unwrap();
+		let mut spliced = String::new();
+		spliced.push_str(&text[..key]);
+		spliced.push_str("\"hout\":{\"signature\":{\"builder\":\"fitq.budget.fisher_hout\"}},");
+		spliced.push_str(&text[key..start]);
+		spliced.push_str(&"0".repeat(64));
+		spliced.push_str(&text[end..]);
+		let (s2, e2) = signature_value_span(&spliced).unwrap();
+		let sig = codec::sha256_hex(spliced.as_bytes());
+		spliced.replace_range(s2..e2, &sig);
+		std::fs::write(&path, spliced).unwrap();
+		Fitq::open(&dir).expect("nested signature object must not shadow meta.signature");
 	}
 
 	#[test]

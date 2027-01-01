@@ -34,7 +34,7 @@ fn indexer_budget_groups_round_up_like_the_kernels() {
 	assert_eq!(idx_budget_groups(0, 4), 0);
 }
 
-fn qwen4_cfg() -> Value {
+pub(super) fn qwen4_cfg() -> Value {
 	serde_json::json!({
 					"model_type": "qwen4_moe",
 					"text_config": {
@@ -57,7 +57,7 @@ fn qwen4_cfg() -> Value {
 	})
 }
 
-fn flash_cfg() -> Value {
+pub(super) fn flash_cfg() -> Value {
 	serde_json::json!({
 					"text_config": {
 									"model_type": "qwen4_exp_text",
@@ -77,7 +77,7 @@ fn flash_cfg() -> Value {
 	})
 }
 
-fn qwen35_cfg() -> Value {
+pub(super) fn qwen35_cfg() -> Value {
 	serde_json::json!({
 					"model_type": "qwen3_5",
 					"text_config": {

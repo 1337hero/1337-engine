@@ -230,6 +230,14 @@ pub fn silu(x: f32) -> f32 {
 	x / (1.0 + (-x).exp())
 }
 
+pub fn sigmoid_f64(x: f64) -> f64 {
+	1.0 / (1.0 + (-x).exp())
+}
+
+pub fn silu_f64(x: f64) -> f64 {
+	x / (1.0 + (-x).exp())
+}
+
 pub fn softplus(x: f32) -> f32 {
 	const LINEAR_THRESHOLD: f32 = 20.0;
 	if x > LINEAR_THRESHOLD { x } else { x.exp().ln_1p() }
@@ -258,36 +266,7 @@ pub fn argsort_desc(values: &[f32]) -> Vec<usize> {
 	idx
 }
 
-fn round_shift(v: u32, shift: u32) -> u32 {
-	let q = v >> shift;
-	let rem = v & ((1 << shift) - 1);
-	let half = 1 << (shift - 1);
-	if rem > half || (rem == half && q & 1 == 1) { q + 1 } else { q }
-}
-
-pub fn f32_to_f16_rne_bits(x: f32) -> u16 {
-	let b = x.to_bits();
-	let sign = ((b >> 16) & 0x8000) as u16;
-	let exp = ((b >> 23) & 0xff) as i32;
-	let man = b & 0x7f_ffff;
-	if exp == 0xff {
-		let nan = if man != 0 { 0x200 } else { 0 };
-		return sign | 0x7c00 | nan;
-	}
-	let e = exp - 127 + 15;
-	if e >= 0x1f {
-		return sign | 0x7c00;
-	}
-	if e <= 0 {
-		if e < -10 {
-			return sign;
-		}
-		let full = man | 0x80_0000;
-		return sign | round_shift(full, (14 - e) as u32) as u16;
-	}
-	let bits = ((e as u32) << 10) + round_shift(man, 13);
-	sign | bits.min(0x7c00) as u16
-}
+pub(crate) use crate::fitq::codec::f32_to_f16_rne_bits;
 
 pub struct Gaussian {
 	state: u64,

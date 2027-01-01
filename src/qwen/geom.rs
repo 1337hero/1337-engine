@@ -2,7 +2,8 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::fitq::codec::sha256_hex;
+use crate::chat::{ModelFamily, config_model_type};
+use crate::fitq::codec::{is_hex64, sha256_hex};
 use crate::fitq::{Fitq, RecordKind};
 
 /// Identity of the target checkpoint a drafter is anchored to. FITQ records the same pair in a
@@ -21,10 +22,6 @@ pub struct TargetAnchor {
 /// container wrapper.
 pub(crate) fn anchor_model_type(cfg: &Value, derived: &str) -> String {
 	cfg.get("model_type").and_then(Value::as_str).unwrap_or(derived).to_string()
-}
-
-fn is_hex64(s: &str) -> bool {
-	s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Read a checkpoint anchor from `meta` at `path` (e.g. `["drafter", "target"]` or `["model"]`).
@@ -239,12 +236,7 @@ pub fn group_range(total: usize, tp: usize, rank: usize) -> (usize, usize) {
 impl QwenGeom {
 	pub fn from_config(cfg: &Value, ple_placement: PlePlacement) -> Result<Self, String> {
 		let t = cfg.get("text_config").unwrap_or(cfg);
-		let model_type = t
-			.get("model_type")
-			.and_then(Value::as_str)
-			.or_else(|| cfg.get("model_type").and_then(Value::as_str))
-			.ok_or("config.json: missing model_type")?
-			.to_string();
+		let (family, model_type) = config_model_type(cfg)?;
 
 		let req_usize = |k: &str| -> Result<usize, String> {
 			t.get(k)
@@ -253,13 +245,8 @@ impl QwenGeom {
 				.ok_or_else(|| format!("config.json: missing or non-integer {k:?}"))
 		};
 
-		let is_qwen4 =
-			matches!(model_type.as_str(), "qwen4_moe" | "qwen4_moe_text" | "qwen4_exp" | "qwen4_exp_text");
-		let is_qwen35 =
-			matches!(model_type.as_str(), "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text");
-		if !is_qwen4 && !is_qwen35 {
-			return Err(format!("unsupported model_type {model_type:?}"));
-		}
+		let is_qwen4 = family == ModelFamily::Qwen4;
+		let is_qwen35 = family == ModelFamily::Qwen35;
 
 		let hidden = req_usize("hidden_size")?;
 		let n_layers = req_usize("num_hidden_layers")?;

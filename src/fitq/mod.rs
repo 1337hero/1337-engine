@@ -639,20 +639,30 @@ fn parse_span(
 	Ok(Span { shard: 0, offset, len: len_u64 as usize })
 }
 
-fn parse_record(name: &str, v: &Value, payload_len: u64) -> Result<TensorRec, String> {
-	let o = v.as_object().ok_or_else(|| format!("tensor {name:?}: not an object"))?;
-	let kind_str =
-		o.get("kind").and_then(Value::as_str).ok_or_else(|| format!("tensor {name:?}: missing kind"))?;
-	let layer = o
+pub(super) struct RecordMeta<'a> {
+	pub obj: &'a serde_json::Map<String, Value>,
+	pub kind: &'a str,
+	pub layer: i64,
+	pub role: String,
+	pub shape: Vec<usize>,
+	pub parts: &'a serde_json::Map<String, Value>,
+}
+
+pub(super) fn req_str<'a>(
+	name: &str, obj: &'a serde_json::Map<String, Value>, field: &str,
+) -> Result<&'a str, String> {
+	obj.get(field).and_then(Value::as_str).ok_or_else(|| format!("tensor {name:?}: missing {field}"))
+}
+
+pub(super) fn parse_record_meta<'a>(name: &str, v: &'a Value) -> Result<RecordMeta<'a>, String> {
+	let obj = v.as_object().ok_or_else(|| format!("tensor {name:?}: not an object"))?;
+	let kind = req_str(name, obj, "kind")?;
+	let layer = obj
 		.get("layer")
 		.and_then(Value::as_i64)
 		.ok_or_else(|| format!("tensor {name:?}: missing layer"))?;
-	let role = o
-		.get("role")
-		.and_then(Value::as_str)
-		.ok_or_else(|| format!("tensor {name:?}: missing role"))?
-		.to_string();
-	let shape: Vec<usize> = o
+	let role = req_str(name, obj, "role")?.to_string();
+	let shape: Vec<usize> = obj
 		.get("shape")
 		.and_then(Value::as_array)
 		.ok_or_else(|| format!("tensor {name:?}: missing shape"))?
@@ -660,17 +670,19 @@ fn parse_record(name: &str, v: &Value, payload_len: u64) -> Result<TensorRec, St
 		.map(|x| x.as_u64().map(|n| n as usize))
 		.collect::<Option<_>>()
 		.ok_or_else(|| format!("tensor {name:?}: bad shape"))?;
-	let parts = o
+	let parts = obj
 		.get("parts")
 		.and_then(Value::as_object)
 		.ok_or_else(|| format!("tensor {name:?}: missing parts"))?;
+	Ok(RecordMeta { obj, kind, layer, role, shape, parts })
+}
+
+fn parse_record(name: &str, v: &Value, payload_len: u64) -> Result<TensorRec, String> {
+	let RecordMeta { obj: o, kind: kind_str, layer, role, shape, parts } = parse_record_meta(name, v)?;
 
 	let kind = match kind_str {
 		"packed" => {
-			let code_s = o
-				.get("code")
-				.and_then(Value::as_str)
-				.ok_or_else(|| format!("tensor {name:?}: missing code"))?;
+			let code_s = req_str(name, o, "code")?;
 			let code = CodeType::from_str(code_s)
 				.ok_or_else(|| format!("tensor {name:?}: unknown code {code_s:?}"))?;
 			let unit =
@@ -712,10 +724,7 @@ fn parse_record(name: &str, v: &Value, payload_len: u64) -> Result<TensorRec, St
 			u8_part: parse_span(parts, "u8", payload_len)?,
 		},
 		"packedrow" => {
-			let code_s = o
-				.get("code")
-				.and_then(Value::as_str)
-				.ok_or_else(|| format!("tensor {name:?}: missing code"))?;
+			let code_s = req_str(name, o, "code")?;
 			let code = CodeType::from_str(code_s)
 				.ok_or_else(|| format!("tensor {name:?}: unknown code {code_s:?}"))?;
 			let unit =
@@ -729,11 +738,7 @@ fn parse_record(name: &str, v: &Value, payload_len: u64) -> Result<TensorRec, St
 			}
 		}
 		"exact" => RecordKind::Exact {
-			dtype: o
-				.get("dtype")
-				.and_then(Value::as_str)
-				.ok_or_else(|| format!("tensor {name:?}: missing dtype"))?
-				.to_string(),
+			dtype: req_str(name, o, "dtype")?.to_string(),
 			data: parse_span(parts, "data", payload_len)?,
 		},
 		"signs" => RecordKind::Signs {

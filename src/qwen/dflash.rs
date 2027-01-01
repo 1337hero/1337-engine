@@ -674,42 +674,9 @@ impl DFlash2Drafter {
 		// and `w`'s tiled weights and scales live on `r.dev`.
 		unsafe {
 			if rows <= 16 {
-				if w.s_row.is_f32() {
-					hip::fk_plain8_tiled_f32(
-						r.s,
-						w.u8_w.ptr(),
-						w.s_row.ptr_f32(),
-						xq,
-						xd,
-						xs,
-						0,
-						y,
-						w.rows as i64,
-						w.cols as i32,
-						rows as i32,
-						w.rows as i32,
-					);
-				} else {
-					hip::fk_plain8_tiled(
-						r.s,
-						w.u8_w.ptr(),
-						w.s_row.ptr_u16(),
-						xq,
-						xd,
-						xs,
-						0,
-						y,
-						w.rows as i64,
-						w.cols as i32,
-						rows as i32,
-						w.rows as i32,
-					);
-				}
-			} else if w.s_row.is_f32() {
-				hip::fk_plain8_tiled_m64_f32(
+				w.s_row.plain8_tiled(
 					r.s,
 					w.u8_w.ptr(),
-					w.s_row.ptr_f32(),
 					xq,
 					xd,
 					xs,
@@ -721,10 +688,9 @@ impl DFlash2Drafter {
 					w.rows as i32,
 				);
 			} else {
-				hip::fk_plain8_tiled_m64(
+				w.s_row.plain8_tiled_m64(
 					r.s,
 					w.u8_w.ptr(),
-					w.s_row.ptr_u16(),
 					xq,
 					xd,
 					xs,

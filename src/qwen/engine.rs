@@ -15,8 +15,8 @@ use crate::qwen::geom::{
 	AttnKind, FfnKind, IDX_SEL_STRIDE, MoeShardMode, PlePlacement, QwenGeom, ResidualKind, ShardPlan,
 };
 use crate::qwen::weights::{
-	HcWeights, PairedProj, Plain8Dev, ProjDev, QwenRankWeights, ResidualWeights, load_all_ranks,
-	load_ple_hash_meta_at,
+	HcWeights, MoeWeights, PairedProj, Plain8Dev, ProjDev, QwenRankWeights, ResidualWeights,
+	SharedExpertWeights, load_all_ranks, load_ple_hash_meta_at,
 };
 use crate::sampler::{Rng, SampleParams, sample_from_top_candidates};
 use crate::sched::{Error, RowOut, SampleTopK, ServeBackend, StepMode};
@@ -1779,33 +1779,17 @@ impl QwenEngine {
 		unsafe {
 			if quantize && w.rot_in == 128 && b <= 16 {
 				let sptr = w.sign_in.as_ref().map_or(std::ptr::null(), |b| b.ptr());
-				if w.s_row.is_f32() {
-					hip::fk_plain8_tiled_had128_f32(
-						r.s,
-						w.u8_w.ptr(),
-						w.s_row.ptr_f32(),
-						x,
-						sptr,
-						y,
-						w.rows as i64,
-						w.cols as i32,
-						b as i32,
-						y_stride as i32,
-					);
-				} else {
-					hip::fk_plain8_tiled_had128(
-						r.s,
-						w.u8_w.ptr(),
-						w.s_row.ptr_u16(),
-						x,
-						sptr,
-						y,
-						w.rows as i64,
-						w.cols as i32,
-						b as i32,
-						y_stride as i32,
-					);
-				}
+				w.s_row.plain8_tiled_had128(
+					r.s,
+					w.u8_w.ptr(),
+					x,
+					sptr,
+					y,
+					w.rows as i64,
+					w.cols as i32,
+					b as i32,
+					y_stride as i32,
+				);
 			} else {
 				if quantize {
 					let sptr = w.sign_in.as_ref().map_or(std::ptr::null(), |b| b.ptr());
@@ -1823,42 +1807,9 @@ impl QwenEngine {
 					);
 				}
 				if b <= 16 {
-					if w.s_row.is_f32() {
-						hip::fk_plain8_tiled_f32(
-							r.s,
-							w.u8_w.ptr(),
-							w.s_row.ptr_f32(),
-							r.xq.ptr(),
-							r.xd.ptr(),
-							xs,
-							0,
-							y,
-							w.rows as i64,
-							w.cols as i32,
-							b as i32,
-							y_stride as i32,
-						);
-					} else {
-						hip::fk_plain8_tiled(
-							r.s,
-							w.u8_w.ptr(),
-							w.s_row.ptr_u16(),
-							r.xq.ptr(),
-							r.xd.ptr(),
-							xs,
-							0,
-							y,
-							w.rows as i64,
-							w.cols as i32,
-							b as i32,
-							y_stride as i32,
-						);
-					}
-				} else if w.s_row.is_f32() {
-					hip::fk_plain8_tiled_m64_f32(
+					w.s_row.plain8_tiled(
 						r.s,
 						w.u8_w.ptr(),
-						w.s_row.ptr_f32(),
 						r.xq.ptr(),
 						r.xd.ptr(),
 						xs,
@@ -1870,10 +1821,9 @@ impl QwenEngine {
 						y_stride as i32,
 					);
 				} else {
-					hip::fk_plain8_tiled_m64(
+					w.s_row.plain8_tiled_m64(
 						r.s,
 						w.u8_w.ptr(),
-						w.s_row.ptr_u16(),
 						r.xq.ptr(),
 						r.xd.ptr(),
 						xs,
@@ -2124,119 +2074,60 @@ impl QwenEngine {
 					None => (std::ptr::null(), 0, 0),
 				};
 				let (q_sign, q_xq, q_xd, q_xtot, q_xs) = next_q;
-				let ret = if hc.w_down.s_row.is_f32() {
-					hip::fk_hc_du_combine_f32(
-						r.s,
-						r.h4.ptr(),
-						hc.hc_norm.ptr(),
-						hc.w_inject.ptr(),
-						down_sin,
-						r.hc_normed.ptr(),
-						r.hc_inj.ptr(),
-						r.xq.ptr(),
-						r.xd.ptr(),
-						xs,
-						r.own_out.ptr(),
-						r.p2p.bf16_scratch.ptr(),
-						r.p2p.bf16_flags.ptr(),
-						r.p2p.bf16_recv_seq.ptr(),
-						rank_idx as i32,
-						tp as i32,
-						b as i32,
-						hip::P2P_DEFAULT_SPIN,
-						r.err.ptr(),
-						hc.w_down.u8_w.ptr(),
-						hc.w_down.s_row.ptr_f32(),
-						r.hc_lora.ptr(),
-						hc_rank,
-						hc_dim,
-						r.hc_down_ready.ptr(),
-						r.hc_down_produced.ptr(),
-						r.hc_down_consumed.ptr(),
-						r.hc_lora_done.ptr(),
-						r.hc_lora_ack.ptr(),
-						hc.w_up.u8_w.ptr(),
-						hc.w_up.s_row.ptr_f32(),
-						up_sout,
-						down_sout,
-						up_sin,
-						p_sout,
-						p_had,
-						r.own_out.ptr(),
-						r.p2p.bf16_push_seq.ptr(),
-						r.p2p.bf16_arrival.ptr(),
-						r.p2p.bf16_row_hash.ptr(),
-						r.p2p.peer_bf16_scratch[0],
-						r.p2p.peer_bf16_flags[0],
-						r.p2p.peer_bf16_scratch[1],
-						r.p2p.peer_bf16_flags[1],
-						p_on,
-						r.mixed.ptr(),
-						h,
-						q_sign,
-						q_xq,
-						q_xd,
-						q_xtot,
-						q_xs,
-						r.quant_done.ptr(),
-					)
-				} else {
-					hip::fk_hc_du_combine(
-						r.s,
-						r.h4.ptr(),
-						hc.hc_norm.ptr(),
-						hc.w_inject.ptr(),
-						down_sin,
-						r.hc_normed.ptr(),
-						r.hc_inj.ptr(),
-						r.xq.ptr(),
-						r.xd.ptr(),
-						xs,
-						r.own_out.ptr(),
-						r.p2p.bf16_scratch.ptr(),
-						r.p2p.bf16_flags.ptr(),
-						r.p2p.bf16_recv_seq.ptr(),
-						rank_idx as i32,
-						tp as i32,
-						b as i32,
-						hip::P2P_DEFAULT_SPIN,
-						r.err.ptr(),
-						hc.w_down.u8_w.ptr(),
-						hc.w_down.s_row.ptr_u16(),
-						r.hc_lora.ptr(),
-						hc_rank,
-						hc_dim,
-						r.hc_down_ready.ptr(),
-						r.hc_down_produced.ptr(),
-						r.hc_down_consumed.ptr(),
-						r.hc_lora_done.ptr(),
-						r.hc_lora_ack.ptr(),
-						hc.w_up.u8_w.ptr(),
-						hc.w_up.s_row.ptr_u16(),
-						up_sout,
-						down_sout,
-						up_sin,
-						p_sout,
-						p_had,
-						r.own_out.ptr(),
-						r.p2p.bf16_push_seq.ptr(),
-						r.p2p.bf16_arrival.ptr(),
-						r.p2p.bf16_row_hash.ptr(),
-						r.p2p.peer_bf16_scratch[0],
-						r.p2p.peer_bf16_flags[0],
-						r.p2p.peer_bf16_scratch[1],
-						r.p2p.peer_bf16_flags[1],
-						p_on,
-						r.mixed.ptr(),
-						h,
-						q_sign,
-						q_xq,
-						q_xd,
-						q_xtot,
-						q_xs,
-						r.quant_done.ptr(),
-					)
-				};
+				let ret = hc.w_down.s_row.hc_du_combine(
+					&hc.w_up.s_row,
+					r.s,
+					r.h4.ptr(),
+					hc.hc_norm.ptr(),
+					hc.w_inject.ptr(),
+					down_sin,
+					r.hc_normed.ptr(),
+					r.hc_inj.ptr(),
+					r.xq.ptr(),
+					r.xd.ptr(),
+					xs,
+					r.own_out.ptr(),
+					r.p2p.bf16_scratch.ptr(),
+					r.p2p.bf16_flags.ptr(),
+					r.p2p.bf16_recv_seq.ptr(),
+					rank_idx as i32,
+					tp as i32,
+					b as i32,
+					hip::P2P_DEFAULT_SPIN,
+					r.err.ptr(),
+					hc.w_down.u8_w.ptr(),
+					r.hc_lora.ptr(),
+					hc_rank,
+					hc_dim,
+					r.hc_down_ready.ptr(),
+					r.hc_down_produced.ptr(),
+					r.hc_down_consumed.ptr(),
+					r.hc_lora_done.ptr(),
+					r.hc_lora_ack.ptr(),
+					hc.w_up.u8_w.ptr(),
+					up_sout,
+					down_sout,
+					up_sin,
+					p_sout,
+					p_had,
+					r.own_out.ptr(),
+					r.p2p.bf16_push_seq.ptr(),
+					r.p2p.bf16_arrival.ptr(),
+					r.p2p.bf16_row_hash.ptr(),
+					r.p2p.peer_bf16_scratch[0],
+					r.p2p.peer_bf16_flags[0],
+					r.p2p.peer_bf16_scratch[1],
+					r.p2p.peer_bf16_flags[1],
+					p_on,
+					r.mixed.ptr(),
+					h,
+					q_sign,
+					q_xq,
+					q_xd,
+					q_xtot,
+					q_xs,
+					r.quant_done.ptr(),
+				);
 				if ret >= 0 {
 					return ret != 0;
 				}
@@ -2314,219 +2205,404 @@ impl QwenEngine {
 					);
 				}
 			} else {
-				hip::fk_hc_norm_quant_inject(
-					r.s,
-					r.h4.ptr(),
-					hc.hc_norm.ptr(),
-					hc.w_inject.ptr(),
+				Self::launch_hc_norm_quant_inject(
+					r,
+					hc,
 					down_sin,
-					r.hc_normed.ptr(),
-					r.hc_inj.ptr(),
-					r.xq.ptr(),
-					r.xd.ptr(),
 					std::ptr::null_mut(),
 					xs,
 					h,
-					hc.w_down.rot_in as i32,
 					b as i32,
 					geom.rms_norm_eps,
 				);
 			}
 			if b >= 64 {
-				if hc.w_down.s_row.is_f32() {
-					hip::fk_plain8_tiled_m64_f32(
-						r.s,
-						hc.w_down_tiled.ptr(),
-						hc.w_down.s_row.ptr_f32(),
-						r.xq.ptr(),
-						r.xd.ptr(),
-						xs,
-						0,
-						r.hc_lora.ptr(),
-						hc_rank as i64,
-						hc_dim,
-						b as i32,
-						hc_rank,
-					);
-				} else {
-					hip::fk_plain8_tiled_m64(
-						r.s,
-						hc.w_down_tiled.ptr(),
-						hc.w_down.s_row.ptr_u16(),
-						r.xq.ptr(),
-						r.xd.ptr(),
-						xs,
-						0,
-						r.hc_lora.ptr(),
-						hc_rank as i64,
-						hc_dim,
-						b as i32,
-						hc_rank,
-					);
-				}
-			} else if hc.w_down.s_row.is_f32() {
-				hip::fk_plain8_sdot4_f32(
+				hc.w_down.s_row.plain8_tiled_m64(
 					r.s,
-					hc.w_down.u8_w.ptr(),
-					hc.w_down.s_row.ptr_f32(),
+					hc.w_down_tiled.ptr(),
 					r.xq.ptr(),
 					r.xd.ptr(),
 					xs,
+					0,
 					r.hc_lora.ptr(),
-					hc_rank,
+					hc_rank as i64,
 					hc_dim,
 					b as i32,
 					hc_rank,
 				);
 			} else {
-				hip::fk_plain8_sdot4(
-					r.s,
-					hc.w_down.u8_w.ptr(),
-					hc.w_down.s_row.ptr_u16(),
-					r.xq.ptr(),
-					r.xd.ptr(),
-					xs,
-					r.hc_lora.ptr(),
-					hc_rank,
-					hc_dim,
-					b as i32,
-					hc_rank,
-				);
+				Self::launch_hc_w_down_sdot4(r, hc, xs, hc_rank, hc_dim, b as i32);
 			}
 			let mut q_on = false;
 			if can_fuse_lora {
 				let (q_sign, q_xq, q_xd, q_xtot, q_xs) = next_q;
-				q_on = if hc.w_up.s_row.is_f32() {
-					hip::fk_hc_lora_up_combine_f32(
-						r.s,
-						hc.w_up.u8_w.ptr(),
-						hc.w_up.s_row.ptr_f32(),
-						up_sout,
-						r.hc_lora.ptr(),
-						down_sout,
-						up_sin,
-						r.hc_normed.ptr(),
-						r.mixed.ptr(),
-						h,
-						hc_rank,
-						b as i32,
-						q_sign,
-						q_xq,
-						q_xd,
-						q_xtot,
-						q_xs,
-						r.quant_done.ptr(),
-						hip::P2P_DEFAULT_SPIN,
-						r.err.ptr(),
-					)
-				} else {
-					hip::fk_hc_lora_up_combine(
-						r.s,
-						hc.w_up.u8_w.ptr(),
-						hc.w_up.s_row.ptr_u16(),
-						up_sout,
-						r.hc_lora.ptr(),
-						down_sout,
-						up_sin,
-						r.hc_normed.ptr(),
-						r.mixed.ptr(),
-						h,
-						hc_rank,
-						b as i32,
-						q_sign,
-						q_xq,
-						q_xd,
-						q_xtot,
-						q_xs,
-						r.quant_done.ptr(),
-						hip::P2P_DEFAULT_SPIN,
-						r.err.ptr(),
-					)
-				} != 0;
-			} else {
-				hip::fk_hc_lora_act_quant(
+				q_on = hc.w_up.s_row.hc_lora_up_combine(
 					r.s,
+					hc.w_up.u8_w.ptr(),
+					up_sout,
 					r.hc_lora.ptr(),
 					down_sout,
 					up_sin,
-					r.xq.ptr(),
-					r.xd.ptr(),
-					r.xtot.ptr(),
-					xs,
+					r.hc_normed.ptr(),
+					r.mixed.ptr(),
+					h,
 					hc_rank,
-					hc.w_down.rot_out as i32,
-					hc.w_up.rot_in as i32,
 					b as i32,
-				);
+					q_sign,
+					q_xq,
+					q_xd,
+					q_xtot,
+					q_xs,
+					r.quant_done.ptr(),
+					hip::P2P_DEFAULT_SPIN,
+					r.err.ptr(),
+				) != 0;
+			} else {
+				Self::launch_hc_lora_act_quant(r, hc, down_sout, up_sin, xs, hc_rank, b as i32);
 				if b >= 64 {
-					if hc.w_up.s_row.is_f32() {
-						hip::fk_plain8_tiled_m64_f32(
-							r.s,
-							hc.w_up_tiled.ptr(),
-							hc.w_up.s_row.ptr_f32(),
-							r.xq.ptr(),
-							r.xd.ptr(),
-							xs,
-							0,
-							r.hc_mix_w.ptr(),
-							hc_dim as i64,
-							hc_rank,
-							b as i32,
-							hc_dim,
-						);
-					} else {
-						hip::fk_plain8_tiled_m64(
-							r.s,
-							hc.w_up_tiled.ptr(),
-							hc.w_up.s_row.ptr_u16(),
-							r.xq.ptr(),
-							r.xd.ptr(),
-							xs,
-							0,
-							r.hc_mix_w.ptr(),
-							hc_dim as i64,
-							hc_rank,
-							b as i32,
-							hc_dim,
-						);
-					}
+					hc.w_up.s_row.plain8_tiled_m64(
+						r.s,
+						hc.w_up_tiled.ptr(),
+						r.xq.ptr(),
+						r.xd.ptr(),
+						xs,
+						0,
+						r.hc_mix_w.ptr(),
+						hc_dim as i64,
+						hc_rank,
+						b as i32,
+						hc_dim,
+					);
 					if hc.w_up.rot_out == 128 {
 						hip::fk_had_out128(r.s, r.hc_mix_w.ptr(), up_sout, hc_dim, b as i32, hc_dim);
 					}
 					hip::fk_hc_mix_combine(r.s, r.hc_mix_w.ptr(), r.hc_normed.ptr(), r.mixed.ptr(), h, b as i32);
-				} else if hc.w_up.s_row.is_f32() {
-					hip::fk_hc_up_combine_f32(
-						r.s,
-						hc.w_up.u8_w.ptr(),
-						hc.w_up.s_row.ptr_f32(),
-						up_sout,
-						r.xq.ptr(),
-						r.xd.ptr(),
-						xs,
-						r.hc_normed.ptr(),
-						r.mixed.ptr(),
-						h,
-						hc_rank,
-						b as i32,
-					);
 				} else {
-					hip::fk_hc_up_combine(
-						r.s,
-						hc.w_up.u8_w.ptr(),
-						hc.w_up.s_row.ptr_u16(),
-						up_sout,
-						r.xq.ptr(),
-						r.xd.ptr(),
-						xs,
-						r.hc_normed.ptr(),
-						r.mixed.ptr(),
-						h,
-						hc_rank,
-						b as i32,
-					);
+					Self::launch_hc_up_combine(r, hc, up_sout, xs, h, hc_rank, b as i32);
 				}
 			}
 			q_on
+		}
+	}
+
+	/// # Safety
+	/// All buffers referenced on `r` and `hc` must live on `r.dev` and match `h`/`b`.
+	#[allow(clippy::too_many_arguments)]
+	pub(super) unsafe fn launch_hc_norm_quant_inject(
+		r: &RankState, hc: &HcWeights, down_sin: *const u32, xtot: *mut f32, xs: i32, h: i32, b: i32,
+		eps: f32,
+	) {
+		// SAFETY: caller guarantees device buffers on `r.dev` match `h` and `b`.
+		unsafe {
+			hip::fk_hc_norm_quant_inject(
+				r.s,
+				r.h4.ptr(),
+				hc.hc_norm.ptr(),
+				hc.w_inject.ptr(),
+				down_sin,
+				r.hc_normed.ptr(),
+				r.hc_inj.ptr(),
+				r.xq.ptr(),
+				r.xd.ptr(),
+				xtot,
+				xs,
+				h,
+				hc.w_down.rot_in as i32,
+				b,
+				eps,
+			);
+		}
+	}
+
+	/// # Safety
+	/// All buffers referenced on `r` and `hc` must live on `r.dev` and match `hc_rank`/`hc_dim`/`b`.
+	pub(super) unsafe fn launch_hc_w_down_sdot4(
+		r: &RankState, hc: &HcWeights, xs: i32, hc_rank: i32, hc_dim: i32, b: i32,
+	) {
+		// SAFETY: caller guarantees device buffers on `r.dev` match `hc_rank`, `hc_dim`, and `b`.
+		unsafe {
+			hc.w_down.s_row.plain8_sdot4(
+				r.s,
+				hc.w_down.u8_w.ptr(),
+				r.xq.ptr(),
+				r.xd.ptr(),
+				xs,
+				r.hc_lora.ptr(),
+				hc_rank,
+				hc_dim,
+				b,
+				hc_rank,
+			);
+		}
+	}
+
+	/// # Safety
+	/// All buffers referenced on `r` and `hc` must live on `r.dev` and match `hc_rank`/`b`.
+	pub(super) unsafe fn launch_hc_lora_act_quant(
+		r: &RankState, hc: &HcWeights, down_sout: *const u32, up_sin: *const u32, xs: i32, hc_rank: i32,
+		b: i32,
+	) {
+		// SAFETY: caller guarantees device buffers on `r.dev` match `hc_rank` and `b`.
+		unsafe {
+			hip::fk_hc_lora_act_quant(
+				r.s,
+				r.hc_lora.ptr(),
+				down_sout,
+				up_sin,
+				r.xq.ptr(),
+				r.xd.ptr(),
+				r.xtot.ptr(),
+				xs,
+				hc_rank,
+				hc.w_down.rot_out as i32,
+				hc.w_up.rot_in as i32,
+				b,
+			);
+		}
+	}
+
+	/// # Safety
+	/// All buffers referenced on `r` and `hc` must live on `r.dev` and match `h`/`hc_rank`/`b`.
+	pub(super) unsafe fn launch_hc_up_combine(
+		r: &RankState, hc: &HcWeights, up_sout: *const u32, xs: i32, h: i32, hc_rank: i32, b: i32,
+	) {
+		// SAFETY: caller guarantees device buffers on `r.dev` match `h`, `hc_rank`, and `b`.
+		unsafe {
+			hc.w_up.s_row.hc_up_combine(
+				r.s,
+				hc.w_up.u8_w.ptr(),
+				up_sout,
+				r.xq.ptr(),
+				r.xd.ptr(),
+				xs,
+				r.hc_normed.ptr(),
+				r.mixed.ptr(),
+				h,
+				hc_rank,
+				b,
+			);
+		}
+	}
+
+	/// # Safety
+	/// All buffers referenced on `r` and `moe` must live on `r.dev` and match the MoE dimensions.
+	pub(super) unsafe fn launch_moe_router(
+		r: &RankState, moe: &MoeWeights, hidden: i32, n_experts: i32, b: i32,
+	) {
+		// SAFETY: caller guarantees device buffers on `r.dev`.
+		unsafe {
+			hip::fk_bf16_gemm(
+				r.s,
+				moe.router.ptr(),
+				r.mixed.ptr(),
+				r.router_logits.ptr(),
+				n_experts,
+				hidden,
+				b,
+				n_experts,
+			);
+		}
+	}
+
+	/// # Safety
+	/// All buffers referenced on `r` and `moe` must live on `r.dev` and match the MoE dimensions.
+	pub(super) unsafe fn launch_moe_route(
+		r: &RankState, moe: &MoeWeights, n_experts: i32, top_k: i32, b: i32,
+	) {
+		// SAFETY: caller guarantees device buffers on `r.dev`.
+		unsafe {
+			hip::fk_moe_route(
+				r.s,
+				r.router_logits.ptr(),
+				r.moe_tok_idx.ptr(),
+				r.moe_exp_ids.ptr(),
+				r.moe_weights.ptr(),
+				b,
+				n_experts,
+				top_k,
+				moe.expert_offset as i32,
+				(moe.expert_offset + moe.n_local_experts) as i32,
+			);
+		}
+	}
+
+	/// # Safety
+	/// All buffers referenced on `r` and `moe` must live on `r.dev` and match the MoE dimensions.
+	pub(super) unsafe fn launch_moe_pairs_gu(
+		r: &RankState, moe: &MoeWeights, gu_rows: i32, hidden: i32, n_pairs: i32, xs: i32,
+	) {
+		// SAFETY: caller guarantees device buffers on `r.dev`.
+		unsafe {
+			hip::fk_moe_pairs(
+				r.s,
+				moe.gu_streams.ptr(),
+				moe.gu_word_off.ptr(),
+				moe.gu_is_t6.ptr(),
+				moe.gu_srow.ptr(),
+				moe.gu_units.ptr(),
+				gu_rows,
+				hidden,
+				n_pairs,
+				r.moe_tok_idx.ptr(),
+				r.moe_exp_ids.ptr(),
+				r.xq.ptr(),
+				r.xd.ptr(),
+				r.xtot.ptr(),
+				xs,
+				r.moe_gu_y.ptr(),
+			);
+		}
+	}
+
+	/// # Safety
+	/// All buffers referenced on `r` and `moe` must live on `r.dev` and match the MoE dimensions.
+	pub(super) unsafe fn launch_moe_swiglu_had_quant(
+		r: &RankState, moe: &MoeWeights, n_pairs: i32, xs: i32,
+	) {
+		// SAFETY: caller guarantees device buffers on `r.dev`.
+		unsafe {
+			hip::fk_moe_swiglu_had_quant(
+				r.s,
+				r.moe_gu_y.ptr(),
+				moe.gu_out_signs.ptr(),
+				moe.down_in_signs.ptr(),
+				r.moe_exp_ids.ptr(),
+				r.xq.ptr(),
+				r.xd.ptr(),
+				r.xtot.ptr(),
+				xs,
+				n_pairs,
+				moe.inter_local as i32,
+				moe.down_rot_in as i32,
+			);
+		}
+	}
+
+	/// # Safety
+	/// All buffers referenced on `r` and `moe` must live on `r.dev` and match the MoE dimensions.
+	pub(super) unsafe fn launch_moe_pairs_down(
+		r: &RankState, moe: &MoeWeights, hidden: i32, n_pairs: i32, xs: i32,
+	) {
+		// SAFETY: caller guarantees device buffers on `r.dev`.
+		unsafe {
+			hip::fk_moe_pairs(
+				r.s,
+				moe.down_streams.ptr(),
+				moe.down_word_off.ptr(),
+				moe.down_is_t6.ptr(),
+				moe.down_srow.ptr(),
+				moe.down_units.ptr(),
+				hidden,
+				moe.inter_local as i32,
+				n_pairs,
+				r.moe_pair_idx.ptr(),
+				r.moe_exp_ids.ptr(),
+				r.xq.ptr(),
+				r.xd.ptr(),
+				r.xtot.ptr(),
+				xs,
+				r.moe_dn_y.ptr(),
+			);
+		}
+	}
+
+	/// # Safety
+	/// All buffers referenced on `r` and `moe` must live on `r.dev` and match the MoE dimensions.
+	pub(super) unsafe fn launch_moe_down_unrot_reduce(
+		r: &RankState, moe: &MoeWeights, hidden: i32, top_k: i32, b: i32,
+	) {
+		// SAFETY: caller guarantees device buffers on `r.dev`.
+		unsafe {
+			hip::fk_moe_down_unrot_reduce(
+				r.s,
+				r.moe_dn_y.ptr(),
+				moe.down_out_signs.ptr(),
+				r.moe_exp_ids.ptr(),
+				r.moe_weights.ptr(),
+				r.own_out.ptr(),
+				hidden,
+				top_k,
+				b,
+			);
+		}
+	}
+
+	/// # Safety
+	/// All buffers referenced on `r` and `sh` must live on `r.dev` and match `hidden`/`b`.
+	pub(super) unsafe fn launch_shared_gate_up_p8(
+		r: &RankState, sh: &SharedExpertWeights, hidden: i32, xs: i32, b: i32,
+	) {
+		// SAFETY: caller guarantees device buffers on `r.dev`.
+		unsafe {
+			hip::fk_shared_gate_up_swiglu_plain8(
+				r.s,
+				sh.gate_u8.ptr(),
+				sh.gate_srow.ptr(),
+				sh.up_u8.ptr(),
+				sh.up_srow.ptr(),
+				sh.gate_proj.ptr(),
+				r.mixed.ptr(),
+				r.xq.ptr(),
+				r.xd.ptr(),
+				xs,
+				r.sh_act.ptr(),
+				r.sh_gsc.ptr(),
+				sh.inter_local as i32,
+				hidden,
+				b,
+			);
+		}
+	}
+
+	/// # Safety
+	/// All buffers referenced on `r` and `sh` must live on `r.dev` and match `hidden`/`b`.
+	pub(super) unsafe fn launch_shared_down_add_p8(
+		r: &RankState, sh: &SharedExpertWeights, hidden: i32, b: i32, push_tp: i32, rank_idx: i32,
+	) {
+		let (push_seq, arrival, row_hash, p0_s, p0_f, p1_s, p1_f) = if push_tp > 1 {
+			(
+				r.p2p.bf16_push_seq.ptr(),
+				r.p2p.bf16_arrival.ptr(),
+				r.p2p.bf16_row_hash.ptr(),
+				r.p2p.peer_bf16_scratch[0],
+				r.p2p.peer_bf16_flags[0],
+				r.p2p.peer_bf16_scratch[1],
+				r.p2p.peer_bf16_flags[1],
+			)
+		} else {
+			(
+				std::ptr::null_mut(),
+				std::ptr::null_mut(),
+				std::ptr::null_mut(),
+				std::ptr::null_mut(),
+				std::ptr::null_mut(),
+				std::ptr::null_mut(),
+				std::ptr::null_mut(),
+			)
+		};
+		// SAFETY: caller guarantees device buffers on `r.dev` (and peers when `push_tp > 1`).
+		unsafe {
+			hip::fk_shared_down_add_plain8(
+				r.s,
+				sh.down_u8.ptr(),
+				sh.down_srow.ptr(),
+				r.sh_act.ptr(),
+				r.sh_gsc.ptr(),
+				r.own_out.ptr(),
+				hidden,
+				sh.inter_local as i32,
+				b,
+				i32::from(sh.down_rot_in_128),
+				push_tp,
+				rank_idx,
+				push_seq,
+				arrival,
+				row_hash,
+				p0_s,
+				p0_f,
+				p1_s,
+				p1_f,
+			);
 		}
 	}
 

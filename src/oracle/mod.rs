@@ -1,5 +1,5 @@
 mod forward;
-mod math;
+pub(crate) mod math;
 
 use std::collections::BTreeMap;
 use std::fmt;

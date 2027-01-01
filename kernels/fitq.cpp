@@ -3167,11 +3167,10 @@ __global__ void k_fitq_qsa_attn_merge(const float * __restrict__ pm, const float
     out[(int64_t) b * hq * 256 + h * 256 + d] = (l > 0.0f ? acc / l : 0.0f) * sigmoid_f(gate);
 }
 
-__global__ void k_fitq_moe_route_256(const float * __restrict__ logits, int32_t * __restrict__ tok_idx,
-                                     int32_t * __restrict__ exp_ids, float * __restrict__ exp_weights,
-                                     int top_k, int expert_start, int expert_end) {
-    const int b = blockIdx.x, lane = threadIdx.x;
-    const float * row = logits + (int64_t) b * 256;
+static __device__ __forceinline__ void moe_route_256_wave(
+    const float * __restrict__ row, int tok, int lane,
+    int32_t * __restrict__ tok_idx, int32_t * __restrict__ exp_ids,
+    float * __restrict__ exp_weights, int top_k, int expert_start, int expert_end) {
     float x[8];
     float mx = -1e30f;
     #pragma unroll
@@ -3226,8 +3225,8 @@ __global__ void k_fitq_moe_route_256(const float * __restrict__ logits, int32_t 
     }
     if (lane < top_k) {
         const int global_e = sel_i[lane];
-        const int out_idx = b * top_k + lane;
-        tok_idx[out_idx] = b;
+        const int out_idx = tok * top_k + lane;
+        tok_idx[out_idx] = tok;
         exp_ids[out_idx] = (global_e >= expert_start && global_e < expert_end)
                                ? (global_e - expert_start)
                                : -1;
@@ -3235,82 +3234,13 @@ __global__ void k_fitq_moe_route_256(const float * __restrict__ logits, int32_t 
     }
 }
 
-__global__ void k_fitq_moe_route_group_256(
-    const float * __restrict__ logits, int32_t * __restrict__ tok_idx,
-    int32_t * __restrict__ exp_ids, float * __restrict__ exp_weights,
-    int32_t * __restrict__ n_groups, int32_t * __restrict__ grp_exp,
-    int32_t * __restrict__ grp_cnt, int32_t * __restrict__ grp_pairs,
-    int32_t * __restrict__ grp_toks, int32_t * __restrict__ pair_grp,
-    int B, int top_k, int expert_start, int expert_end, int n_local_experts) {
-    const int lane = threadIdx.x & 31;
-    for (int tok = (int) (threadIdx.x >> 5); tok < B; tok += 16) {
-        const float * row = logits + (int64_t) tok * 256;
-        float x[8];
-        float mx = -1e30f;
-        #pragma unroll
-        for (int s = 0; s < 8; s++) {
-            x[s] = row[s * 32 + lane];
-            mx = fmaxf(mx, x[s]);
-        }
-        mx = fmax_wave(mx);
-        float p[8];
-        float sm = 0.0f;
-        #pragma unroll
-        for (int s = 0; s < 8; s++) {
-            p[s] = expf(x[s] - mx);
-            sm += p[s];
-        }
-        const float inv_sm = 1.0f / fsum_wave(sm);
-        #pragma unroll
-        for (int s = 0; s < 8; s++) p[s] *= inv_sm;
-
-        int sel_i[16];
-        float sel_w[16];
-        float wsum = 0.0f;
-        for (int k = 0; k < top_k; k++) {
-            float lv = -1e30f;
-            int li = 256;
-            #pragma unroll
-            for (int s = 0; s < 8; s++) {
-                const int idx = s * 32 + lane;
-                if (p[s] > lv || (p[s] == lv && idx < li)) {
-                    lv = p[s];
-                    li = idx;
-                }
-            }
-            float bv = lv;
-            int bi = li;
-            #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) {
-                const float ov = __shfl_xor(bv, o, 32);
-                const int oi = __shfl_xor(bi, o, 32);
-                if (ov > bv || (ov == bv && oi < bi)) {
-                    bv = ov;
-                    bi = oi;
-                }
-            }
-            sel_i[k] = bi;
-            sel_w[k] = bv;
-            wsum += bv;
-            #pragma unroll
-            for (int s = 0; s < 8; s++) {
-                if (s * 32 + lane == bi) p[s] = -1e30f;
-            }
-        }
-        if (lane < top_k) {
-            const int global_e = sel_i[lane];
-            const int out_idx = tok * top_k + lane;
-            tok_idx[out_idx] = tok;
-            exp_ids[out_idx] = (global_e >= expert_start && global_e < expert_end)
-                                   ? (global_e - expert_start)
-                                   : -1;
-            exp_weights[out_idx] = sel_w[lane] / wsum;
-        }
-    }
-    __syncthreads();
-
+static __device__ __forceinline__ void moe_group_block(
+    const int32_t * __restrict__ tok_idx, const int32_t * __restrict__ exp_ids,
+    int n_pairs, int n_local_experts, int32_t * __restrict__ n_groups,
+    int32_t * __restrict__ grp_exp, int32_t * __restrict__ grp_cnt,
+    int32_t * __restrict__ grp_pairs, int32_t * __restrict__ grp_toks,
+    int32_t * __restrict__ pair_grp) {
     const int t = threadIdx.x;
-    const int n_pairs = B * top_k;
     __shared__ int g_counter;
     if (t == 0) g_counter = 0;
 
@@ -3392,6 +3322,31 @@ __global__ void k_fitq_moe_route_group_256(
     }
     __syncthreads();
     if (t == 0) *n_groups = g_counter;
+}
+
+__global__ void k_fitq_moe_route_256(const float * __restrict__ logits, int32_t * __restrict__ tok_idx,
+                                     int32_t * __restrict__ exp_ids, float * __restrict__ exp_weights,
+                                     int top_k, int expert_start, int expert_end) {
+    const int b = blockIdx.x, lane = threadIdx.x;
+    moe_route_256_wave(logits + (int64_t) b * 256, b, lane, tok_idx, exp_ids, exp_weights,
+                       top_k, expert_start, expert_end);
+}
+
+__global__ void k_fitq_moe_route_group_256(
+    const float * __restrict__ logits, int32_t * __restrict__ tok_idx,
+    int32_t * __restrict__ exp_ids, float * __restrict__ exp_weights,
+    int32_t * __restrict__ n_groups, int32_t * __restrict__ grp_exp,
+    int32_t * __restrict__ grp_cnt, int32_t * __restrict__ grp_pairs,
+    int32_t * __restrict__ grp_toks, int32_t * __restrict__ pair_grp,
+    int B, int top_k, int expert_start, int expert_end, int n_local_experts) {
+    const int lane = threadIdx.x & 31;
+    for (int tok = (int) (threadIdx.x >> 5); tok < B; tok += 16) {
+        moe_route_256_wave(logits + (int64_t) tok * 256, tok, lane, tok_idx, exp_ids, exp_weights,
+                           top_k, expert_start, expert_end);
+    }
+    __syncthreads();
+    moe_group_block(tok_idx, exp_ids, B * top_k, n_local_experts, n_groups,
+                    grp_exp, grp_cnt, grp_pairs, grp_toks, pair_grp);
 }
 
 __global__ void k_fitq_moe_route(const float * __restrict__ logits, int32_t * __restrict__ tok_idx,
@@ -6195,88 +6150,8 @@ __global__ void k_fitq_moe_group(const int32_t * __restrict__ tok_idx, const int
                                  int32_t * __restrict__ grp_exp, int32_t * __restrict__ grp_cnt,
                                  int32_t * __restrict__ grp_pairs, int32_t * __restrict__ grp_toks,
                                  int32_t * __restrict__ pair_grp) {
-    const int t = threadIdx.x;
-    __shared__ int g_counter;
-    if (t == 0) g_counter = 0;
-
-    if (n_local_experts <= 512) {
-        __shared__ int cnt[512];
-        __shared__ int base_grp[512];
-        __shared__ int fill[512];
-        for (int e = t; e < n_local_experts; e += blockDim.x) cnt[e] = 0;
-        __syncthreads();
-
-        for (int p = t; p < n_pairs; p += blockDim.x) {
-            const int e = exp_ids[p];
-            if (e >= 0 && e < n_local_experts) atomicAdd(&cnt[e], 1);
-        }
-        __syncthreads();
-
-        for (int e = t; e < n_local_experts; e += blockDim.x) {
-            const int c = cnt[e];
-            fill[e] = 0;
-            if (c > 0) {
-                const int ng = (c + 15) >> 4;
-                const int bg = atomicAdd(&g_counter, ng);
-                base_grp[e] = bg;
-                for (int k = 0; k < ng; k++) {
-                    grp_exp[bg + k] = e;
-                    grp_cnt[bg + k] = (k + 1 == ng) ? (c - (k << 4)) : 16;
-                }
-            }
-        }
-        __syncthreads();
-
-        for (int p = t; p < n_pairs; p += blockDim.x) {
-            const int e = exp_ids[p];
-            if (e >= 0 && e < n_local_experts) {
-                const int pos = atomicAdd(&fill[e], 1);
-                const int g = base_grp[e] + (pos >> 4);
-                const int slot = pos & 15;
-                grp_pairs[g * 16 + slot] = p;
-                grp_toks[g * 16 + slot] = tok_idx[p];
-                pair_grp[p] = g;
-            }
-        }
-        __syncthreads();
-        if (t == 0) *n_groups = g_counter;
-        return;
-    }
-
-    __syncthreads();
-    for (int e = t; e < n_local_experts; e += blockDim.x) {
-        int pairs[16], toks[16], cnt = 0;
-        for (int p = 0; p < n_pairs; p++) {
-            if (exp_ids[p] == e) {
-                pairs[cnt] = p;
-                toks[cnt] = tok_idx[p];
-                cnt++;
-                if (cnt == 16) {
-                    const int g = atomicAdd(&g_counter, 1);
-                    grp_exp[g] = e;
-                    grp_cnt[g] = 16;
-                    for (int j = 0; j < 16; j++) {
-                        grp_pairs[g * 16 + j] = pairs[j];
-                        grp_toks[g * 16 + j] = toks[j];
-                        pair_grp[pairs[j]] = g;
-                    }
-                    cnt = 0;
-                }
-            }
-        }
-        if (cnt > 0) {
-            const int g = atomicAdd(&g_counter, 1);
-            grp_exp[g] = e;
-            grp_cnt[g] = cnt;
-            for (int j = 0; j < cnt; j++) {
-                grp_pairs[g * 16 + j] = pairs[j];
-                grp_toks[g * 16 + j] = toks[j];
-                pair_grp[pairs[j]] = g;
-            }
-        }
-    }
-    __syncthreads();
-    if (t == 0) *n_groups = g_counter;
+    moe_group_block(tok_idx, exp_ids, n_pairs, n_local_experts, n_groups,
+                    grp_exp, grp_cnt, grp_pairs, grp_toks, pair_grp);
 }
 
 template <bool IS_T6, int NW>

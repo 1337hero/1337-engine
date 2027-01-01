@@ -49,8 +49,308 @@ impl SRowDev {
 		}
 	}
 
-	pub fn is_f32(&self) -> bool {
-		matches!(self, Self::F32(_))
+	/// # Safety
+	/// All pointers must be valid device pointers on `s`'s device matching the kernel dimensions.
+	#[allow(clippy::too_many_arguments)]
+	pub unsafe fn plain8_tiled_had128(
+		&self, s: Stream, u8_w: *const u8, x: *const f32, sign_in: *const u32, y: *mut f32, rows: i64,
+		cols: i32, b: i32, y_stride: i32,
+	) {
+		// SAFETY: caller guarantees valid device buffers and matching dimensions.
+		unsafe {
+			match self {
+				Self::F32(d) => {
+					hip::fk_plain8_tiled_had128_f32(s, u8_w, d.ptr(), x, sign_in, y, rows, cols, b, y_stride)
+				}
+				Self::F16(d) => {
+					hip::fk_plain8_tiled_had128(s, u8_w, d.ptr(), x, sign_in, y, rows, cols, b, y_stride)
+				}
+			}
+		}
+	}
+
+	/// # Safety
+	/// All pointers must be valid device pointers on `s`'s device matching the kernel dimensions.
+	#[allow(clippy::too_many_arguments)]
+	pub unsafe fn plain8_tiled(
+		&self, s: Stream, u8_w: *const u8, xq: *const i8, xd: *const f32, xs: i32, row_off: i32,
+		y: *mut f32, rows: i64, cols: i32, b: i32, y_stride: i32,
+	) {
+		// SAFETY: caller guarantees valid device buffers and matching dimensions.
+		unsafe {
+			match self {
+				Self::F32(d) => {
+					hip::fk_plain8_tiled_f32(s, u8_w, d.ptr(), xq, xd, xs, row_off, y, rows, cols, b, y_stride)
+				}
+				Self::F16(d) => {
+					hip::fk_plain8_tiled(s, u8_w, d.ptr(), xq, xd, xs, row_off, y, rows, cols, b, y_stride)
+				}
+			}
+		}
+	}
+
+	/// # Safety
+	/// All pointers must be valid device pointers on `s`'s device matching the kernel dimensions.
+	#[allow(clippy::too_many_arguments)]
+	pub unsafe fn plain8_tiled_m64(
+		&self, s: Stream, u8_w: *const u8, xq: *const i8, xd: *const f32, xs: i32, row_off: i32,
+		y: *mut f32, rows: i64, cols: i32, b: i32, y_stride: i32,
+	) {
+		// SAFETY: caller guarantees valid device buffers and matching dimensions.
+		unsafe {
+			match self {
+				Self::F32(d) => {
+					hip::fk_plain8_tiled_m64_f32(s, u8_w, d.ptr(), xq, xd, xs, row_off, y, rows, cols, b, y_stride)
+				}
+				Self::F16(d) => {
+					hip::fk_plain8_tiled_m64(s, u8_w, d.ptr(), xq, xd, xs, row_off, y, rows, cols, b, y_stride)
+				}
+			}
+		}
+	}
+
+	/// # Safety
+	/// All pointers must be valid device pointers on `s`'s device matching the kernel dimensions.
+	#[allow(clippy::too_many_arguments)]
+	pub unsafe fn plain8_sdot4(
+		&self, s: Stream, u8_w: *const u8, xq: *const i8, xd: *const f32, xs: i32, y: *mut f32,
+		rows: i32, cols: i32, b: i32, y_stride: i32,
+	) {
+		// SAFETY: caller guarantees valid device buffers and matching dimensions.
+		unsafe {
+			match self {
+				Self::F32(d) => {
+					hip::fk_plain8_sdot4_f32(s, u8_w, d.ptr(), xq, xd, xs, y, rows, cols, b, y_stride)
+				}
+				Self::F16(d) => hip::fk_plain8_sdot4(s, u8_w, d.ptr(), xq, xd, xs, y, rows, cols, b, y_stride),
+			}
+		}
+	}
+
+	/// # Safety
+	/// All pointers must be valid device pointers on `s`'s device matching the kernel dimensions.
+	#[allow(clippy::too_many_arguments)]
+	pub unsafe fn hc_up_combine(
+		&self, s: Stream, u8_w: *const u8, out_signs: *const u32, xq: *const i8, xd: *const f32, xs: i32,
+		hc_normed: *const f32, mixed: *mut f32, h: i32, hc_rank: i32, b: i32,
+	) {
+		// SAFETY: caller guarantees valid device buffers and matching dimensions.
+		unsafe {
+			match self {
+				Self::F32(d) => hip::fk_hc_up_combine_f32(
+					s,
+					u8_w,
+					d.ptr(),
+					out_signs,
+					xq,
+					xd,
+					xs,
+					hc_normed,
+					mixed,
+					h,
+					hc_rank,
+					b,
+				),
+				Self::F16(d) => {
+					hip::fk_hc_up_combine(s, u8_w, d.ptr(), out_signs, xq, xd, xs, hc_normed, mixed, h, hc_rank, b)
+				}
+			}
+		}
+	}
+
+	/// # Safety
+	/// All pointers must be valid device pointers on `s`'s device matching the kernel dimensions.
+	#[allow(clippy::too_many_arguments)]
+	pub unsafe fn hc_lora_up_combine(
+		&self, s: Stream, u8_w: *const u8, out_signs: *const u32, hc_lora: *const f32,
+		down_sout: *const u32, up_sin: *const u32, hc_normed: *const f32, mixed: *mut f32, h: i32,
+		hc_rank: i32, b: i32, q_sign: *const u32, q_xq: *mut i8, q_xd: *mut f32, q_xtot: *mut f32,
+		q_xs: i32, quant_done: *mut u32, spin: i32, err: *mut i32,
+	) -> i32 {
+		// SAFETY: caller guarantees valid device buffers and matching dimensions.
+		unsafe {
+			match self {
+				Self::F32(d) => hip::fk_hc_lora_up_combine_f32(
+					s,
+					u8_w,
+					d.ptr(),
+					out_signs,
+					hc_lora,
+					down_sout,
+					up_sin,
+					hc_normed,
+					mixed,
+					h,
+					hc_rank,
+					b,
+					q_sign,
+					q_xq,
+					q_xd,
+					q_xtot,
+					q_xs,
+					quant_done,
+					spin,
+					err,
+				),
+				Self::F16(d) => hip::fk_hc_lora_up_combine(
+					s,
+					u8_w,
+					d.ptr(),
+					out_signs,
+					hc_lora,
+					down_sout,
+					up_sin,
+					hc_normed,
+					mixed,
+					h,
+					hc_rank,
+					b,
+					q_sign,
+					q_xq,
+					q_xd,
+					q_xtot,
+					q_xs,
+					quant_done,
+					spin,
+					err,
+				),
+			}
+		}
+	}
+
+	/// # Safety
+	/// All pointers must be valid device pointers on `s`'s device matching the kernel dimensions,
+	/// and `self` (`w_down.s_row`) and `up_srow` (`w_up.s_row`) must share the same precision.
+	#[allow(clippy::too_many_arguments)]
+	pub unsafe fn hc_du_combine(
+		&self, up_srow: &Self, s: Stream, h4: *mut f32, hc_norm: *const u16, w_inject: *const u16,
+		down_sin: *const u32, hc_normed: *mut f32, hc_inj: *mut f32, xq: *mut i8, xd: *mut f32, xs: i32,
+		own_out: *const f32, bf16_scratch: *const u64, bf16_flags: *const u64, bf16_recv_seq: *mut u32,
+		rank_idx: i32, tp: i32, b: i32, spin: i32, err: *mut i32, down_u8: *const u8, hc_lora: *mut f32,
+		hc_rank: i32, hc_dim: i32, hc_down_ready: *mut u32, hc_down_produced: *mut u32,
+		hc_down_consumed: *mut u32, hc_lora_done: *mut u32, hc_lora_ack: *mut u32, up_u8: *const u8,
+		up_sout: *const u32, down_sout: *const u32, up_sin: *const u32, p_sout: *const u32, p_had: i32,
+		push_own: *mut f32, bf16_push_seq: *mut u32, bf16_arrival: *mut u32, bf16_row_hash: *mut u32,
+		peer0_scratch: *mut u64, peer0_flags: *mut u64, peer1_scratch: *mut u64, peer1_flags: *mut u64,
+		p_on: i32, mixed: *mut f32, h: i32, q_sign: *const u32, q_xq: *mut i8, q_xd: *mut f32,
+		q_xtot: *mut f32, q_xs: i32, quant_done: *mut u32,
+	) -> i32 {
+		// SAFETY: caller guarantees valid device buffers and matching dimensions.
+		unsafe {
+			match (self, up_srow) {
+				(Self::F32(ds), Self::F32(us)) => hip::fk_hc_du_combine_f32(
+					s,
+					h4,
+					hc_norm,
+					w_inject,
+					down_sin,
+					hc_normed,
+					hc_inj,
+					xq,
+					xd,
+					xs,
+					own_out,
+					bf16_scratch,
+					bf16_flags,
+					bf16_recv_seq,
+					rank_idx,
+					tp,
+					b,
+					spin,
+					err,
+					down_u8,
+					ds.ptr(),
+					hc_lora,
+					hc_rank,
+					hc_dim,
+					hc_down_ready,
+					hc_down_produced,
+					hc_down_consumed,
+					hc_lora_done,
+					hc_lora_ack,
+					up_u8,
+					us.ptr(),
+					up_sout,
+					down_sout,
+					up_sin,
+					p_sout,
+					p_had,
+					push_own,
+					bf16_push_seq,
+					bf16_arrival,
+					bf16_row_hash,
+					peer0_scratch,
+					peer0_flags,
+					peer1_scratch,
+					peer1_flags,
+					p_on,
+					mixed,
+					h,
+					q_sign,
+					q_xq,
+					q_xd,
+					q_xtot,
+					q_xs,
+					quant_done,
+				),
+				(Self::F16(ds), Self::F16(us)) => hip::fk_hc_du_combine(
+					s,
+					h4,
+					hc_norm,
+					w_inject,
+					down_sin,
+					hc_normed,
+					hc_inj,
+					xq,
+					xd,
+					xs,
+					own_out,
+					bf16_scratch,
+					bf16_flags,
+					bf16_recv_seq,
+					rank_idx,
+					tp,
+					b,
+					spin,
+					err,
+					down_u8,
+					ds.ptr(),
+					hc_lora,
+					hc_rank,
+					hc_dim,
+					hc_down_ready,
+					hc_down_produced,
+					hc_down_consumed,
+					hc_lora_done,
+					hc_lora_ack,
+					up_u8,
+					us.ptr(),
+					up_sout,
+					down_sout,
+					up_sin,
+					p_sout,
+					p_had,
+					push_own,
+					bf16_push_seq,
+					bf16_arrival,
+					bf16_row_hash,
+					peer0_scratch,
+					peer0_flags,
+					peer1_scratch,
+					peer1_flags,
+					p_on,
+					mixed,
+					h,
+					q_sign,
+					q_xq,
+					q_xd,
+					q_xtot,
+					q_xs,
+					quant_done,
+				),
+				_ => unreachable!("HC w_down and w_up s_row precisions must match"),
+			}
+		}
 	}
 }
 

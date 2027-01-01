@@ -68,3 +68,92 @@ pub fn qwen4_tok_golden_path() -> PathBuf {
 	fixture_dir("QWEN4_TOK_GOLDEN")
 		.unwrap_or_else(|| std::env::temp_dir().join("qwen4_tok_golden.json"))
 }
+
+/// Assert the shared Qwen control/special token layout across Qwen4 and Qwen3.8 tokenizers.
+pub fn assert_qwen_special_tokens(tok: &crate::tokenizer::Tokenizer) {
+	use crate::tokenizer::TokenKind;
+	assert_eq!(tok.eos, 248_046);
+	assert_eq!(tok.bos, 248_044);
+	assert_eq!(
+		tok.token_kind(248_044),
+		TokenKind::SilentControl,
+		"<|endoftext|> must be silent control"
+	);
+	assert_eq!(
+		tok.token_kind(248_045),
+		TokenKind::SilentControl,
+		"<|im_start|> must be silent control"
+	);
+	assert_eq!(tok.token_kind(248_046), TokenKind::SilentControl, "<|im_end|> must be silent control");
+	assert_eq!(tok.token_kind(248_058), TokenKind::Special, "<tool_call> must pass through to parser");
+	assert_eq!(
+		tok.token_kind(248_059),
+		TokenKind::Special,
+		"</tool_call> must pass through to parser"
+	);
+	assert_eq!(tok.token_kind(248_068), TokenKind::Special, "<think> must pass through to parser");
+	assert_eq!(tok.token_kind(248_069), TokenKind::Special, "</think> must pass through to parser");
+	assert_eq!(tok.special_id("<tool_call>"), Some(248_058));
+	assert_eq!(tok.special_id("</tool_call>"), Some(248_059));
+	assert_eq!(tok.special_id("<think>"), Some(248_068));
+	assert_eq!(tok.special_id("</think>"), Some(248_069));
+}
+
+/// Create a minimal synthetic Qwen3.8 checkpoint directory (byte-level HF BPE + config + template).
+pub fn write_synthetic_qwen38_dir(tag: &str) -> PathBuf {
+	let dir = std::env::temp_dir().join(format!("leet-qwen38-test-{}-{tag}", std::process::id()));
+	let _ = std::fs::remove_dir_all(&dir);
+	std::fs::create_dir_all(&dir).unwrap();
+
+	let mut vocab = serde_json::Map::new();
+	for b in 0..=255u8 {
+		let u = u32::from(b);
+		let ch = if (0x21..=0x7E).contains(&u) || (0xA1..=0xAC).contains(&u) || (0xAE..=0xFF).contains(&u)
+		{
+			char::from_u32(u).unwrap()
+		} else if b <= 0x20 {
+			char::from_u32(0x100 + u).unwrap()
+		} else if b == 0xAD {
+			'\u{143}'
+		} else {
+			char::from_u32(0x121 + (u - 0x7F)).unwrap()
+		};
+		vocab.insert(ch.to_string(), serde_json::Value::from(u64::from(b)));
+	}
+	let tok_json = serde_json::json!({
+		"normalizer": {"type": "NFC"},
+		"added_tokens": [
+			{"id": 300, "content": "<|endoftext|>", "special": true},
+			{"id": 301, "content": "<|im_start|>", "special": true},
+			{"id": 302, "content": "<|im_end|>", "special": true},
+			{"id": 303, "content": "<tool_call>", "special": false},
+			{"id": 304, "content": "</tool_call>", "special": false},
+			{"id": 305, "content": "<tool_response>", "special": false},
+			{"id": 306, "content": "</tool_response>", "special": false},
+			{"id": 307, "content": "<think>", "special": false},
+			{"id": 308, "content": "</think>", "special": false},
+		],
+		"model": {
+			"type": "BPE",
+			"vocab": serde_json::Value::Object(vocab),
+			"merges": []
+		}
+	});
+	std::fs::write(dir.join("tokenizer.json"), serde_json::to_string(&tok_json).unwrap()).unwrap();
+	std::fs::write(
+		dir.join("config.json"),
+		serde_json::to_string(&serde_json::json!({"model_type": "qwen3_5"})).unwrap(),
+	)
+	.unwrap();
+	std::fs::write(
+		dir.join("tokenizer_config.json"),
+		serde_json::to_string(&serde_json::json!({
+			"eos_token": "<|im_end|>",
+			"pad_token": "<|endoftext|>",
+			"chat_template": "Reasoning effort is set to xhigh."
+		}))
+		.unwrap(),
+	)
+	.unwrap();
+	dir
+}

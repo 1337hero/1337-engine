@@ -9,12 +9,12 @@ use serde_json::{Map, Value, json};
 
 use crate::chat::ChatTemplate;
 use crate::sampler::SampleParams;
-use crate::sched::{Done, Error, Event};
+use crate::sched::{Error, Event, SlotStates};
 use crate::tokenizer::Tokenizer;
 
 use super::internal::{
-	GenRequest, Prompt, Thinking, logprob_json, openai_error_body, parse_sampling, parse_stop,
-	parse_top_logprobs, reject_unsupported,
+	GenRequest, Thinking, logprob_json, openai_error_body, parse_max_tokens, parse_prompt,
+	parse_sampling, parse_stop, parse_top_logprobs, reject_unsupported, timings, write_sse_headers,
 };
 use super::toolcall::ToolSchemas;
 
@@ -23,49 +23,10 @@ pub fn parse_completion_request(
 ) -> Result<GenRequest, Error> {
 	reject_unsupported(req)?;
 
-	let prompt = match req.get("prompt") {
-		Some(Value::String(s)) => Prompt::Text(s.clone()),
-		Some(Value::Array(arr)) => {
-			let all_numbers = arr.iter().all(Value::is_number);
-			if all_numbers {
-				let ids = arr
-					.iter()
-					.map(|value| super::internal::parse_token_id(value, tok))
-					.collect::<Result<Vec<_>, _>>()?;
-				Prompt::Ids(ids)
-			} else {
-				let mut text = String::new();
-				for item in arr {
-					match item {
-						Value::String(s) => text.push_str(s),
-						Value::Number(_) => {
-							let id = super::internal::parse_token_id(item, tok)?;
-							text.push_str(&tok.decode(&[id]));
-						}
-						_ => {
-							return Err(Error::Invalid {
-								param: Some("prompt"),
-								message: "prompt entries must be strings or token IDs".into(),
-							});
-						}
-					}
-				}
-				Prompt::Text(text)
-			}
-		}
-		_ => {
-			return Err(Error::Invalid { param: Some("prompt"), message: "missing prompt".into() });
-		}
-	};
-
+	let prompt = parse_prompt(req, tok)?;
 	let sampling = parse_sampling(req, defaults)?;
 	let stop = parse_stop(req, "stop")?;
-
-	let max_tokens = match req.get("n_predict").and_then(Value::as_i64) {
-		Some(n) if n >= 0 => n as usize,
-		Some(-1) | None => usize::MAX,
-		_ => usize::MAX,
-	};
+	let max_tokens = parse_max_tokens(req, &["n_predict"], false, true)?;
 
 	let stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
 	let return_tokens = req.get("return_tokens").and_then(Value::as_bool).unwrap_or(false);
@@ -85,21 +46,6 @@ pub fn parse_completion_request(
 		return_tokens,
 		tools: ToolSchemas::default(),
 		logprobs,
-	})
-}
-
-fn timings(d: &Done) -> Value {
-	json!({
-					"prompt_n": d.prompt_tokens - d.cached_tokens,
-					"prompt_ms": d.prefill_s * 1e3,
-					"prompt_per_second": if d.prefill_s > 0.0 {
-									(d.prompt_tokens - d.cached_tokens) as f64 / d.prefill_s
-					} else { 0.0 },
-					"predicted_n": d.completion_tokens,
-					"predicted_ms": d.decode_s * 1e3,
-					"predicted_per_second": if d.decode_s > 0.0 {
-									d.completion_tokens.saturating_sub(1) as f64 / d.decode_s
-					} else { 0.0 },
 	})
 }
 
@@ -161,10 +107,7 @@ pub fn handle_completion_stream(
 	mut conn: TcpStream, events: impl IntoIterator<Item = Event>, model: &str, return_tokens: bool,
 	n_probs: bool, tok: &Tokenizer,
 ) -> std::io::Result<()> {
-	write!(
-		conn,
-		"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
-	)?;
+	write_sse_headers(&mut conn)?;
 
 	let send = |conn: &mut TcpStream, v: &Value| -> std::io::Result<()> {
 		write!(conn, "data: {v}\n\n")?;
@@ -285,14 +228,15 @@ pub fn props(model: &str, defaults: &SampleParams, n_slots: usize, ctx_size: usi
 	})
 }
 
-/// `/slots`: real slot state needs driver cooperation, so every slot reports idle.
-pub fn slots(n_slots: usize) -> Value {
-	let slots: Vec<Value> = (0..n_slots)
+/// `/slots`: live per-slot processing state published by the scheduler driver.
+pub fn slots(states: &SlotStates) -> Value {
+	let n_ctx = states.ctx();
+	let slots: Vec<Value> = (0..states.len())
 		.map(|i| {
 			json!({
-							"id": i,
-							"is_processing": false,
-							"n_ctx": 0,
+				"id": i,
+				"is_processing": states.is_processing(i),
+				"n_ctx": n_ctx,
 			})
 		})
 		.collect();
